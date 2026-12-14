@@ -126,7 +126,7 @@ func TestProtobufValuesAndMetricGrouping(t *testing.T) {
 		{Identity: telemetry.PodIdentity{Cluster: "c", Namespace: "n", Workload: "w1", Pod: "p1"}, Container: "a", Timestamp: time.Unix(1, 0), MemoryBytes: 4, MemoryLimitBytes: &firstLimit, CPUMillicores: 2, Restarts: 3},
 		{Identity: telemetry.PodIdentity{Cluster: "c", Namespace: "n", Workload: "w2", Pod: "p2"}, Container: "b", Timestamp: time.Unix(2, 0), MemoryBytes: 5, MemoryLimitBytes: &secondLimit, CPUMillicores: 7, CPULimitMillicores: &secondCPU, Restarts: 4},
 	}
-	root, err := readWire(encodeMetrics(samples))
+	root, err := readWire(encodeFirst(samples))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -164,33 +164,42 @@ func TestProtobufValuesAndMetricGrouping(t *testing.T) {
 			}
 		}
 		wantMetrics := 4
-		if i == 1 {
-			wantMetrics = 5
-		}
 		if len(metrics) != wantMetrics {
 			t.Fatalf("pod %d metrics=%d", i, len(metrics))
 		}
 		for _, metric := range metrics {
 			metricFields, _ := readWire(metric.value)
 			name := text(t, metricFields, 1)
-			gauge := field(t, metricFields, 5)
-			gaugeFields, _ := readWire(gauge.value)
+			container := wireField{}
+			for _, candidate := range metricFields {
+				if candidate.number == 5 || candidate.number == 7 {
+					container = candidate
+					break
+				}
+			}
+			if container.number == 0 {
+				t.Fatal("metric has no data points")
+			}
+			gaugeFields, _ := readWire(container.value)
 			point := field(t, gaugeFields, 1)
 			pointFields, _ := readWire(point.value)
+			attributeNumber := uint64(7)
 			pointAttributes := map[string]string{}
 			for _, candidate := range pointFields {
-				if candidate.number != 7 {
+				if candidate.number != attributeNumber {
 					continue
 				}
 				kv, _ := readWire(candidate.value)
 				pointAttributes[text(t, kv, 1)] = text(t, readWireMust(t, mustField(t, kv, 2).value), 1)
 			}
 			wantPoint := map[string]string{
-				"k8s.cluster.name": "c", "k8s.namespace.name": "n", "k8s.pod.name": samples[i].Identity.Pod,
-				otlp.WorkloadKey: samples[i].Identity.Workload, "k8s.container.name": samples[i].Container,
-				"service.name": samples[i].Identity.Workload, "cluster": "c", "namespace": "n",
-				"pod": samples[i].Identity.Pod, "container": samples[i].Container,
-				"workload": samples[i].Identity.Workload, "workload_type": "",
+				"cluster": "c", "namespace": "n", "pod": samples[i].Identity.Pod,
+				"service.name": samples[i].Identity.Workload,
+				"container":    samples[i].Container,
+				"workload":     samples[i].Identity.Workload, "workload_type": "",
+			}
+			if name == "kube_pod_container_resource_limits" {
+				wantPoint["resource"], wantPoint["unit"] = "memory", "byte"
 			}
 			if !reflect.DeepEqual(pointAttributes, wantPoint) {
 				t.Fatalf("point attributes=%v want=%v", pointAttributes, wantPoint)
@@ -198,35 +207,31 @@ func TestProtobufValuesAndMetricGrouping(t *testing.T) {
 			if one(t, pointFields, 3, 1).fixed != uint64(samples[i].Timestamp.UnixNano()) {
 				t.Fatal("timestamp mismatch")
 			}
-			if strings.HasPrefix(name, "k8s.container.cpu") {
-				wantCPU := samples[i].CPUMillicores / 1000
-				if name == "k8s.container.cpu.limit" {
-					wantCPU = *samples[i].CPULimitMillicores / 1000
-				}
-				if math.Float64frombits(one(t, pointFields, 4, 1).fixed) != wantCPU {
+			if name == "container_cpu_usage_seconds_total" {
+				if math.Float64frombits(one(t, pointFields, 4, 1).fixed) != 0 {
 					t.Fatal("cpu value mismatch")
 				}
 			} else {
 				got := int64(one(t, pointFields, 6, 1).fixed)
 				var want int64
 				switch name {
-				case "k8s.container.memory.usage":
+				case "container_memory_working_set_bytes":
 					want = samples[i].MemoryBytes
-				case "k8s.container.memory.limit":
+				case "kube_pod_container_resource_limits":
 					want = *samples[i].MemoryLimitBytes
-				case "k8s.container.restart.count":
+				case "kube_pod_container_status_restarts_total":
 					want = samples[i].Restarts
 				}
 				if got != want {
 					t.Fatalf("%s=%d want=%d", name, got, want)
 				}
 			}
-			if name == "k8s.container.memory.limit" {
+			if name == "kube_pod_container_resource_limits" {
 				one(t, pointFields, 6, 1)
 			}
 		}
 	}
-	withoutLimits := encodeMetrics([]telemetry.MetricSample{{Identity: samples[0].Identity, Container: "a"}})
+	withoutLimits := encodeFirst([]telemetry.MetricSample{{Identity: samples[0].Identity, Container: "a"}})
 	if strings.Contains(string(withoutLimits), "memory.limit") || strings.Contains(string(withoutLimits), "cpu.limit") {
 		t.Fatal("missing limits were emitted")
 	}
@@ -242,7 +247,7 @@ func TestMetricPointsKeepSameContainerNamesDistinct(t *testing.T) {
 		{Identity: telemetry.PodIdentity{Cluster: "c", Namespace: "shop", Workload: "web", Pod: "web-1"}, Container: "app"},
 		{Identity: telemetry.PodIdentity{Cluster: "c", Namespace: "payments", Workload: "web", Pod: "web-2"}, Container: "app"},
 	}
-	root, err := readWire(encodeMetrics(samples))
+	root, err := readWire(encodeFirst(samples))
 	if err != nil || len(root) != 2 {
 		t.Fatalf("resources=%d, err=%v", len(root), err)
 	}
@@ -260,7 +265,7 @@ func TestMetricPointsKeepSameContainerNamesDistinct(t *testing.T) {
 			kv := readWireMust(t, item.value)
 			got[text(t, kv, 1)] = text(t, readWireMust(t, field(t, kv, 2).value), 1)
 		}
-		if got["k8s.namespace.name"] != samples[i].Identity.Namespace || got["k8s.pod.name"] != samples[i].Identity.Pod || got["k8s.container.name"] != "app" {
+		if got["namespace"] != samples[i].Identity.Namespace || got["pod"] != samples[i].Identity.Pod || got["container"] != "app" {
 			t.Fatalf("point %d attributes=%v", i, got)
 		}
 	}
@@ -268,7 +273,7 @@ func TestMetricPointsKeepSameContainerNamesDistinct(t *testing.T) {
 
 func TestMetricPointsUseEachContainerName(t *testing.T) {
 	identity := telemetry.PodIdentity{Cluster: "c", Namespace: "shop", Workload: "app", Pod: "app-1"}
-	data := encodeMetrics([]telemetry.MetricSample{
+	data := encodeFirst([]telemetry.MetricSample{
 		{Identity: identity, Container: "app"},
 		{Identity: identity, Container: "istio-proxy"},
 	})
@@ -297,8 +302,33 @@ func TestMetricPointsUseEachContainerName(t *testing.T) {
 			values[text(t, pair, 1)] = text(t, readWireMust(t, field(t, pair, 2).value), 1)
 		}
 		want := []string{"app", "istio-proxy"}[index]
-		if values["container"] != want || values["k8s.container.name"] != want {
+		if values["container"] != want {
 			t.Fatalf("point %d attributes=%v, want container %q", index, values, want)
+		}
+	}
+}
+
+func TestSecurityMetricLabelsDropHostileNodeAndBoundImage(t *testing.T) {
+	identity := telemetry.PodIdentity{Cluster: "c", Namespace: "n", Workload: "w", Pod: "p"}
+	data := encodeFirst([]telemetry.MetricSample{{Identity: identity, Container: "app",
+		Node: "../node\x00", Image: strings.Repeat("x", 2_000)}})
+	root := readWireMust(t, data)
+	rm := readWireMust(t, root[0].value)
+	metrics := readWireMust(t, field(t, rm, 2).value)
+	metric := readWireMust(t, metrics[0].value)
+	points := readWireMust(t, field(t, metric, 5).value)
+	point := readWireMust(t, points[0].value)
+	for _, item := range point {
+		if item.number != 7 {
+			continue
+		}
+		pair := readWireMust(t, item.value)
+		key := text(t, pair, 1)
+		if key == "node" {
+			t.Fatal("hostile node was exported")
+		}
+		if key == "image" && len(text(t, readWireMust(t, field(t, pair, 2).value), 1)) > 512 {
+			t.Fatal("image label was not bounded")
 		}
 	}
 }

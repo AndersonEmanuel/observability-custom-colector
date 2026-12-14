@@ -25,7 +25,7 @@ func TestResourceAttributesCoverWorkloadKinds(t *testing.T) {
 }
 
 func TestPointAttributesHaveUniquePrometheusLabels(t *testing.T) {
-	attrs := PointAttributes("c", inventory.Pod{Namespace: "shop", Name: "p", Workload: "app"}, "Deployment")
+	attrs := PointAttributes("c", inventory.Pod{Namespace: "shop", Name: "p", Workload: "app", WorkloadKind: "Deployment"})
 	seen := map[string]bool{}
 	for _, attr := range attrs {
 		key := strings.ReplaceAll(attr.Key, ".", "_")

@@ -3,11 +3,8 @@ package export
 import (
 	"encoding/binary"
 	"errors"
-	"math"
 
-	"andersonemanuel/log-sentinel-collector/internal/inventory"
 	"andersonemanuel/log-sentinel-collector/internal/otlp"
-	"andersonemanuel/log-sentinel-collector/internal/telemetry"
 )
 
 func tag(number int, wire byte) []byte {
@@ -153,93 +150,6 @@ func encodeTraces(value otlp.TracesRequest) []byte {
 	return result
 }
 
-type metricGroup struct {
-	identity        telemetry.PodIdentity
-	pointAttributes []byte
-	resource        []byte
-	points          map[string][]telemetry.MetricSample
-	order           []string
-}
-
-func encodeMetrics(samples []telemetry.MetricSample) []byte {
-	groups := map[telemetry.PodIdentity]*metricGroup{}
-	var order []*metricGroup
-	for _, sample := range samples {
-		group := groups[sample.Identity]
-		if group == nil {
-			pod := inventory.Pod{Namespace: sample.Identity.Namespace, Name: sample.Identity.Pod,
-				Workload: sample.Identity.Workload, WorkloadKind: sample.WorkloadKind}
-			point := otlp.PointAttributes(sample.Identity.Cluster, pod, sample.WorkloadKind)
-			var pointAttributes []byte
-			for _, attribute := range point {
-				pointAttributes = append(pointAttributes, fieldBytes(7, attr(attribute))...)
-			}
-			resourceAttributes := otlp.ResourceAttributes(sample.Identity.Cluster, pod,
-				sample.Identity.Workload, "")
-			var resource []byte
-			for _, attribute := range resourceAttributes {
-				resource = append(resource, fieldBytes(1, attr(attribute))...)
-			}
-			group = &metricGroup{
-				identity: sample.Identity, pointAttributes: pointAttributes, resource: resource,
-				points: map[string][]telemetry.MetricSample{},
-			}
-			groups[sample.Identity] = group
-			order = append(order, group)
-		}
-		names := []string{"k8s.container.memory.usage", "k8s.container.cpu.usage", "k8s.container.restart.count"}
-		if sample.MemoryLimitBytes != nil {
-			names = append(names, "k8s.container.memory.limit")
-		}
-		if sample.CPULimitMillicores != nil {
-			names = append(names, "k8s.container.cpu.limit")
-		}
-		for _, name := range names {
-			if len(group.points[name]) == 0 {
-				group.order = append(group.order, name)
-			}
-			group.points[name] = append(group.points[name], sample)
-		}
-	}
-	var result []byte
-	for _, group := range order {
-		var metrics []byte
-		for _, name := range group.order {
-			samples := group.points[name]
-			unit := ""
-			var points []byte
-			for _, sample := range samples {
-				var value []byte
-				switch name {
-				case "k8s.container.memory.usage":
-					unit = "By"
-					value = fixed64(6, uint64(sample.MemoryBytes)) // #nosec G115 -- sfixed64 keeps the sign bits
-				case "k8s.container.memory.limit":
-					unit = "By"
-					value = fixed64(6, uint64(*sample.MemoryLimitBytes)) // #nosec G115 -- sfixed64 keeps the sign bits
-				case "k8s.container.cpu.usage":
-					unit = "{cpu}"
-					value = fixed64(4, math.Float64bits(sample.CPUMillicores/1000))
-				case "k8s.container.cpu.limit":
-					unit = "{cpu}"
-					value = fixed64(4, math.Float64bits(*sample.CPULimitMillicores/1000))
-				case "k8s.container.restart.count":
-					unit = "{restart}"
-					value = fixed64(6, uint64(sample.Restarts)) // #nosec G115 -- sfixed64 keeps the sign bits
-				}
-				point := append([]byte(nil), group.pointAttributes...)
-				point = append(point, fieldBytes(7, attr(otlp.String("container", sample.Container)))...)
-				point = append(point, fieldBytes(7, attr(otlp.String("k8s.container.name", sample.Container)))...)
-				point = append(point, fixed64(3, uint64(sample.Timestamp.UnixNano()))...)
-				point = append(point, value...)
-				points = append(points, message(1, point)...)
-			}
-			metrics = append(metrics, message(2, stringField(1, name), stringField(3, unit), message(5, points))...)
-		}
-		result = append(result, message(1, message(1, group.resource), message(2, metrics))...)
-	}
-	return result
-}
 func countLogs(value otlp.LogsRequest) int {
 	n := 0
 	for _, resource := range value.ResourceLogs {

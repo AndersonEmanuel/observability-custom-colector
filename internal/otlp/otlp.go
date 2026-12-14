@@ -132,13 +132,11 @@ func ResourceAttributes(cluster string, pod inventory.Pod, serviceName, instance
 }
 
 // PointAttributes are the labels needed by Prometheus-compatible metric stores.
-func PointAttributes(cluster string, pod inventory.Pod, workloadKind string) []Attribute {
+func PointAttributes(cluster string, pod inventory.Pod) []Attribute {
 	return []Attribute{
-		String("k8s.cluster.name", cluster), String("k8s.namespace.name", pod.Namespace),
-		String("k8s.pod.name", pod.Name), String(WorkloadKey, pod.Workload),
-		String("service.name", pod.Workload), String("cluster", cluster),
-		String("namespace", pod.Namespace), String("pod", pod.Name),
+		String("cluster", cluster), String("namespace", pod.Namespace),
+		String("pod", pod.Name), String("service.name", pod.Workload),
 		String("workload", pod.Workload),
-		String("workload_type", strings.ToLower(workloadKind)),
+		String("workload_type", strings.ToLower(pod.WorkloadKind)),
 	}
 }

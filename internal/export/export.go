@@ -47,6 +47,7 @@ type Exporter struct {
 	wg               sync.WaitGroup
 	closeOnce        sync.Once
 	notify           [3]chan struct{}
+	cpu              cpuCounter
 }
 
 // New validates credentials and starts workers for configured signals.
@@ -114,7 +115,15 @@ func (e *Exporter) OfferTraces(value otlp.TracesRequest) {
 
 // OfferMetrics queues metrics without blocking and without returning an error.
 func (e *Exporter) OfferMetrics(value []telemetry.MetricSample) {
-	e.offer(2, func() []byte { return encodeMetrics(value) }, len(value))
+	e.mu.Lock()
+	if e.urls[2] == "" {
+		e.mu.Unlock()
+		return
+	}
+	// Counted here and not when the request is encoded: a dropped request loses no CPU time.
+	cpu := e.cpu.update(value)
+	e.mu.Unlock()
+	e.offer(2, func() []byte { return encodeMetrics(value, cpu) }, len(value))
 }
 
 func (e *Exporter) offer(signal int, encode func() []byte, count int) {

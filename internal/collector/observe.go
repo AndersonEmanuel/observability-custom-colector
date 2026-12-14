@@ -57,6 +57,8 @@ func observe(
 				CPULimitMillicores:    cpuLimit(limits.CPU),
 				Restarts:              min(max(status.RestartCount, 0), telemetry.MaxRestarts),
 				LastTerminationReason: terminationReason(status.LastState.Terminated.Reason),
+				Node:                  pod.Spec.NodeName,
+				Image:                 status.Image,
 			})
 		}
 	}

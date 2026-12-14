@@ -32,6 +32,7 @@ type Pod struct {
 	Spec     struct {
 		Containers  []Container `json:"containers"`
 		HostNetwork bool        `json:"hostNetwork"`
+		NodeName    string      `json:"nodeName"`
 	} `json:"spec"`
 	Status struct {
 		Phase             string            `json:"phase"`
@@ -63,6 +64,7 @@ type Condition struct {
 // ContainerStatus is one container's restart history.
 type ContainerStatus struct {
 	Name         string `json:"name"`
+	Image        string `json:"image"`
 	RestartCount int64  `json:"restartCount"`
 	LastState    struct {
 		Terminated struct {

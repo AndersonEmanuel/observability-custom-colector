@@ -33,10 +33,10 @@ newer, and the OTLP receiver must be enabled in Tempo. Mimir with multitenancy n
 `COLLECTOR_EXPORT_TENANT`; otherwise the log says `status 401`. Without authentication, any pod
 that can reach these addresses can write, so limit access with a NetworkPolicy.
 
-Grafana receives five metrics, container logs and traces. Metric points have the Kubernetes labels
-`k8s.cluster.name`, `k8s.namespace.name`, `k8s.pod.name`, `k8s.container.name`,
-`log_sentinel.workload` and `service.name`, and the short labels `cluster`, `namespace`, `pod`, `container`, `workload` and `workload_type`. In Mimir, dots
-become underscores, for example `k8s_pod_name`.
+Grafana receives four standard metrics, container logs and traces. The metric labels are `cluster`,
+`namespace`, `pod`, `container`, `node`, `service.name`, `workload`, `workload_type`, and, when
+known, `image`. Dots become underscores in Prometheus label names. The Kubernetes `k8s.*` names
+remain resource attributes.
 It does not receive events, pod states or cluster resources. Grafana itself stores nothing here,
 so these URLs name Loki, Tempo and Mimir, or an OTLP gateway such as Grafana Alloy or Grafana
 Cloud. Loki uses `/otlp/v1/logs`; Tempo uses `/v1/traces` on port 4318.
@@ -61,10 +61,10 @@ For workload `my-app-dpl-2`, example queries are:
 - LogQL: `{service_name="my-app-dpl-2"} | log_sentinel_workload="my-app-dpl-2"`
 - TraceQL: `{ resource.service.name = "my-app-dpl-2" }`
 - TraceQL by workload: `{ resource.log_sentinel.workload = "my-app-dpl-2" }`
-- PromQL: `k8s_container_memory_usage_bytes{namespace="shop",service_name="my-app-dpl-2"}`
+- PromQL: `container_memory_working_set_bytes{namespace="shop",service_name="my-app-dpl-2"}`
 
-In LogQL, `log_sentinel_workload` is structured metadata, not a stream label. Mimir may add the
-metric unit to the PromQL name, depending on its settings.
+In LogQL, `log_sentinel_workload` is structured metadata, not a stream label. The metric names
+are the same with Mimir's suffix setting on or off.
 
 The `log_sentinel.workload` attribute joins logs, traces and metrics when the application name is
 different from the workload name.
@@ -280,9 +280,36 @@ Grafana Cloud: https://otlp-gateway-<zone>.grafana.net/otlp plus /v1/logs, /v1/t
 Elastic:       base address of your Elastic OTLP endpoint plus /v1/logs, /v1/traces, /v1/metrics; protobuf and ApiKey auth
 ```
 
-Metrics are gauges for `k8s.container.memory.usage`, `k8s.container.memory.limit`,
-`k8s.container.cpu.usage`, `k8s.container.cpu.limit` and `k8s.container.restart.count`; missing
-limits are omitted. Grafana Cloud and Elastic Cloud are external and need
+Metrics use the cAdvisor and kube-state-metrics names:
+
+| Metric | Type, unit | Labels specific to the metric |
+| --- | --- | --- |
+| `container_memory_working_set_bytes` | gauge, `By` | `image` |
+| `container_cpu_usage_seconds_total` | cumulative monotonic sum, `s` | `image` |
+| `kube_pod_container_resource_limits` | gauge | `resource=memory, unit=byte` or `resource=cpu, unit=core` |
+| `kube_pod_container_status_restarts_total` | cumulative monotonic sum | none |
+
+Missing limits are omitted. CPU is an estimated counter: metrics-server supplies a rate, which is
+added up between samples. It is not the counter of the kernel. A restart or gap above ten minutes starts a new counter. Use a `rate()`
+window containing at least two samples, at least twice `COLLECTOR_METRICS_INTERVAL`.
+
+For `my-app-dpl-2`:
+
+```promql
+container_memory_working_set_bytes{namespace="shop",service_name="my-app-dpl-2"}
+sum by (pod) (rate(container_cpu_usage_seconds_total{namespace="shop",service_name="my-app-dpl-2"}[5m]))
+container_memory_working_set_bytes{namespace="shop",service_name="my-app-dpl-2"}
+  / on (cluster, namespace, pod, container) kube_pod_container_resource_limits{resource="memory",unit="byte"}
+kube_pod_container_status_restarts_total{namespace="shop",service_name="my-app-dpl-2"}
+```
+
+The job is `namespace/service.name`, not `cadvisor` or `kube-state-metrics`. If those real metrics
+are also collected, duplicate series are expected; filter by `job` or turn off collector metrics.
+OTLP logs use Loki index labels `service_name`, `k8s_namespace_name`, `k8s_pod_name` and
+`k8s_container_name`, not Alloy's short `namespace`, `pod` and `container`. This depends on Loki's
+`otlp_config`.
+
+Grafana Cloud and Elastic Cloud are external and need
 `COLLECTOR_EXPORT_ALLOW_EXTERNAL=true`. Real products were not tested; tests use local HTTP
 servers and an independent protobuf wire reader.
 

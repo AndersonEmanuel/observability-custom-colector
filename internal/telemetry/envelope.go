@@ -61,6 +61,9 @@ type MetricSample struct {
 	CPULimitMillicores    *float64    `json:"cpu_limit_millicores"`
 	Restarts              int64       `json:"restarts"`
 	LastTerminationReason *string     `json:"last_termination_reason"`
+	// Node and Image are text from the cluster, only for the export: clean them before use.
+	Node  string `json:"-"`
+	Image string `json:"-"`
 }
 
 // PodStatus is one pod's phase and readiness.
