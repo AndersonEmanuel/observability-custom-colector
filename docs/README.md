@@ -1,0 +1,461 @@
+# log-sentinel-collector (Go)
+
+The collector runs once per monitored Kubernetes cluster. It reads pods, their owners, metrics and
+events through the Kubernetes HTTP API and sends them to Log Sentinel as `TelemetryBatch` v1, by
+REST or Kafka. Optionally it also sends the container logs of chosen namespaces and receives the
+traces of the applications in them. It never writes to the cluster and never reads Secrets or
+ConfigMaps.
+
+It replaces the [Python collector](../../../python/log-sentinel-collector/docs/README.md). The Go
+collector has grouped settings; the Python collector keeps its old names. The reasons are in
+[ADR-0016](../../../docs/adr/0016-go-collector.md). Logs and traces are new here
+([ADR-0017](../../../docs/adr/0017-collector-logs-and-traces.md)).
+
+## Without a central instance
+
+The collector can send cleaned telemetry directly to Grafana-compatible OTLP endpoints.
+This is a complete minimal example; add the Kubernetes token and CA files in the usual way:
+
+```text
+COLLECTOR_CLUSTER_NAME=prod-a
+COLLECTOR_KUBERNETES_NAMESPACES=shop
+COLLECTOR_KUBERNETES_URL=https://kubernetes.default.svc
+COLLECTOR_LOGS_ENABLED=true
+COLLECTOR_TRACES_ENABLED=true
+COLLECTOR_TRACES_PORT=4318
+COLLECTOR_EXPORT_LOGS_URL=https://loki.example/otlp/v1/logs
+COLLECTOR_EXPORT_TRACES_URL=https://tempo.example/otlp/v1/traces
+COLLECTOR_EXPORT_METRICS_URL=https://mimir.example/otlp/v1/metrics
+```
+
+Grafana receives five metrics (memory and CPU usage and limits, plus restart count), container
+logs and traces. It does not receive events, pod states or cluster resources. Grafana itself
+stores nothing here, so the URLs name Loki, Tempo and Mimir, or an OTLP gateway such as Grafana
+Alloy or Grafana Cloud. Set `COLLECTOR_EXPORT_ALLOW_EXTERNAL=true` for public HTTPS endpoints.
+
+To add the central instance later, set either the REST settings or the Kafka settings, then add
+the central OTLP settings when logs or traces should also be sent there. The export URLs may stay.
+
+## Running
+
+```bash
+docker build -f deploy/docker/collector-go.Dockerfile -t log-sentinel-collector:dev .
+kubectl apply -k deploy/k8s/overlays/collector-example          # REST
+kubectl apply -k deploy/k8s/overlays/collector-example-kafka    # Kafka
+```
+
+From source, in `go/log-sentinel-collector`: `go run ./cmd/log-sentinel-collector`.
+
+Invalid or missing settings stop the process with exit code 2 and a message naming the variable.
+SIGTERM stops it with exit code 0; batches still waiting are lost, because the buffer is only in
+memory.
+
+## One cycle
+
+Every `COLLECTOR_METRICS_INTERVAL` the collector:
+
+1. lists the pods of each allowed namespace, plus ReplicaSets and Jobs, so that a pod is named by
+   its Deployment, StatefulSet, DaemonSet, CronJob or Job;
+2. reads `metrics.k8s.io`. Without metrics-server no memory or CPU sample is sent; pod readiness
+   and events still are, and the service shows `metrics_unavailable`;
+3. converts the pod events that are new or whose count changed (`BackOff`, `Unhealthy`,
+   `FailedScheduling`, `OOMKilled`, `Failed`);
+4. packs everything into batches below 900 KiB and sends them, oldest first.
+
+When metrics-server answers but has no usage for a container, the sample is sent with 0 bytes: a
+container that keeps crashing has no usage, and its restart count and last termination reason are
+what matters.
+
+An object with an invalid name, a wrong type or an invalid owner is left out and counted in
+`skipped`; the others are still sent. An invalid limit is reported as "no limit". If the Kubernetes
+API fails, the cycle is abandoned and the next one starts at the next interval.
+
+A namespace where the service account may not list pods, ReplicaSets or Jobs (HTTP 403) is left out
+and the others are still collected. The collector logs its name when the list changes, and the
+count in every cycle. If no namespace is readable, the cycle fails with `http_403`. When only
+metrics are forbidden, the namespace has no memory and CPU samples; when only events are, it has no
+events.
+
+## Cluster resources
+
+Off by default. `COLLECTOR_RESOURCES_ENABLED=true` turns them on, and `COLLECTOR_RESOURCES_KINDS`
+names the kinds to report, all of them by default:
+`persistentvolumeclaims`, `ingresses`, `routes`, `services`, `deployments`, `statefulsets`,
+`daemonsets`, `horizontalpodautoscalers`, `cronjobs`, `resourcequotas`, `jobs`, `poddisruptionbudgets`,
+`deploymentconfigs`, `builds`, `imagestreams`, `certificates` and `httproutes`. Update the central
+instance first: an older one refuses batches that carry resources.
+
+A reader of its own lists them every `COLLECTOR_RESOURCES_INTERVAL`, so it never delays the
+metrics. The next cycle sends the result, once. What cannot be read is left out, for that kind and
+namespace only: a kind the cluster does not have (404) quietly, the others named in the log once per
+change. At most `COLLECTOR_METRICS_MAX_OBJECTS` objects are kept.
+
+The state of a resource is the worst of its reasons, and `healthy` without any:
+
+| Reason | Kind | When | State |
+| --- | --- | --- | --- |
+| `pvc_lost` | PersistentVolumeClaim | Its volume is gone. | critical |
+| `pvc_pending` * | PersistentVolumeClaim | It has no volume yet. | degraded |
+| `resize_pending` | PersistentVolumeClaim | A resize has not finished. | degraded |
+| `no_ready_endpoints` * | Service | It selects pods and none is ready. | degraded |
+| `backend_missing` | Ingress, Route | It names a Service that does not exist. | critical |
+| `backend_unavailable` * | Ingress, Route | One of its Services selects pods and none is ready. | critical |
+| `no_address` * | Ingress | No load balancer gave it an address. | degraded |
+| `route_not_admitted` | Route, HTTPRoute | A parent refused it and none admitted it. | critical |
+| `replicas_unavailable` | Deployment, StatefulSet, DaemonSet, DeploymentConfig | Fewer pods available than wanted. | degraded; critical with none |
+| `rollout_stuck` | Deployment, DeploymentConfig | The condition `Progressing` is False. | degraded |
+| `at_max_replicas` | HorizontalPodAutoscaler | It cannot grow any more. | degraded |
+| `scaling_inactive` | HorizontalPodAutoscaler | It cannot scale, and nobody turned it off. | degraded |
+| `last_run_failed` | CronJob | The last run ended without success. | degraded |
+| `quota_near_limit`, `quota_exhausted` | ResourceQuota | A resource reached 90%, or 100%. | degraded, critical |
+| `not_readable` | Service, Ingress, Route | Services or EndpointSlices could not be read. | unknown |
+| `job_failed` | Job | A non-CronJob-owned Job has a Failed condition. | degraded |
+| `below_minimum_healthy` | PodDisruptionBudget | Current healthy pods are below the desired number. | degraded |
+| `build_failed` | builds | Its newest finished BuildConfig build is Failed or Error. | degraded |
+| `import_failed` | ImageStream | A tag reports ImportSuccess False. | degraded |
+| `certificate_expired`, `certificate_not_ready` | Certificate | It is expired, or not Ready after 5 minutes. | critical |
+| `renewal_overdue` | Certificate | Renewal time passed by more than 24 hours. | degraded |
+| `references_unresolved` | HTTPRoute | A parent reports ResolvedRefs False. | critical |
+| `volume_near_limit`, `volume_full` | PersistentVolumeClaim | Used space or inodes reach 85%, or 95%. | degraded, critical |
+
+\* Not in the first 5 minutes of the resource.
+
+Each one also carries a few short texts:
+
+| Kind | Details |
+| --- | --- |
+| persistentvolumeclaims | `phase`, `capacity`, `requested`, `storage_class`, `access_modes`, `used_percent`, `inodes_used_percent` |
+| ingresses | `class`, `hosts`, `address`, `backends`, `tls` |
+| routes | `hosts`, `backends`, `tls` (the termination) |
+| services | `type`, `ports`, `ready_endpoints` |
+| deployments | `desired`, `available` |
+| statefulsets | `desired`, `available` |
+| daemonsets | `desired`, `available` |
+| horizontalpodautoscalers | `min_replicas`, `max_replicas`, `current_replicas` |
+| cronjobs | `schedule`, `suspended`, `last_schedule`, `last_success` |
+| resourcequotas | `highest_usage`: the fullest resource and its percentage |
+| jobs | `last_result`, `finished_at` |
+| poddisruptionbudgets | `current_healthy`, `desired_healthy`, `disruptions_allowed` |
+| deploymentconfigs | `desired`, `available` |
+| builds | `last_result`, `finished_at` (the name is the BuildConfig) |
+| imagestreams | `failed_tags` |
+| certificates | `hosts`, `expires_at`, `renews_at` |
+| httproutes | `hosts` |
+
+A list shows up to 5 names and how many more there are, as in `a, b, c, d, e (+2)`.
+
+Private keys, certificate Secrets, annotations, labels, environment, templates, build source and
+strategy, image references and condition messages are skipped as they are read.
+
+### Used space of volumes
+
+Set `COLLECTOR_RESOURCES_VOLUME_USAGE_URL` to enable usage. It needs
+`persistentvolumeclaims` among the selected kinds. The OpenShift example is the Thanos
+Querier on port 9092. Its query is limited to one namespace and carries the service account
+token, so only HTTPS and a private address are accepted. The CA defaults to the mounted
+service CA; override it with `COLLECTOR_RESOURCES_VOLUME_USAGE_CA_FILE`.
+
+At 85% of space or inodes, the claim gets `volume_near_limit` and is degraded. At 95%,
+it gets `volume_full` and is critical. A failed or refused query is logged once per change
+with a fixed reason. The list of claims keeps its state and has no usage details.
+
+The `view` ClusterRole allows all of this. Without it, apply the example overlay
+`deploy/k8s/overlays/collector-example-resources-role` once for each application namespace.
+None of this was tested on a real OpenShift cluster yet.
+
+## Container logs
+
+Set `COLLECTOR_LOGS_ENABLED=true` and `COLLECTOR_CENTRAL_OTLP_URL`, and allow `get` on
+`pods/log` in those namespaces. In every interval the collector asks the Kubernetes API for the new
+lines of each container and sends them to the central OTLP receiver, where they follow the same
+analysis as a log file. The service is named `cluster/namespace/workload`.
+
+- Lines that continue a stack trace (indented, or starting with `Caused by:`) join the line before
+  them. The level is taken from JSON (`level`, `severity`, `lvl`), `level=` or a word such as
+  `ERROR` at the start of the line.
+- A line is sent once. If the central instance is unavailable nothing is kept in memory: the lines
+  are read again in the next cycle.
+- When a container restarts, the end of the previous run is sent first. It usually says why.
+- Nothing from before the collector started is sent.
+- Limits: 8 KiB per record, 256 KiB per container and read, `COLLECTOR_LOGS_MAX_SIZE` per cycle.
+  A cycle that reaches its limit continues with the next container in the following one. A
+  container more than 10 minutes behind jumps forward and is counted in `gaps`.
+
+Not collected: init containers, pods that finished, and lines that the node rotated away between
+two cycles. For an application that writes more than a few MiB per minute, mount its log volume in
+Log Sentinel instead.
+
+## Traces
+
+Set `COLLECTOR_TRACES_ENABLED=true` and `COLLECTOR_CENTRAL_OTLP_URL`, and point the OpenTelemetry
+SDK of the applications at the collector:
+
+```bash
+OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://log-sentinel-collector.<namespace>.svc:4318/v1/traces
+OTEL_EXPORTER_OTLP_TRACES_PROTOCOL=http/protobuf    # or http/json
+OTEL_TRACES_SAMPLER=parentbased_traceidratio
+OTEL_TRACES_SAMPLER_ARG=0.1                         # 10% of the traces
+```
+
+gRPC (port 4317) is not supported. The collector finds the sender by its address among the pods of
+the last cycle, and writes the cluster, namespace, workload and pod itself. So:
+
+- a pod answers 503 until the first cycle after it starts, and the SDK tries again;
+- a pod on the host network, or behind a service mesh or proxy that hides its address, cannot send;
+- a pod of a monitored namespace outside `COLLECTOR_TRACES_NAMESPACES` gets 403.
+
+Kept from a span: name, kind, times, status, up to 32 text attributes of 512 bytes, and the type and
+message of a recorded exception. Dropped: headers, cookies, bodies, query strings, bind values,
+tokens, message contents, arrays, links and other events. In database statements the values become
+`?`; for Redis and Memcached only the command is kept.
+
+Limits: 2 MiB per request after decompression, 2,000 spans, 3 requests at a time and 512
+connections. A busy collector answers 503 with `Retry-After`.
+
+## Optional OTLP destinations
+
+The collector can also send cleaned data as OTLP/HTTP protobuf. Set one URL per signal. The
+authorization file is optional; when present it contains the complete `Authorization` value. This
+path is best effort and never delays Log Sentinel.
+
+```text
+Loki:          COLLECTOR_EXPORT_LOGS_URL=https://loki:3100/otlp/v1/logs
+Tempo:         COLLECTOR_EXPORT_TRACES_URL=https://tempo:4318/v1/traces
+Mimir:         COLLECTOR_EXPORT_METRICS_URL=https://mimir:8080/otlp/v1/metrics
+Grafana Cloud: https://otlp-gateway-<zone>.grafana.net/otlp plus /v1/logs, /v1/traces, /v1/metrics; Basic auth
+Elastic:       base address of your Elastic OTLP endpoint plus /v1/logs, /v1/traces, /v1/metrics; protobuf and ApiKey auth
+```
+
+Metrics are gauges for `k8s.container.memory.usage`, `k8s.container.memory.limit`,
+`k8s.container.cpu.usage`, `k8s.container.cpu.limit` and `k8s.container.restart.count`; missing
+limits are omitted. Grafana Cloud and Elastic Cloud are external and need
+`COLLECTOR_EXPORT_ALLOW_EXTERNAL=true`. Real products were not tested; tests use local HTTP
+servers and an independent protobuf wire reader.
+
+The settings are in [Extra OTLP destination](#extra-otlp-destination).
+
+The overlay `collector-example-export` holds an example Secret. Manage the real one outside Git, or
+leave out both the Secret and `COLLECTOR_EXPORT_AUTHORIZATION_FILE` when the destination needs no credential.
+
+Limits: the three signals share 8 MiB of memory, and the oldest request is dropped when it is full. A
+request is tried 3 times. What was sent and dropped is logged once a minute, with the last reason. A
+trace may arrive twice when the application retries because Log Sentinel did not accept it.
+
+## Settings
+
+Names follow one pattern, `COLLECTOR_<GROUP>_<PROPERTY>`, like the environment variables of Spring
+Boot. The property is how the same setting is written there. There is no configuration file.
+
+- `_ENABLED` turns a feature on: `true` or `false`.
+- A duration has a unit (`30s`, `5m`, `1h`) and so has a size (`512KB`, `4MB`).
+- `_FILE` is the path of a file, and `_NAMESPACES` a list separated by commas.
+- A setting of a feature that is off is an error, because it would have no effect. An unknown
+  `COLLECTOR_*` name is only a warning in the log.
+
+### Cluster and Kubernetes
+
+| Variable | Property | Default | Meaning |
+| --- | --- | --- | --- |
+| `COLLECTOR_CLUSTER_NAME` | `cluster.name` | required | Registered cluster name. |
+| `COLLECTOR_KUBERNETES_NAMESPACES` | `kubernetes.namespaces` | required | Namespaces to monitor, at most 1,000. Empty is refused: it never means every namespace. |
+| `COLLECTOR_KUBERNETES_URL` | `kubernetes.url` | `https://kubernetes.default.svc` | Kubernetes API. |
+| `COLLECTOR_KUBERNETES_TOKEN_FILE` | `kubernetes.token-file` | in-cluster service account | Its token. |
+| `COLLECTOR_KUBERNETES_CA_FILE` | `kubernetes.ca-file` | in-cluster service account | The CA of the API. |
+
+### Metrics and delivery
+
+| Variable | Property | Default | Meaning |
+| --- | --- | --- | --- |
+| `COLLECTOR_METRICS_INTERVAL` | `metrics.interval` | `60s` | `15s` to `5m`. Time between two cycles. |
+| `COLLECTOR_METRICS_MAX_OBJECTS` | `metrics.max-objects` | 10000 | 1 to 100,000. Objects of each kind read in a cycle, event ids remembered and cluster resources kept. The others are counted in `skipped`. |
+| `COLLECTOR_DELIVERY_BATCH_SIZE` | `delivery.batch-size` | 1000 | 1 to 10,000 samples, pods, events and resources in a batch. |
+| `COLLECTOR_DELIVERY_MAX_AGE` | `delivery.max-age` | `15m` | `1m` to `24h`. How long an undelivered batch waits. |
+
+### Central instance
+
+When a central instance is used, set exactly one of REST and Kafka; both are refused. Without a
+central instance, set at least one export URL instead. REST posts to
+`/api/v1/intake/telemetry`:
+
+| Variable | Property | Default | Meaning |
+| --- | --- | --- | --- |
+| `COLLECTOR_CENTRAL_URL` | `central.url` | required without Kafka | API base URL. Use `https`: with `http` the token travels in clear text, and a warning is logged at startup. A URL with credentials or a query is refused. |
+| `COLLECTOR_CENTRAL_TOKEN_FILE` | `central.token-file` | required without Kafka | File holding the cluster token. |
+| `COLLECTOR_CENTRAL_OTLP_URL` | `central.otlp-url` | none | Base URL of the OTLP receiver. Required with logs or traces, refused without both. |
+| `COLLECTOR_CENTRAL_OTLP_TOKEN_FILE` | `central.otlp-token-file` | the central token file | Required with Kafka, which has no such token. |
+
+Kafka publishes to `telemetry.<cluster>`, with an idempotent producer that waits at most 10 seconds
+for every in-sync replica:
+
+| Variable | Property | Default | Meaning |
+| --- | --- | --- | --- |
+| `COLLECTOR_KAFKA_BOOTSTRAP_SERVERS` | `kafka.bootstrap-servers` | none | Comma-separated `host:port` list. Setting it selects Kafka. |
+| `COLLECTOR_KAFKA_USERNAME` | `kafka.username` | required with Kafka | The cluster's producer user. |
+| `COLLECTOR_KAFKA_PASSWORD_FILE` | `kafka.password-file` | required with Kafka | File holding its password, read at startup. |
+| `COLLECTOR_KAFKA_CA_FILE` | `kafka.ca-file` | system trust store | PEM of the CA that signed the broker certificate. Refused together with plaintext. |
+| `COLLECTOR_KAFKA_SASL_MECHANISM` | `kafka.sasl-mechanism` | `SCRAM-SHA-512` | Or `SCRAM-SHA-256`. |
+| `COLLECTOR_KAFKA_ALLOW_PLAINTEXT` | `kafka.allow-plaintext` | `false` | `true` turns TLS off: local development only. |
+
+The Kubernetes token and the central token are read again on every request, so a rotated Secret is
+used without a restart. The Kafka password is not: restart the collector after changing it.
+
+### Logs, traces and cluster resources
+
+| Variable | Property | Default | Meaning |
+| --- | --- | --- | --- |
+| `COLLECTOR_LOGS_ENABLED` | `logs.enabled` | `false` | Sends container logs. |
+| `COLLECTOR_LOGS_NAMESPACES` | `logs.namespaces` | all monitored | Only these, each one monitored. |
+| `COLLECTOR_LOGS_MAX_SIZE` | `logs.max-size` | `4MB` | `256KB` to `64MB`. Log text read per interval. |
+| `COLLECTOR_TRACES_ENABLED` | `traces.enabled` | `false` | Receives traces from the pods. |
+| `COLLECTOR_TRACES_NAMESPACES` | `traces.namespaces` | all monitored | Only these, each one monitored. |
+| `COLLECTOR_TRACES_PORT` | `traces.port` | 4318 | 1024 to 65535. Opened only when traces are on. |
+| `COLLECTOR_RESOURCES_ENABLED` | `resources.enabled` | `false` | Sends the state of [cluster resources](#cluster-resources). |
+| `COLLECTOR_RESOURCES_KINDS` | `resources.kinds` | `all` | Only these kinds. |
+| `COLLECTOR_RESOURCES_INTERVAL` | `resources.interval` | `5m` | `1m` to `1h`. Time between two readings. |
+| `COLLECTOR_RESOURCES_VOLUME_USAGE_URL` | `resources.volume-usage-url` | none | HTTPS namespace-scoped Prometheus URL; requires `persistentvolumeclaims`. |
+| `COLLECTOR_RESOURCES_VOLUME_USAGE_CA_FILE` | `resources.volume-usage-ca-file` | OpenShift service CA | CA for the volume-usage URL. |
+
+For logs and traces the central instance needs `INGEST__OTLP__CLUSTER_TOKENS=true`, and
+`TRACES__ENABLED=true` for traces
+([configuration](../../../python/log-sentinel-config/docs/configuration.md)).
+
+### Extra OTLP destination
+
+See [Optional OTLP destinations](#optional-otlp-destinations).
+
+| Variable | Property | Default | Meaning |
+| --- | --- | --- | --- |
+| `COLLECTOR_EXPORT_LOGS_URL` | `export.logs-url` | none | Full OTLP/HTTP URL. Needs the logs on. |
+| `COLLECTOR_EXPORT_TRACES_URL` | `export.traces-url` | none | Full OTLP/HTTP URL. Needs the traces on. |
+| `COLLECTOR_EXPORT_METRICS_URL` | `export.metrics-url` | none | Full OTLP/HTTP URL. |
+| `COLLECTOR_EXPORT_AUTHORIZATION_FILE` | `export.authorization-file` | none | File with the complete `Authorization` value. |
+| `COLLECTOR_EXPORT_CA_FILE` | `export.ca-file` | none | Private CA bundle. |
+| `COLLECTOR_EXPORT_TENANT` | `export.tenant` | none | `X-Scope-OrgID` value, at most 256 printable ASCII characters. |
+| `COLLECTOR_EXPORT_ALLOW_EXTERNAL` | `export.allow-external` | `false` | Public addresses need `true` and HTTPS. |
+
+## Operations on OpenShift
+
+The example overlay is namespaced and has no central-instance Secret or central egress rule.
+Replace the three destination URLs and the export authorization value, then apply it:
+
+```bash
+oc apply -k deploy/k8s/overlays/collector-example-grafana
+oc -n shop rollout status deployment/log-sentinel-collector
+oc -n shop logs deployment/log-sentinel-collector
+```
+
+Grant the collector read access to `pods/log` in every namespace whose logs it should collect.
+The trace Service accepts traffic only from namespaces labelled for traces. Adjust the export
+NetworkPolicy egress address to the Loki, Tempo and Mimir gateway address before applying.
+
+### Old names
+
+The collector does not start with one of these, and the error says the new name. A number of seconds or
+KB now needs its unit: `60` becomes `60s`, and `4096` becomes `4096KB`.
+
+| Old | New |
+| --- | --- |
+| `COLLECTOR_CLUSTER` | `COLLECTOR_CLUSTER_NAME` |
+| `COLLECTOR_NAMESPACES` | `COLLECTOR_KUBERNETES_NAMESPACES` |
+| `COLLECTOR_KUBE_API_URL` | `COLLECTOR_KUBERNETES_URL` |
+| `COLLECTOR_KUBE_TOKEN_PATH` | `COLLECTOR_KUBERNETES_TOKEN_FILE` |
+| `COLLECTOR_KUBE_CA_PATH` | `COLLECTOR_KUBERNETES_CA_FILE` |
+| `COLLECTOR_CENTRAL_TOKEN_PATH` | `COLLECTOR_CENTRAL_TOKEN_FILE` |
+| `COLLECTOR_OTLP_URL` | `COLLECTOR_CENTRAL_OTLP_URL` |
+| `COLLECTOR_OTLP_TOKEN_PATH` | `COLLECTOR_CENTRAL_OTLP_TOKEN_FILE` |
+| `COLLECTOR_SAMPLING_INTERVAL_SECONDS` | `COLLECTOR_METRICS_INTERVAL` |
+| `COLLECTOR_MAX_CACHE_ITEMS` | `COLLECTOR_METRICS_MAX_OBJECTS` |
+| `COLLECTOR_MAX_BATCH_ITEMS` | `COLLECTOR_DELIVERY_BATCH_SIZE` |
+| `COLLECTOR_BUFFER_SECONDS` | `COLLECTOR_DELIVERY_MAX_AGE` |
+| `COLLECTOR_LOG_NAMESPACES` | `COLLECTOR_LOGS_NAMESPACES` |
+| `COLLECTOR_LOG_MAX_CYCLE_KB` | `COLLECTOR_LOGS_MAX_SIZE` |
+| `COLLECTOR_TRACE_NAMESPACES` | `COLLECTOR_TRACES_NAMESPACES` |
+| `COLLECTOR_TRACE_PORT` | `COLLECTOR_TRACES_PORT` |
+| `COLLECTOR_RESOURCES` | `COLLECTOR_RESOURCES_KINDS` |
+| `COLLECTOR_RESOURCES_INTERVAL_SECONDS` | `COLLECTOR_RESOURCES_INTERVAL` |
+| `COLLECTOR_EXPORT_AUTH_PATH` | `COLLECTOR_EXPORT_AUTHORIZATION_FILE` |
+| `COLLECTOR_EXPORT_CA_PATH` | `COLLECTOR_EXPORT_CA_FILE` |
+| `COLLECTOR_KAFKA_PASSWORD_PATH` | `COLLECTOR_KAFKA_PASSWORD_FILE` |
+| `COLLECTOR_KAFKA_CA_PATH` | `COLLECTOR_KAFKA_CA_FILE` |
+
+Every old name is refused at startup. Unknown `COLLECTOR_*` names produce one warning with at most
+20 cleaned names and no values.
+
+The Kubernetes token and the central token are read again on every request, so a rotated Secret is
+used without a restart. The Kafka password is not: restart the collector after changing it.
+
+## Delivery
+
+| Answer | What happens to the batch |
+| --- | --- |
+| 2xx, or the Kafka acknowledgement | Delivered. |
+| 408, 425, 429, 500, 502, 503, 504 or no answer | Up to 4 attempts, honoring `Retry-After` up to 60 seconds; then it waits for the next cycle. |
+| 401, 403 and any other status | It waits for the next cycle: a credential is fixed outside the collector. |
+| 400, 404, 409, 413, 415, 422, or a Kafka message too large | Dropped, so it does not block the ones behind it. |
+
+Waiting batches are compressed in memory. The oldest are dropped when they have waited longer than
+`COLLECTOR_DELIVERY_MAX_AGE` or when the buffer passes 16 MiB. A batch sent twice keeps its
+`batch_id`, and the central instance stores it once.
+
+## Security
+
+- Event messages lose control and bidirectional characters, have credentials (key/value pairs,
+  `Bearer` and `Basic` values, JWTs, passwords in URLs) and e-mail addresses masked, and are cut to
+  1 KiB. Masking is a best effort on free text.
+- Logs go to stderr with counts and fixed reasons only.
+- Container logs get the same masking, plus private keys and common cloud and Git tokens, before
+  they leave the cluster.
+- The image is one static binary on an empty base, running as user 10001 or, on OpenShift, as the
+  user the namespace assigns. It opens a port only when traces are on.
+
+## Memory
+
+The manifests request 50m of CPU and 64 MiB, and allow 1 CPU and 128 MiB. Measured on 2026-12-14 in
+Linux containers with a fake Kubernetes API: 2,000 pods with 4,000 containers in 100 namespaces, 80,000
+log lines and 6,000 spans per minute, and 9,700 objects for the cluster resources, read every minute
+instead of every 5:
+
+| What is on | Limits | CPU on average | Peak of the container's memory | Result |
+| --- | --- | --- | --- | --- |
+| Metrics and resources | 0.25 CPU, 64 MiB | 0.05 | 39 MiB | All delivered |
+| Metrics, resources, logs, traces and export | 1 CPU, 128 MiB | 0.22 | 57 MiB | All delivered |
+| The same | 0.2 CPU, 128 MiB | 0.20 | 52 MiB | Logs fell behind: about 1,500 of 4,000 containers per cycle |
+
+With logs on, the CPU limit matters more than the memory. The central instance answered all the time
+in this test.
+
+The Python collector was compared on 2026-12-13, in containers limited to 64 MiB, with a
+fake Kubernetes API serving 2,000 pods of 3 containers (about 7 KB per pod), a 15-second interval
+and REST delivery:
+
+| Collector | Result after 65 seconds |
+| --- | --- |
+| Go, image settings `GOGC=50` | Running; peak resident memory 19 MiB |
+| Go, default `GOGC` | Running; peak resident memory 24 MiB |
+| Python | Killed for lack of memory (exit code 137) |
+
+The buffer was empty in this test. After a long outage it can add up to 16 MiB.
+
+## Troubleshooting
+
+| Log or symptom | Cause and fix |
+| --- | --- |
+| `kubernetes pods: http_401` or `http_403` | The service account or its RBAC. Run `deploy/k8s/collector-rbac-test.sh`. |
+| `kubernetes pods: certificate_refused` | `COLLECTOR_KUBERNETES_CA_FILE` is not the CA of `COLLECTOR_KUBERNETES_URL`. |
+| `kubernetes pods: timeout` or `unreachable` | The NetworkPolicy or the API address. |
+| `namespaces skipped` | The service account has no role in those namespaces. Bind one, or remove them from `COLLECTOR_KUBERNETES_NAMESPACES`. |
+| `container logs` with `forbidden` above 0 | `pods/log` is not allowed: apply the `collector-logs` component or bind `view`. |
+| `log delivery postponed` with `http_401` | `INGEST__OTLP__CLUSTER_TOKENS` is off in the central instance, or the cluster is revoked. |
+| `traces` with `unknown_sender` above 0 | A pod newer than the last cycle, on the host network, or behind a proxy that hides its address. |
+| `traces rejected` with `http_404` | `TRACES__ENABLED` is off in the central instance. |
+| `resources left out` with `http_403` | The service account may not list that kind there: see [Cluster resources](#cluster-resources). |
+| `metrics=false` | metrics-server is missing or down. |
+| `telemetry delivery postponed` with `http_401` or `http_403` | The cluster token is wrong, revoked or belongs to another cluster. Rotate it; the file is read again. |
+| `telemetry batch rejected` with `http_422` | The central instance is older than the collector, or the data is older than its retention. |
+| `telemetry delivery postponed` with `kafka_error` or `kafka_timeout` | Broker address, CA, SCRAM user, topic `telemetry.<cluster>` or its ACL. |
+| `skipped` above 0 | Objects with invalid fields, or more objects than `COLLECTOR_METRICS_MAX_OBJECTS`. |
+
+## Testing
+
+`bash scripts/ci/go.sh` runs every gate. The tests use local HTTP servers and an in-process Kafka
+(`kfake`, a test-only dependency), so they need no Docker.

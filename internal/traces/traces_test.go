@@ -1,0 +1,400 @@
+package traces
+
+import (
+	"bytes"
+	"compress/gzip"
+	"context"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"io"
+	"log/slog"
+	"math"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"strings"
+	"testing"
+	"time"
+
+	"andersonemanuel/log-sentinel-collector/internal/config"
+	"andersonemanuel/log-sentinel-collector/internal/delivery"
+	"andersonemanuel/log-sentinel-collector/internal/export"
+	"andersonemanuel/log-sentinel-collector/internal/inventory"
+	"andersonemanuel/log-sentinel-collector/internal/otlp"
+)
+
+const (
+	traceID = "0af7651916cd43dd8448eb211c80319c"
+	spanID  = "b7ad6b7169203331"
+)
+
+// --- a protobuf writer for the tests
+
+func tag(id, wire uint64) []byte { return binary.AppendUvarint(nil, id<<3|wire) }
+
+func bytesField(id uint64, parts ...[]byte) []byte {
+	body := bytes.Join(parts, nil)
+	return append(binary.AppendUvarint(tag(id, wireBytes), uint64(len(body))), body...)
+}
+
+func text(id uint64, value string) []byte { return bytesField(id, []byte(value)) }
+
+func varint(id, value uint64) []byte { return binary.AppendUvarint(tag(id, wireVarint), value) }
+
+func fixed64(id, value uint64) []byte {
+	return binary.LittleEndian.AppendUint64(tag(id, wireFixed64), value)
+}
+
+func attribute(id uint64, key string, value []byte) []byte {
+	return bytesField(id, text(1, key), bytesField(2, value))
+}
+
+func rawHex(t *testing.T, value string) []byte {
+	t.Helper()
+	raw, err := hex.DecodeString(value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
+func protobufRequest(t *testing.T) []byte {
+	t.Helper()
+	span := bytesField(2,
+		bytesField(1, rawHex(t, traceID)), bytesField(2, rawHex(t, spanID)), bytesField(4, rawHex(t, "00f067aa0ba902b7")),
+		text(5, "GET /pay/7?token=hunter2"), varint(6, 2), fixed64(7, 1_000), fixed64(8, 5_000),
+		attribute(9, "http.request.method", text(1, "GET")),
+		attribute(9, "http.response.status_code", varint(3, 500)),
+		attribute(9, "retry", varint(2, 1)),
+		attribute(9, "ratio", fixed64(4, math.Float64bits(0.5))),
+		attribute(9, "list", bytesField(5, text(1, "x"))),
+		bytesField(11, fixed64(1, 2_000), text(2, "exception"),
+			attribute(3, "exception.type", text(1, "IOError")),
+			attribute(3, "exception.stacktrace", text(1, "at x"))),
+		bytesField(13, []byte("link")), bytesField(15, text(2, "boom"), varint(3, 2)),
+		append(tag(16, wireFixed32), 1, 0, 0, 0),
+	)
+	return bytesField(1, // the spans come before their resource, which is valid
+		bytesField(2, span),
+		bytesField(1, attribute(1, "service.name", text(1, "payments")),
+			attribute(1, "k8s.namespace.name", text(1, "somebody-else"))),
+	)
+}
+
+const jsonRequest = `{"resourceSpans":[{"resource":{"attributes":[
+	{"key":"service.name","value":{"stringValue":"payments"}},
+	{"key":"k8s.namespace.name","value":{"stringValue":"somebody-else"}}]},
+	"scopeSpans":[{"spans":[{"traceId":"0AF7651916CD43DD8448EB211C80319C","spanId":"b7ad6b7169203331",
+	"parentSpanId":"00f067aa0ba902b7","name":"GET /pay/7?token=hunter2","kind":2,
+	"startTimeUnixNano":"1000","endTimeUnixNano":5000,
+	"attributes":[{"key":"http.request.method","value":{"stringValue":"GET"}},
+		{"key":"http.response.status_code","value":{"intValue":"500"}},
+		{"key":"retry","value":{"boolValue":true}},{"key":"ratio","value":{"doubleValue":0.5}},
+		{"key":"list","value":{"arrayValue":{}}}],
+	"events":[{"name":"exception","attributes":[{"key":"exception.type","value":{"stringValue":"IOError"}}]}],
+	"status":{"code":2,"message":"boom"}}]}]}]}`
+
+type fakeTransport struct {
+	result delivery.Result
+	reason string
+	bodies []string
+}
+
+func (f *fakeTransport) Close() {}
+
+func (f *fakeTransport) Send(_ context.Context, body []byte) (delivery.Result, string) {
+	f.bodies = append(f.bodies, string(body))
+	return f.result, f.reason
+}
+
+func newTestServer(t *testing.T) (*Server, *fakeTransport) {
+	t.Helper()
+	pods := &inventory.Inventory{}
+	pods.Set([]inventory.Pod{
+		{Namespace: "shop", Name: "pay-1", Workload: "pay", WorkloadKind: "StatefulSet", Addresses: []netip.Addr{netip.MustParseAddr("10.0.0.1")}},
+		{Namespace: "hr", Name: "hr-1", Workload: "hr", WorkloadKind: "Pod", Addresses: []netip.Addr{netip.MustParseAddr("10.0.0.2")}},
+	})
+	transport := &fakeTransport{result: delivery.Delivered}
+	server, err := Listen(0, "prod-a", []string{"shop"}, pods, transport, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = server.listener.Close() })
+	return server, transport
+}
+
+type call struct {
+	method, path, from, media, encoding string
+	body                                []byte
+}
+
+func send(server *Server, c call) *httptest.ResponseRecorder {
+	request := httptest.NewRequest(orElse(c.method, http.MethodPost), orElse(c.path, otlp.TracesPath), bytes.NewReader(c.body))
+	request.RemoteAddr = orElse(c.from, "10.0.0.1:5000")
+	request.Header.Set("Content-Type", orElse(c.media, "application/json"))
+	request.Header.Set("Content-Encoding", c.encoding)
+	recorder := httptest.NewRecorder()
+	server.ServeHTTP(recorder, request)
+	return recorder
+}
+
+func orElse(value, fallback string) string {
+	if value == "" {
+		return fallback
+	}
+	return value
+}
+
+func zip(t *testing.T, data []byte) []byte {
+	t.Helper()
+	var out bytes.Buffer
+	writer := gzip.NewWriter(&out)
+	if _, err := writer.Write(data); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return out.Bytes()
+}
+
+func TestBothEncodingsGiveTheSameSpansWithTheSendersIdentity(t *testing.T) {
+	want := `{"resourceSpans":[{"resource":{"attributes":[` +
+		`{"key":"k8s.cluster.name","value":{"stringValue":"prod-a"}},{"key":"k8s.namespace.name","value":{"stringValue":"shop"}},` +
+		`{"key":"k8s.pod.name","value":{"stringValue":"pay-1"}},{"key":"log_sentinel.workload","value":{"stringValue":"pay"}},` +
+		`{"key":"k8s.statefulset.name","value":{"stringValue":"pay"}},{"key":"service.name","value":{"stringValue":"payments"}}]},` +
+		`"scopeSpans":[{"spans":[{"traceId":"` + traceID + `","spanId":"` + spanID + `","parentSpanId":"00f067aa0ba902b7",` +
+		`"name":"GET /pay/7","kind":2,"startTimeUnixNano":"1000","endTimeUnixNano":"5000","attributes":[` +
+		`{"key":"exception.type","value":{"stringValue":"IOError"}},{"key":"http.request.method","value":{"stringValue":"GET"}},` +
+		`{"key":"http.response.status_code","value":{"stringValue":"500"}},{"key":"ratio","value":{"stringValue":"0.5"}},` +
+		`{"key":"retry","value":{"stringValue":"true"}}],"status":{"code":2,"message":"boom"}}]}]}]}`
+	for _, c := range []call{
+		{media: "application/x-protobuf", body: protobufRequest(t)},
+		{media: "application/x-protobuf", encoding: "gzip", body: zip(t, protobufRequest(t))},
+		{media: "application/json; charset=utf-8", body: []byte(jsonRequest)},
+		{body: []byte(jsonRequest), from: "[::ffff:10.0.0.1]:5000"},
+	} {
+		server, transport := newTestServer(t)
+		answer := send(server, c)
+		if answer.Code != http.StatusOK || !strings.HasPrefix(c.media+"application/json", answer.Header().Get("Content-Type")) {
+			t.Fatalf("%s: %d %q", c.media, answer.Code, answer.Header())
+		}
+		if len(transport.bodies) != 1 || transport.bodies[0] != want {
+			t.Errorf("%s: got %q\nwant %s", c.media, transport.bodies, want)
+		}
+	}
+}
+
+func TestSecurityOnlyPodsOfTheChosenNamespacesCanSend(t *testing.T) {
+	server, transport := newTestServer(t)
+	for _, c := range []struct {
+		call call
+		want int
+	}{
+		{call{from: "10.0.0.2:1"}, 403},
+		{call{from: "10.9.9.9:1"}, 503},
+		{call{from: "not-an-address"}, 503},
+		{call{path: "/v1/logs"}, 404},
+		{call{method: "GET"}, 405},
+		{call{media: "text/plain"}, 415},
+		{call{encoding: "br"}, 415},
+		{call{encoding: "gzip"}, 400},
+	} {
+		c.call.body = []byte(jsonRequest)
+		if got := send(server, c.call); got.Code != c.want {
+			t.Errorf("%+v: got %d, want %d", c.call.from+c.call.path+c.call.media, got.Code, c.want)
+		}
+	}
+	if len(transport.bodies) != 0 {
+		t.Error("a refused request was forwarded")
+	}
+}
+
+func TestSecurityHostileBodies(t *testing.T) {
+	server, transport := newTestServer(t)
+	valid := protobufRequest(t)
+	many := bytes.Repeat(bytesField(2, bytesField(1, rawHex(t, traceID)), bytesField(2, rawHex(t, spanID)),
+		fixed64(7, 1), fixed64(8, 2)), maxSpans+1)
+	for name, c := range map[string]struct {
+		call call
+		want int
+	}{
+		"cut":        {call{media: "application/x-protobuf", body: valid[:len(valid)-3]}, 400},
+		"noise":      {call{media: "application/x-protobuf", body: bytes.Repeat([]byte{0xff}, 100)}, 400},
+		"long field": {call{media: "application/x-protobuf", body: []byte{0x0a, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f}}, 400},
+		"group":      {call{media: "application/x-protobuf", body: []byte{0x0b}}, 400},
+		"many spans": {call{media: "application/x-protobuf", body: bytesField(1, bytesField(2, many))}, 413},
+		"large":      {call{body: make([]byte, maxBody+1)}, 413},
+		"bomb":       {call{encoding: "gzip", body: zip(t, make([]byte, 50<<20))}, 413},
+		"not json":   {call{body: []byte("{")}, 400},
+		"deep json":  {call{body: []byte(strings.Repeat(`{"resourceSpans":[`, 100_000))}, 400},
+		"bad time":   {call{body: []byte(`{"resourceSpans":[{"scopeSpans":[{"spans":[{"startTimeUnixNano":"-1"}]}]}]}`)}, 400},
+	} {
+		if got := send(server, c.call); got.Code != c.want {
+			t.Errorf("%s: got %d, want %d", name, got.Code, c.want)
+		}
+	}
+	// Invalid spans are counted and left out; the request itself is fine.
+	body := `{"resourceSpans":[{"scopeSpans":[{"spans":[
+		{"traceId":"00000000000000000000000000000000","spanId":"b7ad6b7169203331","startTimeUnixNano":"1","endTimeUnixNano":"2"},
+		{"traceId":"0af7651916cd43dd8448eb211c80319c","spanId":"zz","startTimeUnixNano":"1","endTimeUnixNano":"2"},
+		{"traceId":"0af7651916cd43dd8448eb211c80319c","spanId":"b7ad6b7169203331","startTimeUnixNano":"9","endTimeUnixNano":"2"}]}]}]}`
+	if got := send(server, call{body: []byte(body)}); got.Code != 200 || server.invalid.Load() != 3 {
+		t.Errorf("got %d, %d invalid", got.Code, server.invalid.Load())
+	}
+	if len(transport.bodies) != 0 {
+		t.Errorf("forwarded %d requests", len(transport.bodies))
+	}
+}
+
+func TestSecurityAttributesAreCleaned(t *testing.T) {
+	clean := cleanAttributes(map[string]string{
+		"http.request.header.authorization": "hunter2", "Set-Cookie": "hunter2", "http.request.body": "hunter2",
+		"db.query.parameter.0": "hunter2", "url.query": "t=hunter2", "user.password": "hunter2", "bad key": "x",
+		"url.full":         "https://user:hunter2@shop.example/pay?token=hunter2#hunter2",
+		"http.target":      "/pay?token=hunter2",
+		"db.statement":     `SELECT a1 FROM t WHERE n = 'it''s hunter2' AND "x" = 42 AND p = 'hunter2\' hunter2'`,
+		"message":          "contact alice@example.com token=hunter2",
+		"question":         "what? hunter 2",
+		"long":             strings.Repeat("é", 10_000),
+		"control":          "a\x00\u202eb",
+		"exception.escape": "<b>",
+	})
+	got := map[string]string{}
+	for _, item := range clean {
+		got[item.Key] = item.Value.StringValue
+		if len(item.Value.StringValue) > maxValue || strings.Contains(item.Value.StringValue, "hunter2") {
+			t.Errorf("%s = %q", item.Key, item.Value.StringValue)
+		}
+	}
+	for key, want := range map[string]string{
+		"url.full": "https://[REDACTED]@shop.example/pay", "http.target": "/pay",
+		"db.statement": "SELECT a1 FROM t WHERE n = ? AND ? = ? AND p = ?",
+		"message":      "contact [EMAIL] [REDACTED]", "question": "what? hunter 2", "control": "ab",
+	} {
+		if got[key] != want {
+			t.Errorf("%s: got %q, want %q", key, got[key], want)
+		}
+	}
+	if len(got) != 8 {
+		t.Errorf("%d attributes: %v", len(got), got)
+	}
+	for _, c := range [][3]string{
+		{"SET user:1 hunter2", "redis", "SET"}, {"SELECT $$hunter2$$, 1", "postgresql", "SELECT ?"},
+		{"WHERE id = $1 AND x = 'open hunter2", "", "WHERE id = $? AND x = ?"}, {"x = 1.5e3", "", "x = ?"},
+	} {
+		if got := withoutLiterals(c[0], c[1]); got != c[2] {
+			t.Errorf("%q: got %q, want %q", c[0], got, c[2])
+		}
+	}
+}
+
+func TestTheSenderRetriesWhenTheCentralInstanceIsAway(t *testing.T) {
+	server, transport := newTestServer(t)
+	transport.result = delivery.Retry
+	answer := send(server, call{body: []byte(jsonRequest)})
+	if answer.Code != 503 || answer.Header().Get("Retry-After") != retryAfter {
+		t.Errorf("got %d %v", answer.Code, answer.Header())
+	}
+	transport.result = delivery.Rejected
+	if answer := send(server, call{body: []byte(jsonRequest)}); answer.Code != 400 {
+		t.Errorf("got %d", answer.Code)
+	}
+	for range maxConcurrent {
+		server.slots <- struct{}{}
+	}
+	if answer := send(server, call{body: []byte(jsonRequest)}); answer.Code != 503 {
+		t.Errorf("busy: got %d", answer.Code)
+	}
+}
+
+func TestSecurityDestinationGetsCleanedTraceAfterCentral503(t *testing.T) {
+	server, transport := newTestServer(t)
+	transport.result = delivery.Retry
+	transport.reason = "timeout"
+	body := make(chan []byte, 1)
+	destination := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		value, _ := io.ReadAll(r.Body)
+		body <- value
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer destination.Close()
+	exporter, err := export.New(config.Export{TracesURL: destination.URL}, slog.Default())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer exporter.Close()
+	server.SetExporter(exporter)
+	answer := send(server, call{body: []byte(jsonRequest)})
+	if answer.Code != http.StatusServiceUnavailable {
+		t.Fatalf("central status=%d", answer.Code)
+	}
+	select {
+	case value := <-body:
+		if bytes.Contains(value, []byte("hunter2")) {
+			t.Fatal("destination received unmasked trace text")
+		}
+		decoded := &collected{}
+		if err := decodeProtobuf(value, decoded); err != nil || decoded.spans == 0 || decoded.invalid != 0 {
+			t.Fatalf("destination got %d spans, %d invalid: %v", decoded.spans, decoded.invalid, err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("trace was not offered")
+	}
+}
+
+func TestSecurityStandaloneExportGetsCleanedTrace(t *testing.T) {
+	server, _ := newTestServer(t)
+	server.transport = delivery.Noop{}
+	body := make(chan []byte, 1)
+	destination := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		value, _ := io.ReadAll(r.Body)
+		body <- value
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer destination.Close()
+	exporter, err := export.New(config.Export{TracesURL: destination.URL}, slog.Default())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer exporter.Close()
+	server.SetExporter(exporter)
+	if answer := send(server, call{body: []byte(jsonRequest)}); answer.Code != http.StatusOK {
+		t.Fatalf("standalone status=%d", answer.Code)
+	}
+	select {
+	case value := <-body:
+		if bytes.Contains(value, []byte("hunter2")) {
+			t.Fatal("standalone destination received unmasked trace text")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("standalone trace was not offered")
+	}
+}
+
+func TestRunServesAndStops(t *testing.T) {
+	server, transport := newTestServer(t)
+	server.pods.Set([]inventory.Pod{{Namespace: "shop", Name: "p", Workload: "p", Addresses: []netip.Addr{netip.MustParseAddr("127.0.0.1")}}})
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	done := make(chan struct{})
+	go func() { server.Run(ctx); close(done) }()
+	_, port, _ := strings.Cut(strings.TrimPrefix(server.Address(), "[::]"), ":")
+	answer, err := http.Post("http://127.0.0.1:"+port+otlp.TracesPath, "application/json", strings.NewReader(jsonRequest))
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(answer.Body)
+	_ = answer.Body.Close()
+	if answer.StatusCode != 200 || string(body) != "{}" || len(transport.bodies) != 1 || !json.Valid([]byte(transport.bodies[0])) {
+		t.Errorf("got %d %s", answer.StatusCode, body)
+	}
+	cancel()
+	<-done
+}
+
+func FuzzProtobuf(f *testing.F) {
+	f.Add([]byte{0x0a, 0x02, 0x12, 0x00})
+	f.Fuzz(func(_ *testing.T, data []byte) { _ = decodeProtobuf(data, &collected{}) })
+}

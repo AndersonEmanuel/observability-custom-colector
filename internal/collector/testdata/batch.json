@@ -1,0 +1,67 @@
+{
+  "batch_id": "00000000-0000-4000-8000-000000000000",
+  "cluster": "prod-a",
+  "collector_version": "test",
+  "events": [
+    {
+      "count": 3,
+      "identity": {
+        "cluster": "prod-a",
+        "namespace": "shop",
+        "pod": "pay-1",
+        "workload": "pay"
+      },
+      "message": "Back-off restarting \u003capp\u003e [REDACTED]",
+      "reason": "crash_backoff",
+      "timestamp": "2026-12-10T11:59:00Z"
+    }
+  ],
+  "pods": [
+    {
+      "identity": {
+        "cluster": "prod-a",
+        "namespace": "shop",
+        "pod": "pay-1",
+        "workload": "pay"
+      },
+      "phase": "Running",
+      "ready": true
+    }
+  ],
+  "samples": [
+    {
+      "container": "app",
+      "cpu_limit_millicores": 250,
+      "cpu_millicores": 5.5,
+      "identity": {
+        "cluster": "prod-a",
+        "namespace": "shop",
+        "pod": "pay-1",
+        "workload": "pay"
+      },
+      "last_termination_reason": "OOMKilled",
+      "memory_bytes": 33554432,
+      "memory_limit_bytes": 512000000,
+      "restarts": 2,
+      "timestamp": "2026-12-10T12:00:00Z"
+    },
+    {
+      "container": "sidecar",
+      "cpu_limit_millicores": null,
+      "cpu_millicores": 0,
+      "identity": {
+        "cluster": "prod-a",
+        "namespace": "shop",
+        "pod": "pay-1",
+        "workload": "pay"
+      },
+      "last_termination_reason": null,
+      "memory_bytes": 0,
+      "memory_limit_bytes": null,
+      "restarts": 0,
+      "timestamp": "2026-12-10T12:00:00Z"
+    }
+  ],
+  "sequence": 0,
+  "version": 1
+}

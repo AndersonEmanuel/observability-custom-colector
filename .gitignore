@@ -1,0 +1,19 @@
+# Build and test output
+/bin/
+/log-sentinel-collector
+*.exe
+*.out
+*.prof
+
+# Local configuration and secrets
+.env
+.env.*
+*.pem
+*.key
+*.crt
+kubeconfig*
+
+# Editors
+.idea/
+.vscode/
+.claude/

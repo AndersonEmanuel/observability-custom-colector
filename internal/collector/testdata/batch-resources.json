@@ -1,0 +1,284 @@
+{
+  "batch_id": "00000000-0000-4000-8000-000000000000",
+  "cluster": "prod-a",
+  "collector_version": "test",
+  "events": [],
+  "pods": [],
+  "resources": [
+    {
+      "cluster": "prod-a",
+      "created_at": "2026-01-01T00:00:00Z",
+      "details": {
+        "access_modes": "ReadWriteOnce",
+        "capacity": "10Gi",
+        "inodes_used_percent": "90",
+        "phase": "Bound",
+        "requested": "20Gi",
+        "storage_class": "fast",
+        "used_percent": "85"
+      },
+      "kind": "persistentvolumeclaims",
+      "name": "x",
+      "namespace": "shop",
+      "observed_at": "2026-12-10T12:00:00Z",
+      "reasons": [
+        "volume_near_limit"
+      ],
+      "state": "degraded"
+    },
+    {
+      "cluster": "prod-a",
+      "created_at": "2026-01-01T00:00:00Z",
+      "details": {
+        "address": "lb.example",
+        "backends": "alive",
+        "class": "nginx",
+        "hosts": "shop.example",
+        "tls": "true"
+      },
+      "kind": "ingresses",
+      "name": "x",
+      "namespace": "shop",
+      "observed_at": "2026-12-10T12:00:00Z",
+      "reasons": [],
+      "state": "healthy"
+    },
+    {
+      "cluster": "prod-a",
+      "created_at": "2026-01-01T00:00:00Z",
+      "details": {
+        "backends": "alive",
+        "hosts": "shop.example",
+        "tls": "edge"
+      },
+      "kind": "routes",
+      "name": "x",
+      "namespace": "shop",
+      "observed_at": "2026-12-10T12:00:00Z",
+      "reasons": [],
+      "state": "healthy"
+    },
+    {
+      "cluster": "prod-a",
+      "created_at": "2026-01-01T00:00:00Z",
+      "details": {
+        "ports": "80/TCP, 53/UDP",
+        "ready_endpoints": "1",
+        "type": "ClusterIP"
+      },
+      "kind": "services",
+      "name": "alive",
+      "namespace": "shop",
+      "observed_at": "2026-12-10T12:00:00Z",
+      "reasons": [],
+      "state": "healthy"
+    },
+    {
+      "cluster": "prod-a",
+      "created_at": "2026-01-01T00:00:00Z",
+      "details": {
+        "available": "0",
+        "desired": "2"
+      },
+      "kind": "deployments",
+      "name": "x",
+      "namespace": "shop",
+      "observed_at": "2026-12-10T12:00:00Z",
+      "reasons": [
+        "replicas_unavailable"
+      ],
+      "state": "critical"
+    },
+    {
+      "cluster": "prod-a",
+      "created_at": "2026-01-01T00:00:00Z",
+      "details": {
+        "available": "0",
+        "desired": "2"
+      },
+      "kind": "statefulsets",
+      "name": "x",
+      "namespace": "shop",
+      "observed_at": "2026-12-10T12:00:00Z",
+      "reasons": [
+        "replicas_unavailable"
+      ],
+      "state": "critical"
+    },
+    {
+      "cluster": "prod-a",
+      "created_at": "2026-01-01T00:00:00Z",
+      "details": {
+        "available": "0",
+        "desired": "0"
+      },
+      "kind": "daemonsets",
+      "name": "x",
+      "namespace": "shop",
+      "observed_at": "2026-12-10T12:00:00Z",
+      "reasons": [],
+      "state": "healthy"
+    },
+    {
+      "cluster": "prod-a",
+      "created_at": "2026-01-01T00:00:00Z",
+      "details": {
+        "available": "0",
+        "desired": "2"
+      },
+      "kind": "deploymentconfigs",
+      "name": "x",
+      "namespace": "shop",
+      "observed_at": "2026-12-10T12:00:00Z",
+      "reasons": [
+        "replicas_unavailable"
+      ],
+      "state": "critical"
+    },
+    {
+      "cluster": "prod-a",
+      "created_at": "2026-01-01T00:00:00Z",
+      "details": {
+        "current_replicas": "0",
+        "max_replicas": "5",
+        "min_replicas": "1"
+      },
+      "kind": "horizontalpodautoscalers",
+      "name": "x",
+      "namespace": "shop",
+      "observed_at": "2026-12-10T12:00:00Z",
+      "reasons": [],
+      "state": "healthy"
+    },
+    {
+      "cluster": "prod-a",
+      "created_at": "2026-01-01T00:00:00Z",
+      "details": {
+        "last_schedule": "2026-01-02T03:00:00Z",
+        "last_success": "2026-01-02T03:01:00Z",
+        "schedule": "0 3 * * *",
+        "suspended": "false"
+      },
+      "kind": "cronjobs",
+      "name": "x",
+      "namespace": "shop",
+      "observed_at": "2026-12-10T12:00:00Z",
+      "reasons": [],
+      "state": "healthy"
+    },
+    {
+      "cluster": "prod-a",
+      "created_at": "2026-01-01T00:00:00Z",
+      "details": {
+        "highest_usage": "90% pods"
+      },
+      "kind": "resourcequotas",
+      "name": "x",
+      "namespace": "shop",
+      "observed_at": "2026-12-10T12:00:00Z",
+      "reasons": [
+        "quota_near_limit"
+      ],
+      "state": "degraded"
+    },
+    {
+      "cluster": "prod-a",
+      "created_at": "2026-01-01T00:00:00Z",
+      "details": {
+        "last_result": "Failed"
+      },
+      "kind": "jobs",
+      "name": "x",
+      "namespace": "shop",
+      "observed_at": "2026-12-10T12:00:00Z",
+      "reasons": [
+        "job_failed"
+      ],
+      "state": "degraded"
+    },
+    {
+      "cluster": "prod-a",
+      "created_at": "2026-01-01T00:00:00Z",
+      "details": {
+        "current_healthy": "1",
+        "desired_healthy": "2",
+        "disruptions_allowed": "0"
+      },
+      "kind": "poddisruptionbudgets",
+      "name": "x",
+      "namespace": "shop",
+      "observed_at": "2026-12-10T12:00:00Z",
+      "reasons": [
+        "below_minimum_healthy"
+      ],
+      "state": "degraded"
+    },
+    {
+      "cluster": "prod-a",
+      "created_at": null,
+      "details": {
+        "finished_at": "2026-01-02T00:00:00Z",
+        "last_result": "Failed"
+      },
+      "kind": "builds",
+      "name": "x",
+      "namespace": "shop",
+      "observed_at": "2026-12-10T12:00:00Z",
+      "reasons": [
+        "build_failed"
+      ],
+      "state": "degraded"
+    },
+    {
+      "cluster": "prod-a",
+      "created_at": "2026-01-01T00:00:00Z",
+      "details": {
+        "failed_tags": "latest"
+      },
+      "kind": "imagestreams",
+      "name": "x",
+      "namespace": "shop",
+      "observed_at": "2026-12-10T12:00:00Z",
+      "reasons": [
+        "import_failed"
+      ],
+      "state": "degraded"
+    },
+    {
+      "cluster": "prod-a",
+      "created_at": "2026-01-01T00:00:00Z",
+      "details": {
+        "expires_at": "2025-01-01T00:00:00Z",
+        "hosts": "shop.example",
+        "renews_at": "2025-01-01T00:00:00Z"
+      },
+      "kind": "certificates",
+      "name": "x",
+      "namespace": "shop",
+      "observed_at": "2026-12-10T12:00:00Z",
+      "reasons": [
+        "certificate_expired",
+        "renewal_overdue"
+      ],
+      "state": "critical"
+    },
+    {
+      "cluster": "prod-a",
+      "created_at": "2026-01-01T00:00:00Z",
+      "details": {
+        "hosts": "shop.example"
+      },
+      "kind": "httproutes",
+      "name": "x",
+      "namespace": "shop",
+      "observed_at": "2026-12-10T12:00:00Z",
+      "reasons": [
+        "route_not_admitted"
+      ],
+      "state": "critical"
+    }
+  ],
+  "samples": [],
+  "sequence": 0,
+  "version": 1
+}

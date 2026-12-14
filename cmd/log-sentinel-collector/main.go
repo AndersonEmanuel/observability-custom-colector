@@ -1,0 +1,183 @@
+// Command log-sentinel-collector reads one Kubernetes cluster and pushes bounded monitoring batches
+// to Log Sentinel. It is configured with COLLECTOR_* environment variables: see docs/README.md.
+package main
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"os"
+	"os/signal"
+	"strings"
+	"sync"
+	"syscall"
+
+	"andersonemanuel/log-sentinel-collector/internal/collector"
+	"andersonemanuel/log-sentinel-collector/internal/config"
+	"andersonemanuel/log-sentinel-collector/internal/delivery"
+	"andersonemanuel/log-sentinel-collector/internal/export"
+	"andersonemanuel/log-sentinel-collector/internal/inventory"
+	"andersonemanuel/log-sentinel-collector/internal/kube"
+	"andersonemanuel/log-sentinel-collector/internal/logship"
+	"andersonemanuel/log-sentinel-collector/internal/otlp"
+	"andersonemanuel/log-sentinel-collector/internal/telemetry"
+	"andersonemanuel/log-sentinel-collector/internal/traces"
+)
+
+// version is reported in every batch as collector_version.
+const version = "0.1.0-go"
+
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
+	err := run(ctx, slog.New(slog.NewTextHandler(os.Stderr, nil)))
+	stop()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "invalid configuration:", err)
+		os.Exit(2)
+	}
+}
+
+// run returns an error only for a configuration problem, before the first cycle.
+func run(ctx context.Context, log *slog.Logger) error {
+	settings, err := config.Load()
+	if err != nil {
+		return err
+	}
+	if len(settings.UnknownNames) > 0 {
+		log.Warn("unknown collector environment variables", "names", strings.Join(settings.UnknownNames, ","))
+	}
+	if settings.REST == nil && settings.Kafka == nil {
+		log.Warn("collector has no central instance; OTLP export is best effort and the only copy")
+	}
+	reader, err := kube.NewClient(settings.KubeAPIURL, settings.KubeTokenPath, settings.KubeCAPath,
+		settings.Namespaces, settings.MaxCacheItems)
+	if err != nil {
+		return err
+	}
+	transport, err := newTransport(settings)
+	if err != nil {
+		return err
+	}
+	defer transport.Close()
+	var exporter *export.Exporter
+	if settings.Export != nil {
+		exporter, err = export.New(*settings.Export, log)
+		if err != nil {
+			return err
+		}
+		if settings.Export.AllowExternal {
+			log.Warn("collector export sends data outside the environment")
+		}
+		defer exporter.Close()
+	}
+	if settings.REST != nil && strings.HasPrefix(settings.REST.URL, "http://") {
+		log.Warn("COLLECTOR_CENTRAL_URL is not https: the cluster token is sent in clear text")
+	}
+	pods := &inventory.Inventory{}
+	background, err := newSignals(settings, reader, pods, log, exporter)
+	if err != nil {
+		return err
+	}
+	var resources *collector.ResourceWatch
+	if settings.Resources != nil {
+		// A client of its own: the one of the metrics cycle must not wait for these lists.
+		slow, err := kube.NewClient(settings.KubeAPIURL, settings.KubeTokenPath, settings.KubeCAPath,
+			settings.Namespaces, settings.MaxCacheItems)
+		if err != nil {
+			return err
+		}
+		resources = collector.NewResourceWatch(settings.Cluster, settings.Resources.Kinds, slow, log)
+		if settings.Resources.VolumeUsageURL != "" {
+			if err := slow.ReadVolumeUsage(settings.Resources.VolumeUsageURL, settings.Resources.VolumeUsageCAPath); err != nil {
+				return err
+			}
+		}
+		background = append(background, func(ctx context.Context) { resources.Run(ctx, settings.Resources.Interval) })
+	}
+	log.Info("collector started", "version", version, "namespaces", len(settings.Namespaces),
+		"logs", settings.Logs != nil, "traces", settings.Traces != nil,
+		"resources", settings.Resources != nil)
+	ctx, stop := context.WithCancel(ctx)
+	var running sync.WaitGroup
+	for _, work := range background {
+		running.Go(func() { work(ctx) })
+	}
+	defer running.Wait()
+	defer stop()
+	loop := collector.NewLoop(
+		settings.Cluster,
+		reader,
+		transport,
+		telemetry.NewBuilder(settings.Cluster, version, settings.MaxBatchItems),
+		delivery.NewBuffer(settings.BufferFor),
+		settings.MaxCacheItems,
+		pods,
+		log,
+		resources,
+	)
+	if exporter != nil {
+		loop.SetExporter(exporter)
+	}
+	loop.Run(ctx, settings.SamplingInterval)
+	return nil
+}
+
+// newSignals prepares the optional logs and traces. They share the pods of the main loop.
+func newSignals(
+	settings config.Settings, reader *kube.Client, pods *inventory.Inventory, log *slog.Logger, exporter *export.Exporter,
+) ([]func(context.Context), error) {
+	if settings.OTLP == nil && settings.Logs == nil && settings.Traces == nil {
+		return nil, nil
+	}
+	if settings.OTLP != nil && strings.HasPrefix(settings.OTLP.URL, "http://") {
+		log.Warn("COLLECTOR_CENTRAL_OTLP_URL is not https: logs, traces and the cluster token are sent in clear text")
+	}
+	var work []func(context.Context)
+	if settings.Logs != nil {
+		reader.AllowLogs(settings.Logs.Namespaces)
+		transport, err := signalTransport(settings.OTLP, otlp.LogsPath, 3)
+		if err != nil {
+			return nil, err
+		}
+		shipper := logship.New(settings.Cluster, settings.Logs.Namespaces, settings.Logs.MaxCycleBytes,
+			pods, reader, transport, log)
+		if exporter != nil {
+			shipper.SetExporter(exporter)
+		}
+		work = append(work, func(ctx context.Context) { shipper.Run(ctx, settings.SamplingInterval) })
+	}
+	if settings.Traces != nil {
+		// One attempt: the application that sent the spans is waiting, and retries by itself.
+		transport, err := signalTransport(settings.OTLP, otlp.TracesPath, 1)
+		if err != nil {
+			return nil, err
+		}
+		server, err := traces.Listen(settings.Traces.Port, settings.Cluster, settings.Traces.Namespaces,
+			pods, transport, log)
+		if err != nil {
+			return nil, err
+		}
+		if exporter != nil {
+			server.SetExporter(exporter)
+		}
+		work = append(work, server.Run)
+	}
+	return work, nil
+}
+
+func signalTransport(settings *config.OTLP, path string, attempts int) (delivery.Transport, error) {
+	if settings == nil {
+		return delivery.Noop{}, nil
+	}
+	return delivery.NewOTLP(*settings, path, attempts)
+}
+
+func newTransport(settings config.Settings) (delivery.Transport, error) {
+	if settings.Kafka != nil {
+		return delivery.NewKafka(settings.Cluster, *settings.Kafka)
+	}
+	if settings.REST != nil {
+		return delivery.NewREST(*settings.REST)
+	}
+	return delivery.Noop{}, nil
+}
