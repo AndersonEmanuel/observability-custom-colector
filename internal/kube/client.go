@@ -45,14 +45,15 @@ const forbidden = "http_403"
 // Client lists resources in the allowed namespaces only. Read is not safe for concurrent use; Logs
 // is, also together with Read.
 type Client struct {
-	baseURL       string
-	tokenPath     string
-	namespaces    []string
-	logNamespaces []string
-	maxItems      int
-	http          *http.Client
-	skipped       int
-	volumeUsage   *usageReader // nil when not asked for
+	baseURL        string
+	tokenPath      string
+	namespaces     []string
+	logNamespaces  []string
+	metricsEnabled bool
+	maxItems       int
+	http           *http.Client
+	skipped        int
+	volumeUsage    *usageReader // nil when not asked for
 }
 
 // Snapshot is the state of the readable namespaces at one moment.
@@ -87,10 +88,11 @@ func NewClient(baseURL, tokenPath, caPath string, namespaces []string, maxItems 
 		ForceAttemptHTTP2:   true,
 	}
 	return &Client{
-		baseURL:    baseURL,
-		tokenPath:  tokenPath,
-		namespaces: namespaces,
-		maxItems:   maxItems,
+		baseURL:        baseURL,
+		tokenPath:      tokenPath,
+		namespaces:     namespaces,
+		maxItems:       maxItems,
+		metricsEnabled: true,
 		http: &http.Client{
 			Transport: transport,
 			Timeout:   requestTimeout,
@@ -99,6 +101,9 @@ func NewClient(baseURL, tokenPath, caPath string, namespaces []string, maxItems 
 		},
 	}, nil
 }
+
+// AllowMetrics controls whether Read asks metrics-server for container usage.
+func (c *Client) AllowMetrics(enabled bool) { c.metricsEnabled = enabled }
 
 // LoadCA reads a PEM bundle of certificate authorities.
 func LoadCA(path string) (*x509.CertPool, error) {
@@ -141,9 +146,13 @@ func (c *Client) Read(ctx context.Context) (Snapshot, error) {
 	if len(readable) == 0 {
 		return Snapshot{}, &Error{"pods", forbidden}
 	}
-	usage, metricsIn, err := c.metrics(ctx, readable)
-	if err != nil {
-		return Snapshot{}, err
+	var usage map[ContainerKey]Usage
+	var metricsIn map[string]bool
+	if c.metricsEnabled {
+		usage, metricsIn, err = c.metrics(ctx, readable)
+		if err != nil {
+			return Snapshot{}, err
+		}
 	}
 	events, _, err := list(ctx, c, "/api/v1", "events", readable,
 		func(e *Event) *Metadata { return &e.Metadata })

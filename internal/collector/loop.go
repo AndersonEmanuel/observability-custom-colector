@@ -24,19 +24,20 @@ type Reader interface {
 
 // Loop owns one collector's state. It is not safe for concurrent use.
 type Loop struct {
-	cluster    string
-	reader     Reader
-	transport  delivery.Transport
-	builder    *telemetry.Builder
-	buffer     *delivery.Buffer
-	seen       *seenEvents
-	pods       *inventory.Inventory
-	forbidden  []string
-	log        *slog.Logger
-	now        func() time.Time
-	exporter   export.Sink
-	resources  *ResourceWatch
-	standalone bool
+	cluster        string
+	reader         Reader
+	transport      delivery.Transport
+	builder        *telemetry.Builder
+	buffer         *delivery.Buffer
+	seen           *seenEvents
+	pods           *inventory.Inventory
+	forbidden      []string
+	log            *slog.Logger
+	now            func() time.Time
+	exporter       export.Sink
+	resources      *ResourceWatch
+	standalone     bool
+	metricsEnabled bool
 }
 
 // SetExporter adds the optional destination after samples have been cleaned.
@@ -52,24 +53,28 @@ func NewLoop(
 	resources *ResourceWatch,
 ) *Loop {
 	return &Loop{
-		cluster:    cluster,
-		reader:     reader,
-		transport:  transport,
-		builder:    builder,
-		buffer:     buffer,
-		seen:       newSeenEvents(maxSeenEvents),
-		pods:       pods,
-		log:        log,
-		now:        func() time.Time { return time.Now().UTC() },
-		resources:  resources,
-		standalone: delivery.IsStandalone(transport),
+		cluster:        cluster,
+		reader:         reader,
+		transport:      transport,
+		builder:        builder,
+		buffer:         buffer,
+		seen:           newSeenEvents(maxSeenEvents),
+		pods:           pods,
+		log:            log,
+		now:            func() time.Time { return time.Now().UTC() },
+		resources:      resources,
+		standalone:     delivery.IsStandalone(transport),
+		metricsEnabled: true,
 	}
 }
+
+// AllowMetrics controls whether this loop sends metric samples.
+func (l *Loop) AllowMetrics(enabled bool) { l.metricsEnabled = enabled }
 
 // Report counts what one cycle did. Only counts are logged: never names, messages or tokens.
 type Report struct {
 	Pods, Batches, Delivered, Buffered, Skipped, Forbidden int
-	MetricsAvailable                                       bool
+	MetricsAvailable, MetricsEnabled                       bool
 }
 
 // Run collects every interval until ctx is done. A failed cycle is retried at the next interval.
@@ -86,11 +91,11 @@ func (l *Loop) Run(ctx context.Context, interval time.Duration) {
 		default:
 			if l.standalone {
 				l.log.Info("collector cycle", "pods", report.Pods, "skipped", report.Skipped,
-					"forbidden_namespaces", report.Forbidden, "metrics", report.MetricsAvailable)
+					"forbidden_namespaces", report.Forbidden, "metrics", report.MetricsState())
 			} else {
 				l.log.Info("collector cycle", "pods", report.Pods, "batches", report.Batches,
 					"delivered", report.Delivered, "buffered", report.Buffered,
-					"skipped", report.Skipped, "forbidden_namespaces", report.Forbidden, "metrics", report.MetricsAvailable)
+					"skipped", report.Skipped, "forbidden_namespaces", report.Forbidden, "metrics", report.MetricsState())
 			}
 		}
 		select {
@@ -110,12 +115,16 @@ func (l *Loop) Cycle(ctx context.Context) (Report, error) {
 	l.reportForbidden(state.Forbidden)
 	l.pods.Set(inventoryOf(l.cluster, state))
 	samples, statuses, skipped := observe(l.cluster, state, now)
-	if l.exporter != nil {
+	if !l.metricsEnabled {
+		samples = nil
+	}
+	if l.exporter != nil && l.metricsEnabled {
 		l.exporter.OfferMetrics(samples)
 	}
 	if l.standalone {
 		return Report{Pods: len(state.Pods), Skipped: skipped + state.Skipped,
-			Forbidden: len(state.Forbidden), MetricsAvailable: len(state.MetricsIn) > 0}, nil
+			Forbidden: len(state.Forbidden), MetricsEnabled: l.metricsEnabled,
+			MetricsAvailable: l.metricsEnabled && len(state.MetricsIn) > 0}, nil
 	}
 	events := newEvents(l.cluster, state.Events, state.Pods, state.Owners, l.seen, now)
 	var resources []telemetry.ResourceStatus
@@ -138,8 +147,18 @@ func (l *Loop) Cycle(ctx context.Context) (Report, error) {
 	return Report{
 		Pods: len(state.Pods), Batches: len(batches), Delivered: delivered, Buffered: l.buffer.Len(),
 		Skipped: skipped + state.Skipped, Forbidden: len(state.Forbidden),
-		MetricsAvailable: len(state.MetricsIn) > 0,
+		MetricsEnabled: l.metricsEnabled, MetricsAvailable: l.metricsEnabled && len(state.MetricsIn) > 0,
 	}, err
+}
+
+func (r Report) MetricsState() string {
+	if !r.MetricsEnabled {
+		return "off"
+	}
+	if !r.MetricsAvailable {
+		return "unavailable"
+	}
+	return "available"
 }
 
 // reportForbidden names the namespaces without permission, once per change. The names are the ones

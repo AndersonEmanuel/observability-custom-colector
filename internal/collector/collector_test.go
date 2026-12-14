@@ -149,6 +149,19 @@ func TestStandaloneCycleOffersMetricsWithoutCentralBatchDelivery(t *testing.T) {
 	}
 }
 
+func TestCycleDeliversPodsAndEventsWhenMetricsAreOff(t *testing.T) {
+	reader := &fakeReader{pods: []kube.Pod{parse[kube.Pod](t, podJSON)}, events: []kube.Event{parse[kube.Event](t, eventJSON)}}
+	loop, transport, _ := newTestLoop(t, reader)
+	loop.AllowMetrics(false)
+	if report := cycle(t, loop); report.MetricsEnabled || report.MetricsAvailable {
+		t.Fatalf("metrics reported on: %+v", report)
+	}
+	if len(transport.sent) != 1 || len(transport.sent[0].Samples) != 0 ||
+		len(transport.sent[0].Pods) != 1 || len(transport.sent[0].Events) != 1 {
+		t.Fatalf("off cycle did not deliver non-metrics data: %+v", transport.sent)
+	}
+}
+
 func cycle(t *testing.T, loop *Loop) Report {
 	t.Helper()
 	report, err := loop.Cycle(t.Context())
@@ -191,7 +204,7 @@ func TestCycleReportsTheDeploymentAndEachEventOnce(t *testing.T) {
 	reader := &fakeReader{pods: []kube.Pod{parse[kube.Pod](t, podJSON)}, events: []kube.Event{event}}
 	loop, transport, _ := newTestLoop(t, reader)
 	report := cycle(t, loop)
-	if report != (Report{Pods: 1, Batches: 1, Delivered: 1, MetricsAvailable: true}) {
+	if report != (Report{Pods: 1, Batches: 1, Delivered: 1, MetricsAvailable: true, MetricsEnabled: true}) {
 		t.Errorf("got %+v", report)
 	}
 	first := transport.sent[0]

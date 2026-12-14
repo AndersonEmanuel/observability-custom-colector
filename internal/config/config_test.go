@@ -48,7 +48,7 @@ func TestLoadDefaults(t *testing.T) {
 	}
 	if s.SamplingInterval != time.Minute || s.BufferFor != 15*time.Minute ||
 		s.MaxCacheItems != 10_000 || s.MaxBatchItems != 1_000 || s.Kafka != nil ||
-		s.KubeAPIURL != defaultKubeAPIURL {
+		s.KubeAPIURL != defaultKubeAPIURL || !s.MetricsEnabled {
 		t.Fatalf("unexpected defaults: %+v", s)
 	}
 	s, err = loadMap(kafkaEnv())
@@ -457,6 +457,25 @@ func TestStandaloneRulesAndAcceptedNeighbours(t *testing.T) {
 			func(e map[string]string) {}, "COLLECTOR_DELIVERY_BATCH_SIZE"},
 		{"delivery max age is refused", func(e map[string]string) { e["COLLECTOR_DELIVERY_MAX_AGE"] = "1m" },
 			func(e map[string]string) {}, "COLLECTOR_DELIVERY_MAX_AGE"},
+		{"metrics export is refused when metrics are off", func(e map[string]string) {
+			e["COLLECTOR_METRICS_ENABLED"] = "false"
+		}, func(e map[string]string) {
+			e["COLLECTOR_METRICS_ENABLED"] = "false"
+			delete(e, "COLLECTOR_EXPORT_METRICS_URL")
+			e["COLLECTOR_EXPORT_LOGS_URL"] = "https://loki.example/v1/logs"
+			e["COLLECTOR_LOGS_ENABLED"] = "true"
+		}, "COLLECTOR_EXPORT_METRICS_URL"},
+		{"written metrics need their export URL", func(e map[string]string) {
+			delete(e, "COLLECTOR_EXPORT_METRICS_URL")
+			e["COLLECTOR_METRICS_ENABLED"] = "true"
+		}, func(e map[string]string) {}, "COLLECTOR_METRICS_ENABLED"},
+		{"unwritten metrics are off without a destination", func(e map[string]string) {
+			delete(e, "COLLECTOR_EXPORT_METRICS_URL")
+		}, func(e map[string]string) {
+			delete(e, "COLLECTOR_EXPORT_METRICS_URL")
+			e["COLLECTOR_EXPORT_LOGS_URL"] = "https://loki.example/v1/logs"
+			e["COLLECTOR_LOGS_ENABLED"] = "true"
+		}, "REST, Kafka or an export URL"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -469,6 +488,38 @@ func TestStandaloneRulesAndAcceptedNeighbours(t *testing.T) {
 			tc.accept(good)
 			if _, err := loadMap(good); err != nil {
 				t.Fatalf("accepted neighbour: %v", err)
+			}
+		})
+	}
+}
+
+func TestMetricsSwitchEffectiveValue(t *testing.T) {
+	logsOnly := func() map[string]string {
+		e := standaloneEnv()
+		delete(e, "COLLECTOR_EXPORT_METRICS_URL")
+		e["COLLECTOR_LOGS_ENABLED"] = "true"
+		e["COLLECTOR_EXPORT_LOGS_URL"] = "https://loki.example/v1/logs"
+		return e
+	}
+	for name, tc := range map[string]struct {
+		env    map[string]string
+		value  string
+		wanted bool
+	}{
+		"alone with a URL, not written":   {standaloneEnv(), "", true},
+		"alone with a URL, true":          {standaloneEnv(), "true", true},
+		"alone without a URL, unwritten":  {logsOnly(), "", false},
+		"alone without a URL, false":      {logsOnly(), "false", false},
+		"central over Kafka, not written": {kafkaEnv(), "", true},
+		"central over Kafka, false":       {kafkaEnv(), "false", false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if tc.value != "" {
+				tc.env["COLLECTOR_METRICS_ENABLED"] = tc.value
+			}
+			s, err := loadMap(tc.env)
+			if err != nil || s.MetricsEnabled != tc.wanted {
+				t.Fatalf("enabled=%v err=%v", s.MetricsEnabled, err)
 			}
 		})
 	}

@@ -38,6 +38,7 @@ type Settings struct {
 	Namespaces       []string
 	SamplingInterval time.Duration
 	MaxCacheItems    int
+	MetricsEnabled   bool
 	MaxBatchItems    int
 	BufferFor        time.Duration
 	KubeAPIURL       string
@@ -143,6 +144,9 @@ func load(env lookup, names []string) (Settings, error) {
 	}
 	s.KubeTokenPath = env.text("COLLECTOR_KUBERNETES_TOKEN_FILE", defaultKubeTokenPath)
 	s.KubeCAPath = env.text("COLLECTOR_KUBERNETES_CA_FILE", defaultKubeCAPath)
+	if s.MetricsEnabled, err = env.switchValue("COLLECTOR_METRICS_ENABLED", true); err != nil {
+		return Settings{}, err
+	}
 	_, centralURLPresent := env("COLLECTOR_CENTRAL_URL")
 	centralConfigured := centralURLPresent ||
 		env.text("COLLECTOR_KAFKA_BOOTSTRAP_SERVERS", "") != ""
@@ -245,6 +249,7 @@ var knownNames = func() map[string]bool {
 		"COLLECTOR_KUBERNETES_TOKEN_FILE", "COLLECTOR_KUBERNETES_CA_FILE", "COLLECTOR_CENTRAL_URL",
 		"COLLECTOR_CENTRAL_TOKEN_FILE", "COLLECTOR_CENTRAL_OTLP_URL", "COLLECTOR_CENTRAL_OTLP_TOKEN_FILE",
 		"COLLECTOR_METRICS_INTERVAL", "COLLECTOR_METRICS_MAX_OBJECTS", "COLLECTOR_DELIVERY_BATCH_SIZE",
+		"COLLECTOR_METRICS_ENABLED",
 		"COLLECTOR_DELIVERY_MAX_AGE", "COLLECTOR_LOGS_ENABLED", "COLLECTOR_LOGS_NAMESPACES",
 		"COLLECTOR_LOGS_MAX_SIZE", "COLLECTOR_TRACES_ENABLED", "COLLECTOR_TRACES_NAMESPACES",
 		"COLLECTOR_TRACES_PORT", "COLLECTOR_RESOURCES_ENABLED", "COLLECTOR_RESOURCES_KINDS",
@@ -344,7 +349,7 @@ func (env lookup) export(s *Settings) error {
 	}{
 		{"COLLECTOR_EXPORT_LOGS_URL", "COLLECTOR_LOGS_ENABLED", s.Logs != nil, &result.LogsURL},
 		{"COLLECTOR_EXPORT_TRACES_URL", "COLLECTOR_TRACES_ENABLED", s.Traces != nil, &result.TracesURL},
-		{"COLLECTOR_EXPORT_METRICS_URL", "", true, &result.MetricsURL},
+		{"COLLECTOR_EXPORT_METRICS_URL", "COLLECTOR_METRICS_ENABLED", s.MetricsEnabled, &result.MetricsURL},
 	} {
 		if _, present := env(signal.name); present && !signal.enabled {
 			return fmt.Errorf("%s has no effect without %s", signal.name, signal.needs)
@@ -448,6 +453,12 @@ func (env lookup) signals(s *Settings) error {
 		}
 		if s.Traces != nil && env.text("COLLECTOR_EXPORT_TRACES_URL", "") == "" {
 			return errors.New("COLLECTOR_TRACES_ENABLED needs COLLECTOR_EXPORT_TRACES_URL without a central instance")
+		}
+		if s.MetricsEnabled && env.text("COLLECTOR_EXPORT_METRICS_URL", "") == "" {
+			if env.text("COLLECTOR_METRICS_ENABLED", "") != "" {
+				return errors.New("COLLECTOR_METRICS_ENABLED needs COLLECTOR_EXPORT_METRICS_URL without a central instance")
+			}
+			s.MetricsEnabled = false // on only by default, and there is nowhere to send them
 		}
 		return nil
 	}

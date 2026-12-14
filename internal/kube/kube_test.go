@@ -130,6 +130,30 @@ func TestReadSkipsTheNamespacesWithoutPermission(t *testing.T) {
 	}
 }
 
+func TestMetricsCanBeDisabledWithoutRequestingMetricsServer(t *testing.T) {
+	metricsRequests := 0
+	client, _ := newTestClient(t, 10, func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "metrics.k8s.io") {
+			metricsRequests++
+		}
+		_, _ = w.Write([]byte(`{"items":[]}`))
+	})
+	client.AllowMetrics(false)
+	if _, err := client.Read(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if metricsRequests != 0 {
+		t.Fatalf("metrics-server requests while off: %d", metricsRequests)
+	}
+	client.AllowMetrics(true)
+	if _, err := client.Read(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if metricsRequests != 2 {
+		t.Fatalf("metrics-server requests while on: %d", metricsRequests)
+	}
+}
+
 func TestReadFailsWithoutAnyPermission(t *testing.T) {
 	for _, forbidden := range [][]string{{"/pods"}, {"/shop/pods", "/pay/jobs"}} {
 		client, _ := newTestClient(t, 10, answerByPath(forbidden...))

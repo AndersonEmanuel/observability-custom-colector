@@ -54,6 +54,7 @@ func run(ctx context.Context, log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	reader.AllowMetrics(settings.MetricsEnabled)
 	transport, err := newTransport(settings)
 	if err != nil {
 		return err
@@ -95,7 +96,7 @@ func run(ctx context.Context, log *slog.Logger) error {
 		background = append(background, func(ctx context.Context) { resources.Run(ctx, settings.Resources.Interval) })
 	}
 	log.Info("collector started", "version", version, "namespaces", len(settings.Namespaces),
-		"logs", settings.Logs != nil, "traces", settings.Traces != nil,
+		"metrics", settings.MetricsEnabled, "logs", settings.Logs != nil, "traces", settings.Traces != nil,
 		"resources", settings.Resources != nil)
 	ctx, stop := context.WithCancel(ctx)
 	var running sync.WaitGroup
@@ -115,6 +116,7 @@ func run(ctx context.Context, log *slog.Logger) error {
 		log,
 		resources,
 	)
+	loop.AllowMetrics(settings.MetricsEnabled)
 	if exporter != nil {
 		loop.SetExporter(exporter)
 	}

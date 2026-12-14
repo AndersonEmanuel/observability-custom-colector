@@ -21,6 +21,7 @@ COLLECTOR_KUBERNETES_NAMESPACES=shop
 COLLECTOR_KUBERNETES_URL=https://kubernetes.default.svc
 COLLECTOR_LOGS_ENABLED=true
 COLLECTOR_TRACES_ENABLED=true
+COLLECTOR_METRICS_ENABLED=true
 COLLECTOR_TRACES_PORT=4318
 COLLECTOR_EXPORT_LOGS_URL=http://loki.monitoring.svc:3100/otlp/v1/logs
 COLLECTOR_EXPORT_TRACES_URL=http://tempo.monitoring.svc:4318/v1/traces
@@ -78,8 +79,9 @@ Every `COLLECTOR_METRICS_INTERVAL` the collector:
 
 1. lists the pods of each allowed namespace, plus ReplicaSets and Jobs, so that a pod is named by
    its Deployment, StatefulSet, DaemonSet, CronJob or Job;
-2. reads `metrics.k8s.io`. Without metrics-server no memory or CPU sample is sent; pod readiness
-   and events still are, and the service shows `metrics_unavailable`;
+2. reads `metrics.k8s.io` when metrics are enabled. Without metrics-server no memory or CPU sample
+   is sent; pod readiness and events still are, and the service shows `metrics_unavailable`. When
+   metrics are off, no metrics-server request or metric sample is made;
 3. converts the pod events that are new or whose count changed (`BackOff`, `Unhealthy`,
    `FailedScheduling`, `OOMKilled`, `Failed`);
 4. packs everything into batches below 900 KiB and sends them, oldest first.
@@ -97,6 +99,10 @@ and the others are still collected. The collector logs its name when the list ch
 count in every cycle. If no namespace is readable, the cycle fails with `http_403`. When only
 metrics are forbidden, the namespace has no memory and CPU samples; when only events are, it has no
 events.
+
+`COLLECTOR_METRICS_INTERVAL` still sets the pace of the whole cycle when metrics are off.
+`COLLECTOR_METRICS_MAX_OBJECTS` still bounds objects read, event ids remembered and cluster
+resources kept; it is not a metrics-only limit.
 
 ## Cluster resources
 
@@ -288,6 +294,7 @@ Boot. The property is how the same setting is written there. There is no configu
 
 | Variable | Property | Default | Meaning |
 | --- | --- | --- | --- |
+| `COLLECTOR_METRICS_ENABLED` | `metrics.enabled` | `true` | Reads and sends container metrics. Without a central instance it needs `COLLECTOR_EXPORT_METRICS_URL`, and is off when neither is set. |
 | `COLLECTOR_METRICS_INTERVAL` | `metrics.interval` | `60s` | `15s` to `5m`. Time between two cycles. |
 | `COLLECTOR_METRICS_MAX_OBJECTS` | `metrics.max-objects` | 10000 | 1 to 100,000. Objects of each kind read in a cycle, event ids remembered and cluster resources kept. The others are counted in `skipped`. |
 | `COLLECTOR_DELIVERY_BATCH_SIZE` | `delivery.batch-size` | 1000 | 1 to 10,000 samples, pods, events and resources in a batch. |
