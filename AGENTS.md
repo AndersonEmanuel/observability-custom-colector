@@ -1,7 +1,7 @@
 # log-sentinel-collector (Go) — agent instructions
 
-The per-cluster Kubernetes telemetry collector, in Go. It replaces
-`python/log-sentinel-collector` setting by setting ([ADR-0016](../../docs/adr/0016-go-collector.md)).
+The per-cluster Kubernetes telemetry collector, in Go. It replaces the Python collector setting by
+setting. The architectural reason is in ADR-0016 in the Log Sentinel repository.
 Read the repository's `AGENTS.md` first, then `docs/README.md` here.
 
 ## Packages
@@ -27,15 +27,15 @@ internal/config              COLLECTOR_* variables and secret files
   (Unicode normalization). Adding one needs a reason in the change that adds it. `client-go` stays
   out: it alone would use most of the memory budget.
 - `kube` has no method that writes, and none for Secrets or ConfigMaps. Pod logs are read only in
-  `COLLECTOR_LOGS_NAMESPACES` ([ADR-0017](../../docs/adr/0017-collector-logs-and-traces.md)).
+  `COLLECTOR_LOGS_NAMESPACES`; see ADR-0017 in the Log Sentinel repository.
 - Logs and traces exist only here, not in the Python collector.
 - `export` imports only config, netguard, otlp and telemetry; it is best effort and never owns
   central delivery.
 - The envelope is owned by `python/log-sentinel-core` (`domain/monitoring.py`). Change it there
   first, then run `go test ./internal/collector -update` and the Python test that reads
   `internal/collector/testdata/batch.json`.
-- Settings are named `COLLECTOR_<GROUP>_<PROPERTY>`
-  ([ADR-0020](../../docs/adr/0020-go-collector-settings.md)). The Python collector keeps the old names.
+- Settings are named `COLLECTOR_<GROUP>_<PROPERTY>`; see ADR-0020 in the Log Sentinel repository.
+  The Python collector keeps the old names.
 
 ## Security
 
@@ -53,5 +53,6 @@ Names, phases, reasons and event text from Kubernetes are untrusted.
 
 ## Gates
 
-`bash scripts/ci/go.sh` from the repository root: `gofmt`, `go mod verify`, `go mod tidy -diff`,
-`go vet`, and the tests with at least 85% coverage.
+The gates are `gofmt -l .`, `go mod verify`, `go mod tidy -diff`, `go vet ./...`, and
+`go test ./...` with at least 85% total coverage. `bash scripts/ci/go.sh` in the Log Sentinel
+repository runs the same gates.

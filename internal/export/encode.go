@@ -153,9 +153,11 @@ func encodeTraces(value otlp.TracesRequest) []byte {
 }
 
 type metricGroup struct {
-	identity telemetry.PodIdentity
-	points   map[string][]telemetry.MetricSample
-	order    []string
+	identity        telemetry.PodIdentity
+	pointAttributes []byte
+	resource        []byte
+	points          map[string][]telemetry.MetricSample
+	order           []string
 }
 
 func encodeMetrics(samples []telemetry.MetricSample) []byte {
@@ -164,7 +166,27 @@ func encodeMetrics(samples []telemetry.MetricSample) []byte {
 	for _, sample := range samples {
 		group := groups[sample.Identity]
 		if group == nil {
-			group = &metricGroup{identity: sample.Identity, points: map[string][]telemetry.MetricSample{}}
+			shared := []otlp.Attribute{
+				otlp.String("k8s.cluster.name", sample.Identity.Cluster),
+				otlp.String("k8s.namespace.name", sample.Identity.Namespace),
+				otlp.String("k8s.pod.name", sample.Identity.Pod),
+				otlp.String(otlp.WorkloadKey, sample.Identity.Workload),
+			}
+			var pointAttributes []byte
+			for _, attribute := range shared {
+				pointAttributes = append(pointAttributes, fieldBytes(7, attr(attribute))...)
+			}
+			resourceAttributes := append(shared,
+				otlp.String("service.name", sample.Identity.Workload),
+				otlp.String("service.instance.id", sample.Identity.Namespace+"/"+sample.Identity.Pod))
+			var resource []byte
+			for _, attribute := range resourceAttributes {
+				resource = append(resource, fieldBytes(1, attr(attribute))...)
+			}
+			group = &metricGroup{
+				identity: sample.Identity, pointAttributes: pointAttributes, resource: resource,
+				points: map[string][]telemetry.MetricSample{},
+			}
 			groups[sample.Identity] = group
 			order = append(order, group)
 		}
@@ -208,19 +230,15 @@ func encodeMetrics(samples []telemetry.MetricSample) []byte {
 					unit = "{restart}"
 					value = fixed64(6, uint64(sample.Restarts)) // #nosec G115 -- sfixed64 keeps the sign bits
 				}
-				point := fieldBytes(7, attr(otlp.String("k8s.container.name", sample.Container)))
+				point := append([]byte(nil), group.pointAttributes...)
+				point = append(point, fieldBytes(7, attr(otlp.String("k8s.container.name", sample.Container)))...)
 				point = append(point, fixed64(3, uint64(sample.Timestamp.UnixNano()))...)
 				point = append(point, value...)
 				points = append(points, message(1, point)...)
 			}
 			metrics = append(metrics, message(2, stringField(1, name), stringField(3, unit), message(5, points))...)
 		}
-		attrs := []otlp.Attribute{otlp.String("k8s.cluster.name", group.identity.Cluster), otlp.String("k8s.namespace.name", group.identity.Namespace), otlp.String("k8s.pod.name", group.identity.Pod), otlp.String(otlp.WorkloadKey, group.identity.Workload)}
-		var resourceFields []byte
-		for _, attribute := range attrs {
-			resourceFields = append(resourceFields, fieldBytes(1, attr(attribute))...)
-		}
-		result = append(result, message(1, message(1, resourceFields), message(2, metrics))...)
+		result = append(result, message(1, message(1, group.resource), message(2, metrics))...)
 	}
 	return result
 }

@@ -1,6 +1,7 @@
 package export
 
 import (
+	"bytes"
 	"encoding/binary"
 	"log/slog"
 	"math"
@@ -136,7 +137,11 @@ func TestProtobufValuesAndMetricGrouping(t *testing.T) {
 		rm, _ := readWire(resourceMetric.value)
 		resource := field(t, rm, 1)
 		resourceFields, _ := readWire(resource.value)
-		wantResource := map[string]string{"k8s.cluster.name": "c", "k8s.namespace.name": "n", "k8s.pod.name": samples[i].Identity.Pod, otlp.WorkloadKey: samples[i].Identity.Workload}
+		wantResource := map[string]string{
+			"k8s.cluster.name": "c", "k8s.namespace.name": "n", "k8s.pod.name": samples[i].Identity.Pod,
+			otlp.WorkloadKey: samples[i].Identity.Workload, "service.name": samples[i].Identity.Workload,
+			"service.instance.id": "n/" + samples[i].Identity.Pod,
+		}
 		gotResource := map[string]string{}
 		for _, attributes := range resourceFields {
 			if attributes.number != 1 {
@@ -172,10 +177,20 @@ func TestProtobufValuesAndMetricGrouping(t *testing.T) {
 			gaugeFields, _ := readWire(gauge.value)
 			point := field(t, gaugeFields, 1)
 			pointFields, _ := readWire(point.value)
-			containerKV, _ := readWire(field(t, pointFields, 7).value)
-			containerAny, _ := readWire(field(t, containerKV, 2).value)
-			if text(t, containerAny, 1) != samples[i].Container {
-				t.Fatal("container attribute mismatch")
+			pointAttributes := map[string]string{}
+			for _, candidate := range pointFields {
+				if candidate.number != 7 {
+					continue
+				}
+				kv, _ := readWire(candidate.value)
+				pointAttributes[text(t, kv, 1)] = text(t, readWireMust(t, mustField(t, kv, 2).value), 1)
+			}
+			wantPoint := map[string]string{
+				"k8s.cluster.name": "c", "k8s.namespace.name": "n", "k8s.pod.name": samples[i].Identity.Pod,
+				otlp.WorkloadKey: samples[i].Identity.Workload, "k8s.container.name": samples[i].Container,
+			}
+			if !reflect.DeepEqual(pointAttributes, wantPoint) {
+				t.Fatalf("point attributes=%v want=%v", pointAttributes, wantPoint)
 			}
 			if one(t, pointFields, 3, 1).fixed != uint64(samples[i].Timestamp.UnixNano()) {
 				t.Fatal("timestamp mismatch")
@@ -212,6 +227,49 @@ func TestProtobufValuesAndMetricGrouping(t *testing.T) {
 	if strings.Contains(string(withoutLimits), "memory.limit") || strings.Contains(string(withoutLimits), "cpu.limit") {
 		t.Fatal("missing limits were emitted")
 	}
+}
+
+func mustField(t *testing.T, fields []wireField, number uint64) wireField {
+	t.Helper()
+	return field(t, fields, number)
+}
+
+func TestMetricPointsKeepSameContainerNamesDistinct(t *testing.T) {
+	samples := []telemetry.MetricSample{
+		{Identity: telemetry.PodIdentity{Cluster: "c", Namespace: "shop", Workload: "web", Pod: "web-1"}, Container: "app"},
+		{Identity: telemetry.PodIdentity{Cluster: "c", Namespace: "payments", Workload: "web", Pod: "web-2"}, Container: "app"},
+	}
+	root, err := readWire(encodeMetrics(samples))
+	if err != nil || len(root) != 2 {
+		t.Fatalf("resources=%d, err=%v", len(root), err)
+	}
+	for i, resourceMetric := range root {
+		rm, _ := readWire(resourceMetric.value)
+		metrics := readWireMust(t, field(t, rm, 2).value)
+		metricFields := readWireMust(t, metrics[0].value)
+		gaugeFields := readWireMust(t, field(t, metricFields, 5).value)
+		point := readWireMust(t, field(t, gaugeFields, 1).value)
+		got := map[string]string{}
+		for _, item := range point {
+			if item.number != 7 {
+				continue
+			}
+			kv := readWireMust(t, item.value)
+			got[text(t, kv, 1)] = text(t, readWireMust(t, field(t, kv, 2).value), 1)
+		}
+		if got["k8s.namespace.name"] != samples[i].Identity.Namespace || got["k8s.pod.name"] != samples[i].Identity.Pod || got["k8s.container.name"] != "app" {
+			t.Fatalf("point %d attributes=%v", i, got)
+		}
+	}
+}
+
+func readWireMust(t *testing.T, value []byte) []wireField {
+	t.Helper()
+	fields, err := readWire(value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return fields
 }
 
 func TestSecurityOfferDoesNotUseCentralToken(t *testing.T) {
@@ -471,4 +529,80 @@ func TestExportCredentialRotation(t *testing.T) {
 		t.Fatal(got)
 	}
 	e.Close()
+}
+
+func TestExportWithoutAuthenticationOmitsHeaders(t *testing.T) {
+	type requestHeaders struct {
+		authorization []string
+		tenant        []string
+	}
+	check := func(t *testing.T, settings config.Export, wantAuth, wantTenant bool) {
+		t.Helper()
+		headers := make(chan requestHeaders, 3)
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			auth, authPresent := r.Header["Authorization"]
+			tenant, tenantPresent := r.Header["X-Scope-Orgid"]
+			if authPresent {
+				headers <- requestHeaders{authorization: auth}
+			} else if tenantPresent {
+				headers <- requestHeaders{tenant: tenant}
+			} else {
+				headers <- requestHeaders{}
+			}
+			if wantAuth != authPresent || wantTenant != tenantPresent {
+				t.Errorf("headers=%v auth=%v tenant=%v", r.Header, authPresent, tenantPresent)
+			}
+			w.WriteHeader(http.StatusAccepted)
+		}))
+		defer server.Close()
+		settings.LogsURL, settings.TracesURL, settings.MetricsURL = server.URL+"/logs", server.URL+"/traces", server.URL+"/metrics"
+		e, err := New(settings, slog.Default())
+		if err != nil {
+			t.Fatal(err)
+		}
+		e.OfferLogs(otlp.LogsRequest{ResourceLogs: []otlp.ResourceLogs{{ScopeLogs: []otlp.ScopeLogs{{LogRecords: []otlp.LogRecord{{Body: otlp.Value{StringValue: "log"}}}}}}}})
+		e.OfferTraces(otlp.TracesRequest{ResourceSpans: []otlp.ResourceSpans{{ScopeSpans: []otlp.ScopeSpans{{Spans: []otlp.Span{{TraceID: "00112233445566778899aabbccddeeff", SpanID: "0011223344556677"}}}}}}})
+		e.OfferMetrics([]telemetry.MetricSample{{Identity: telemetry.PodIdentity{Cluster: "c", Namespace: "n", Workload: "w", Pod: "p"}, Container: "a"}})
+		defer e.Close()
+		for range 3 {
+			select {
+			case <-headers:
+			case <-time.After(time.Second):
+				t.Fatal("not all signals arrived")
+			}
+		}
+	}
+	t.Run("no authentication", func(t *testing.T) { check(t, config.Export{}, false, false) })
+	t.Run("tenant only", func(t *testing.T) { check(t, config.Export{Tenant: "shop"}, false, true) })
+}
+
+func TestExport401IsNotRetriedAndLogsStatus(t *testing.T) {
+	var requests atomic.Int32
+	seen := make(chan struct{}, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		seen <- struct{}{}
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer server.Close()
+	var logs bytes.Buffer
+	e, err := New(config.Export{LogsURL: server.URL}, slog.New(slog.NewTextHandler(&logs, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.OfferLogs(otlp.LogsRequest{ResourceLogs: []otlp.ResourceLogs{{ScopeLogs: []otlp.ScopeLogs{{LogRecords: []otlp.LogRecord{{Body: otlp.Value{StringValue: "x"}}}}}}}})
+	defer e.Close()
+	select {
+	case <-seen:
+	case <-time.After(time.Second):
+		t.Fatal("request was not sent")
+	}
+	deadline := time.Now().Add(time.Second)
+	for logs.Len() == 0 && time.Now().Before(deadline) {
+		e.report(0)
+		time.Sleep(10 * time.Millisecond)
+	}
+	if requests.Load() != 1 || !strings.Contains(logs.String(), "status 401") {
+		t.Fatalf("requests=%d logs=%q", requests.Load(), logs.String())
+	}
 }

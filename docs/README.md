@@ -6,10 +6,9 @@ REST or Kafka. Optionally it also sends the container logs of chosen namespaces 
 traces of the applications in them. It never writes to the cluster and never reads Secrets or
 ConfigMaps.
 
-It replaces the [Python collector](../../../python/log-sentinel-collector/docs/README.md). The Go
-collector has grouped settings; the Python collector keeps its old names. The reasons are in
-[ADR-0016](../../../docs/adr/0016-go-collector.md). Logs and traces are new here
-([ADR-0017](../../../docs/adr/0017-collector-logs-and-traces.md)).
+It replaces the Python collector. The Go collector has grouped settings; the Python collector
+keeps its old names. The reasons are in ADR-0016 in the Log Sentinel repository. Logs and traces
+are new here; see ADR-0017 in the Log Sentinel repository.
 
 ## Without a central instance
 
@@ -23,18 +22,41 @@ COLLECTOR_KUBERNETES_URL=https://kubernetes.default.svc
 COLLECTOR_LOGS_ENABLED=true
 COLLECTOR_TRACES_ENABLED=true
 COLLECTOR_TRACES_PORT=4318
-COLLECTOR_EXPORT_LOGS_URL=https://loki.example/otlp/v1/logs
-COLLECTOR_EXPORT_TRACES_URL=https://tempo.example/otlp/v1/traces
-COLLECTOR_EXPORT_METRICS_URL=https://mimir.example/otlp/v1/metrics
+COLLECTOR_EXPORT_LOGS_URL=http://loki.monitoring.svc:3100/otlp/v1/logs
+COLLECTOR_EXPORT_TRACES_URL=http://tempo.monitoring.svc:4318/v1/traces
+COLLECTOR_EXPORT_METRICS_URL=http://mimir.monitoring.svc:8080/otlp/v1/metrics
 ```
 
-Grafana receives five metrics (memory and CPU usage and limits, plus restart count), container
-logs and traces. It does not receive events, pod states or cluster resources. Grafana itself
-stores nothing here, so the URLs name Loki, Tempo and Mimir, or an OTLP gateway such as Grafana
-Alloy or Grafana Cloud. Set `COLLECTOR_EXPORT_ALLOW_EXTERNAL=true` for public HTTPS endpoints.
+Authentication is optional. Plain HTTP is allowed only for private addresses. Loki must be 3 or
+newer, and the OTLP receiver must be enabled in Tempo. Mimir with multitenancy needs
+`COLLECTOR_EXPORT_TENANT`; otherwise the log says `status 401`. Without authentication, any pod
+that can reach these addresses can write, so limit access with a NetworkPolicy.
+
+Grafana receives five metrics, container logs and traces. The metric labels are
+`k8s.cluster.name`, `k8s.namespace.name`, `k8s.pod.name`, `log_sentinel.workload` and
+`k8s.container.name`. In Mimir, dots become underscores, for example `k8s_pod_name`.
+It does not receive events, pod states or cluster resources. Grafana itself stores nothing here,
+so these URLs name Loki, Tempo and Mimir, or an OTLP gateway such as Grafana Alloy or Grafana
+Cloud. Loki uses `/otlp/v1/logs`; Tempo uses `/v1/traces` on port 4318.
 
 To add the central instance later, set either the REST settings or the Kafka settings, then add
 the central OTLP settings when logs or traces should also be sent there. The export URLs may stay.
+
+## Operations on OpenShift
+
+The overlay `deploy/k8s/overlays/collector-example-grafana` is in the Log Sentinel repository.
+It installs in `log-sentinel-collector`, has no Secret, and needs one `view` RoleBinding per
+monitored namespace. Replace the three destination URLs, then apply it:
+
+```bash
+oc apply -k deploy/k8s/overlays/collector-example-grafana
+oc -n log-sentinel-collector rollout status deployment/log-sentinel-collector
+oc -n log-sentinel-collector logs deployment/log-sentinel-collector
+```
+
+Apply one `view` RoleBinding for each monitored namespace. The trace Service accepts traffic only
+from namespaces labelled for traces. Adjust the NetworkPolicy egress address to the Loki, Tempo
+and Mimir gateway address before applying. Loki, Tempo and Mimir themselves were not tested.
 
 ## Running
 
@@ -316,8 +338,8 @@ used without a restart. The Kafka password is not: restart the collector after c
 | `COLLECTOR_RESOURCES_VOLUME_USAGE_CA_FILE` | `resources.volume-usage-ca-file` | OpenShift service CA | CA for the volume-usage URL. |
 
 For logs and traces the central instance needs `INGEST__OTLP__CLUSTER_TOKENS=true`, and
-`TRACES__ENABLED=true` for traces
-([configuration](../../../python/log-sentinel-config/docs/configuration.md)).
+`TRACES__ENABLED=true` for traces. See the configuration documentation in the Log Sentinel
+repository.
 
 ### Extra OTLP destination
 
@@ -332,21 +354,6 @@ See [Optional OTLP destinations](#optional-otlp-destinations).
 | `COLLECTOR_EXPORT_CA_FILE` | `export.ca-file` | none | Private CA bundle. |
 | `COLLECTOR_EXPORT_TENANT` | `export.tenant` | none | `X-Scope-OrgID` value, at most 256 printable ASCII characters. |
 | `COLLECTOR_EXPORT_ALLOW_EXTERNAL` | `export.allow-external` | `false` | Public addresses need `true` and HTTPS. |
-
-## Operations on OpenShift
-
-The example overlay is namespaced and has no central-instance Secret or central egress rule.
-Replace the three destination URLs and the export authorization value, then apply it:
-
-```bash
-oc apply -k deploy/k8s/overlays/collector-example-grafana
-oc -n shop rollout status deployment/log-sentinel-collector
-oc -n shop logs deployment/log-sentinel-collector
-```
-
-Grant the collector read access to `pods/log` in every namespace whose logs it should collect.
-The trace Service accepts traffic only from namespaces labelled for traces. Adjust the export
-NetworkPolicy egress address to the Loki, Tempo and Mimir gateway address before applying.
 
 ### Old names
 
