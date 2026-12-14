@@ -177,7 +177,8 @@ func load(env lookup, names []string) (Settings, error) {
 	}
 	if s.REST == nil && s.Kafka == nil && s.Export == nil {
 		return Settings{}, errors.New("set REST, Kafka or an export URL: COLLECTOR_CENTRAL_URL, " +
-			"COLLECTOR_KAFKA_BOOTSTRAP_SERVERS or COLLECTOR_EXPORT_*_URL")
+			"COLLECTOR_KAFKA_BOOTSTRAP_SERVERS, COLLECTOR_LOGS_EXPORT_URL, " +
+			"COLLECTOR_TRACES_EXPORT_URL or COLLECTOR_METRICS_EXPORT_URL")
 	}
 	if s.Resources, err = env.resources(); err != nil {
 		return Settings{}, err
@@ -222,6 +223,9 @@ var legacyNames = []struct{ old, new string }{
 	{"COLLECTOR_TRACE_PORT", "COLLECTOR_TRACES_PORT"},
 	{"COLLECTOR_RESOURCES", "COLLECTOR_RESOURCES_KINDS"},
 	{"COLLECTOR_RESOURCES_INTERVAL_SECONDS", "COLLECTOR_RESOURCES_INTERVAL"},
+	{"COLLECTOR_EXPORT_METRICS_URL", "COLLECTOR_METRICS_EXPORT_URL"},
+	{"COLLECTOR_EXPORT_LOGS_URL", "COLLECTOR_LOGS_EXPORT_URL"},
+	{"COLLECTOR_EXPORT_TRACES_URL", "COLLECTOR_TRACES_EXPORT_URL"},
 	{"COLLECTOR_EXPORT_AUTH_PATH", "COLLECTOR_EXPORT_AUTHORIZATION_FILE"},
 	{"COLLECTOR_EXPORT_CA_PATH", "COLLECTOR_EXPORT_CA_FILE"},
 	{"COLLECTOR_KAFKA_PASSWORD_PATH", "COLLECTOR_KAFKA_PASSWORD_FILE"},
@@ -254,8 +258,8 @@ var knownNames = func() map[string]bool {
 		"COLLECTOR_LOGS_MAX_SIZE", "COLLECTOR_TRACES_ENABLED", "COLLECTOR_TRACES_NAMESPACES",
 		"COLLECTOR_TRACES_PORT", "COLLECTOR_RESOURCES_ENABLED", "COLLECTOR_RESOURCES_KINDS",
 		"COLLECTOR_RESOURCES_INTERVAL", "COLLECTOR_RESOURCES_VOLUME_USAGE_URL",
-		"COLLECTOR_RESOURCES_VOLUME_USAGE_CA_FILE", "COLLECTOR_EXPORT_LOGS_URL", "COLLECTOR_EXPORT_TRACES_URL",
-		"COLLECTOR_EXPORT_METRICS_URL", "COLLECTOR_EXPORT_AUTHORIZATION_FILE", "COLLECTOR_EXPORT_CA_FILE",
+		"COLLECTOR_RESOURCES_VOLUME_USAGE_CA_FILE", "COLLECTOR_LOGS_EXPORT_URL", "COLLECTOR_TRACES_EXPORT_URL",
+		"COLLECTOR_METRICS_EXPORT_URL", "COLLECTOR_EXPORT_AUTHORIZATION_FILE", "COLLECTOR_EXPORT_CA_FILE",
 		"COLLECTOR_EXPORT_TENANT", "COLLECTOR_EXPORT_ALLOW_EXTERNAL", "COLLECTOR_KAFKA_BOOTSTRAP_SERVERS",
 		"COLLECTOR_KAFKA_USERNAME", "COLLECTOR_KAFKA_PASSWORD_FILE", "COLLECTOR_KAFKA_CA_FILE",
 		"COLLECTOR_KAFKA_SASL_MECHANISM", "COLLECTOR_KAFKA_ALLOW_PLAINTEXT",
@@ -347,9 +351,9 @@ func (env lookup) export(s *Settings) error {
 		enabled     bool
 		target      *string
 	}{
-		{"COLLECTOR_EXPORT_LOGS_URL", "COLLECTOR_LOGS_ENABLED", s.Logs != nil, &result.LogsURL},
-		{"COLLECTOR_EXPORT_TRACES_URL", "COLLECTOR_TRACES_ENABLED", s.Traces != nil, &result.TracesURL},
-		{"COLLECTOR_EXPORT_METRICS_URL", "COLLECTOR_METRICS_ENABLED", s.MetricsEnabled, &result.MetricsURL},
+		{"COLLECTOR_LOGS_EXPORT_URL", "COLLECTOR_LOGS_ENABLED", s.Logs != nil, &result.LogsURL},
+		{"COLLECTOR_TRACES_EXPORT_URL", "COLLECTOR_TRACES_ENABLED", s.Traces != nil, &result.TracesURL},
+		{"COLLECTOR_METRICS_EXPORT_URL", "COLLECTOR_METRICS_ENABLED", s.MetricsEnabled, &result.MetricsURL},
 	} {
 		if _, present := env(signal.name); present && !signal.enabled {
 			return fmt.Errorf("%s has no effect without %s", signal.name, signal.needs)
@@ -378,7 +382,8 @@ func (env lookup) export(s *Settings) error {
 	if !configured {
 		if result != (Export{}) {
 			return errors.New("COLLECTOR_EXPORT_AUTHORIZATION_FILE, _CA_FILE, _TENANT and _ALLOW_EXTERNAL have no " +
-				"effect without COLLECTOR_EXPORT_LOGS_URL, _TRACES_URL or _METRICS_URL")
+				"effect without COLLECTOR_LOGS_EXPORT_URL, COLLECTOR_TRACES_EXPORT_URL or " +
+				"COLLECTOR_METRICS_EXPORT_URL")
 		}
 		return nil
 	}
@@ -448,15 +453,15 @@ func (env lookup) signals(s *Settings) error {
 	}
 	rawURL := env.text("COLLECTOR_CENTRAL_OTLP_URL", "")
 	if s.REST == nil && s.Kafka == nil {
-		if s.Logs != nil && env.text("COLLECTOR_EXPORT_LOGS_URL", "") == "" {
-			return errors.New("COLLECTOR_LOGS_ENABLED needs COLLECTOR_EXPORT_LOGS_URL without a central instance")
+		if s.Logs != nil && env.text("COLLECTOR_LOGS_EXPORT_URL", "") == "" {
+			return errors.New("COLLECTOR_LOGS_ENABLED needs COLLECTOR_LOGS_EXPORT_URL without a central instance")
 		}
-		if s.Traces != nil && env.text("COLLECTOR_EXPORT_TRACES_URL", "") == "" {
-			return errors.New("COLLECTOR_TRACES_ENABLED needs COLLECTOR_EXPORT_TRACES_URL without a central instance")
+		if s.Traces != nil && env.text("COLLECTOR_TRACES_EXPORT_URL", "") == "" {
+			return errors.New("COLLECTOR_TRACES_ENABLED needs COLLECTOR_TRACES_EXPORT_URL without a central instance")
 		}
-		if s.MetricsEnabled && env.text("COLLECTOR_EXPORT_METRICS_URL", "") == "" {
+		if s.MetricsEnabled && env.text("COLLECTOR_METRICS_EXPORT_URL", "") == "" {
 			if env.text("COLLECTOR_METRICS_ENABLED", "") != "" {
-				return errors.New("COLLECTOR_METRICS_ENABLED needs COLLECTOR_EXPORT_METRICS_URL without a central instance")
+				return errors.New("COLLECTOR_METRICS_ENABLED needs COLLECTOR_METRICS_EXPORT_URL without a central instance")
 			}
 			s.MetricsEnabled = false // on only by default, and there is nowhere to send them
 		}

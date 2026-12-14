@@ -348,9 +348,9 @@ func TestRunStandaloneEndToEnd(t *testing.T) {
 		"COLLECTOR_KUBERNETES_URL": kubernetes.URL, "COLLECTOR_KUBERNETES_TOKEN_FILE": token,
 		"COLLECTOR_KUBERNETES_CA_FILE": ca, "COLLECTOR_LOGS_ENABLED": "true",
 		"COLLECTOR_TRACES_ENABLED": "true", "COLLECTOR_TRACES_PORT": port,
-		"COLLECTOR_EXPORT_LOGS_URL":    destination.URL + "/v1/logs",
-		"COLLECTOR_EXPORT_TRACES_URL":  destination.URL + "/v1/traces",
-		"COLLECTOR_EXPORT_METRICS_URL": destination.URL + "/v1/metrics",
+		"COLLECTOR_LOGS_EXPORT_URL":    destination.URL + "/v1/logs",
+		"COLLECTOR_TRACES_EXPORT_URL":  destination.URL + "/v1/traces",
+		"COLLECTOR_METRICS_EXPORT_URL": destination.URL + "/v1/metrics",
 		"COLLECTOR_METRICS_INTERVAL":   "15s",
 	} {
 		t.Setenv(name, value)

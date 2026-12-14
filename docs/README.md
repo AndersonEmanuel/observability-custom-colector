@@ -20,12 +20,12 @@ COLLECTOR_CLUSTER_NAME=prod-a
 COLLECTOR_KUBERNETES_NAMESPACES=shop
 COLLECTOR_KUBERNETES_URL=https://kubernetes.default.svc
 COLLECTOR_LOGS_ENABLED=true
+COLLECTOR_LOGS_EXPORT_URL=http://loki.monitoring.svc:3100/otlp/v1/logs
 COLLECTOR_TRACES_ENABLED=true
+COLLECTOR_TRACES_EXPORT_URL=http://tempo.monitoring.svc:4318/v1/traces
 COLLECTOR_METRICS_ENABLED=true
+COLLECTOR_METRICS_EXPORT_URL=http://mimir.monitoring.svc:8080/otlp/v1/metrics
 COLLECTOR_TRACES_PORT=4318
-COLLECTOR_EXPORT_LOGS_URL=http://loki.monitoring.svc:3100/otlp/v1/logs
-COLLECTOR_EXPORT_TRACES_URL=http://tempo.monitoring.svc:4318/v1/traces
-COLLECTOR_EXPORT_METRICS_URL=http://mimir.monitoring.svc:8080/otlp/v1/metrics
 ```
 
 Authentication is optional. Plain HTTP is allowed only for private addresses. Loki must be 3 or
@@ -273,9 +273,9 @@ authorization file is optional; when present it contains the complete `Authoriza
 path is best effort and never delays Log Sentinel.
 
 ```text
-Loki:          COLLECTOR_EXPORT_LOGS_URL=https://loki:3100/otlp/v1/logs
-Tempo:         COLLECTOR_EXPORT_TRACES_URL=https://tempo:4318/v1/traces
-Mimir:         COLLECTOR_EXPORT_METRICS_URL=https://mimir:8080/otlp/v1/metrics
+Loki:          COLLECTOR_LOGS_EXPORT_URL=https://loki:3100/otlp/v1/logs
+Tempo:         COLLECTOR_TRACES_EXPORT_URL=https://tempo:4318/v1/traces
+Mimir:         COLLECTOR_METRICS_EXPORT_URL=https://mimir:8080/otlp/v1/metrics
 Grafana Cloud: https://otlp-gateway-<zone>.grafana.net/otlp plus /v1/logs, /v1/traces, /v1/metrics; Basic auth
 Elastic:       base address of your Elastic OTLP endpoint plus /v1/logs, /v1/traces, /v1/metrics; protobuf and ApiKey auth
 ```
@@ -347,7 +347,8 @@ Boot. The property is how the same setting is written there. There is no configu
 
 | Variable | Property | Default | Meaning |
 | --- | --- | --- | --- |
-| `COLLECTOR_METRICS_ENABLED` | `metrics.enabled` | `true` | Reads and sends container metrics. Without a central instance it needs `COLLECTOR_EXPORT_METRICS_URL`, and is off when neither is set. |
+| `COLLECTOR_METRICS_ENABLED` | `metrics.enabled` | `true` | Reads and sends container metrics. Without a central instance it needs `COLLECTOR_METRICS_EXPORT_URL`, and is off when neither is set. |
+| `COLLECTOR_METRICS_EXPORT_URL` | `metrics.export-url` | none | Full OTLP/HTTP URL. |
 | `COLLECTOR_METRICS_INTERVAL` | `metrics.interval` | `60s` | `15s` to `5m`. Time between two cycles. |
 | `COLLECTOR_METRICS_MAX_OBJECTS` | `metrics.max-objects` | 10000 | 1 to 100,000. Objects of each kind read in a cycle, event ids remembered and cluster resources kept. The others are counted in `skipped`. |
 | `COLLECTOR_DELIVERY_BATCH_SIZE` | `delivery.batch-size` | 1000 | 1 to 10,000 samples, pods, events and resources in a batch. |
@@ -386,9 +387,11 @@ used without a restart. The Kafka password is not: restart the collector after c
 | Variable | Property | Default | Meaning |
 | --- | --- | --- | --- |
 | `COLLECTOR_LOGS_ENABLED` | `logs.enabled` | `false` | Sends container logs. |
+| `COLLECTOR_LOGS_EXPORT_URL` | `logs.export-url` | none | Full OTLP/HTTP URL. Needs the logs on. |
 | `COLLECTOR_LOGS_NAMESPACES` | `logs.namespaces` | all monitored | Only these, each one monitored. |
 | `COLLECTOR_LOGS_MAX_SIZE` | `logs.max-size` | `4MB` | `256KB` to `64MB`. Log text read per interval. |
 | `COLLECTOR_TRACES_ENABLED` | `traces.enabled` | `false` | Receives traces from the pods. |
+| `COLLECTOR_TRACES_EXPORT_URL` | `traces.export-url` | none | Full OTLP/HTTP URL. Needs the traces on. |
 | `COLLECTOR_TRACES_NAMESPACES` | `traces.namespaces` | all monitored | Only these, each one monitored. |
 | `COLLECTOR_TRACES_PORT` | `traces.port` | 4318 | 1024 to 65535. Opened only when traces are on. |
 | `COLLECTOR_RESOURCES_ENABLED` | `resources.enabled` | `false` | Sends the state of [cluster resources](#cluster-resources). |
@@ -404,12 +407,10 @@ repository.
 ### Extra OTLP destination
 
 See [Optional OTLP destinations](#optional-otlp-destinations).
+The signal URLs are in the settings tables for Metrics, Logs and Traces.
 
 | Variable | Property | Default | Meaning |
 | --- | --- | --- | --- |
-| `COLLECTOR_EXPORT_LOGS_URL` | `export.logs-url` | none | Full OTLP/HTTP URL. Needs the logs on. |
-| `COLLECTOR_EXPORT_TRACES_URL` | `export.traces-url` | none | Full OTLP/HTTP URL. Needs the traces on. |
-| `COLLECTOR_EXPORT_METRICS_URL` | `export.metrics-url` | none | Full OTLP/HTTP URL. |
 | `COLLECTOR_EXPORT_AUTHORIZATION_FILE` | `export.authorization-file` | none | File with the complete `Authorization` value. |
 | `COLLECTOR_EXPORT_CA_FILE` | `export.ca-file` | none | Private CA bundle. |
 | `COLLECTOR_EXPORT_TENANT` | `export.tenant` | none | `X-Scope-OrgID` value, at most 256 printable ASCII characters. |
@@ -440,6 +441,9 @@ KB now needs its unit: `60` becomes `60s`, and `4096` becomes `4096KB`.
 | `COLLECTOR_TRACE_PORT` | `COLLECTOR_TRACES_PORT` |
 | `COLLECTOR_RESOURCES` | `COLLECTOR_RESOURCES_KINDS` |
 | `COLLECTOR_RESOURCES_INTERVAL_SECONDS` | `COLLECTOR_RESOURCES_INTERVAL` |
+| `COLLECTOR_EXPORT_METRICS_URL` | `COLLECTOR_METRICS_EXPORT_URL` |
+| `COLLECTOR_EXPORT_LOGS_URL` | `COLLECTOR_LOGS_EXPORT_URL` |
+| `COLLECTOR_EXPORT_TRACES_URL` | `COLLECTOR_TRACES_EXPORT_URL` |
 | `COLLECTOR_EXPORT_AUTH_PATH` | `COLLECTOR_EXPORT_AUTHORIZATION_FILE` |
 | `COLLECTOR_EXPORT_CA_PATH` | `COLLECTOR_EXPORT_CA_FILE` |
 | `COLLECTOR_KAFKA_PASSWORD_PATH` | `COLLECTOR_KAFKA_PASSWORD_FILE` |

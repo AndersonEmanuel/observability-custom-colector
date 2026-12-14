@@ -190,12 +190,12 @@ func TestExportSettingsAndErrors(t *testing.T) {
 	env := restEnv()
 	env["COLLECTOR_LOGS_ENABLED"] = "true"
 	env["COLLECTOR_CENTRAL_OTLP_URL"] = "https://central"
-	env["COLLECTOR_EXPORT_LOGS_URL"] = "http://loki:3100/otlp/v1/logs"
+	env["COLLECTOR_LOGS_EXPORT_URL"] = "http://loki:3100/otlp/v1/logs"
 	s, err := loadMap(env)
 	if err != nil || s.Export == nil || s.Export.AuthPath != "" {
 		t.Fatalf("optional auth: %+v %v", s.Export, err)
 	}
-	for _, name := range []string{"COLLECTOR_EXPORT_LOGS_URL", "COLLECTOR_EXPORT_TRACES_URL"} {
+	for _, name := range []string{"COLLECTOR_LOGS_EXPORT_URL", "COLLECTOR_TRACES_EXPORT_URL"} {
 		bad := restEnv()
 		bad[name] = "https://destination"
 		if _, err := loadMap(bad); err == nil || !strings.Contains(err.Error(), name) {
@@ -292,6 +292,16 @@ func TestLegacyNamesAreRefusedInTableOrder(t *testing.T) {
 			t.Errorf("legacy order changed at %s", item.old)
 		}
 		previous = position
+	}
+}
+
+func TestLegacyExportURLWithCredentialsNamesReplacementWithoutValue(t *testing.T) {
+	env := restEnv()
+	env["COLLECTOR_EXPORT_LOGS_URL"] = "https://user:hunter2@loki.example/v1/logs"
+	_, err := loadMap(env)
+	if err == nil || !strings.Contains(err.Error(), "COLLECTOR_LOGS_EXPORT_URL") ||
+		strings.Contains(err.Error(), "hunter2") {
+		t.Fatalf("legacy export URL: %v", err)
 	}
 }
 
@@ -424,7 +434,7 @@ func standaloneEnv() map[string]string {
 	return map[string]string{
 		"COLLECTOR_CLUSTER_NAME":          "prod",
 		"COLLECTOR_KUBERNETES_NAMESPACES": "shop",
-		"COLLECTOR_EXPORT_METRICS_URL":    "https://mimir.example/otlp/v1/metrics",
+		"COLLECTOR_METRICS_EXPORT_URL":    "https://mimir.example/otlp/v1/metrics",
 	}
 }
 
@@ -438,12 +448,12 @@ func TestStandaloneRulesAndAcceptedNeighbours(t *testing.T) {
 		{"logs need their export URL", func(e map[string]string) { e["COLLECTOR_LOGS_ENABLED"] = "true" },
 			func(e map[string]string) {
 				e["COLLECTOR_LOGS_ENABLED"] = "true"
-				e["COLLECTOR_EXPORT_LOGS_URL"] = "https://loki.example/v1/logs"
+				e["COLLECTOR_LOGS_EXPORT_URL"] = "https://loki.example/v1/logs"
 			}, "COLLECTOR_LOGS_ENABLED"},
 		{"traces need their export URL", func(e map[string]string) { e["COLLECTOR_TRACES_ENABLED"] = "true" },
 			func(e map[string]string) {
 				e["COLLECTOR_TRACES_ENABLED"] = "true"
-				e["COLLECTOR_EXPORT_TRACES_URL"] = "https://tempo.example/v1/traces"
+				e["COLLECTOR_TRACES_EXPORT_URL"] = "https://tempo.example/v1/traces"
 			}, "COLLECTOR_TRACES_ENABLED"},
 		{"central OTLP URL is refused", func(e map[string]string) { e["COLLECTOR_CENTRAL_OTLP_URL"] = "https://central" },
 			func(e map[string]string) {}, "COLLECTOR_CENTRAL_OTLP_URL"},
@@ -461,19 +471,19 @@ func TestStandaloneRulesAndAcceptedNeighbours(t *testing.T) {
 			e["COLLECTOR_METRICS_ENABLED"] = "false"
 		}, func(e map[string]string) {
 			e["COLLECTOR_METRICS_ENABLED"] = "false"
-			delete(e, "COLLECTOR_EXPORT_METRICS_URL")
-			e["COLLECTOR_EXPORT_LOGS_URL"] = "https://loki.example/v1/logs"
+			delete(e, "COLLECTOR_METRICS_EXPORT_URL")
+			e["COLLECTOR_LOGS_EXPORT_URL"] = "https://loki.example/v1/logs"
 			e["COLLECTOR_LOGS_ENABLED"] = "true"
-		}, "COLLECTOR_EXPORT_METRICS_URL"},
+		}, "COLLECTOR_METRICS_EXPORT_URL"},
 		{"written metrics need their export URL", func(e map[string]string) {
-			delete(e, "COLLECTOR_EXPORT_METRICS_URL")
+			delete(e, "COLLECTOR_METRICS_EXPORT_URL")
 			e["COLLECTOR_METRICS_ENABLED"] = "true"
 		}, func(e map[string]string) {}, "COLLECTOR_METRICS_ENABLED"},
 		{"unwritten metrics are off without a destination", func(e map[string]string) {
-			delete(e, "COLLECTOR_EXPORT_METRICS_URL")
+			delete(e, "COLLECTOR_METRICS_EXPORT_URL")
 		}, func(e map[string]string) {
-			delete(e, "COLLECTOR_EXPORT_METRICS_URL")
-			e["COLLECTOR_EXPORT_LOGS_URL"] = "https://loki.example/v1/logs"
+			delete(e, "COLLECTOR_METRICS_EXPORT_URL")
+			e["COLLECTOR_LOGS_EXPORT_URL"] = "https://loki.example/v1/logs"
 			e["COLLECTOR_LOGS_ENABLED"] = "true"
 		}, "REST, Kafka or an export URL"},
 	}
@@ -496,9 +506,9 @@ func TestStandaloneRulesAndAcceptedNeighbours(t *testing.T) {
 func TestMetricsSwitchEffectiveValue(t *testing.T) {
 	logsOnly := func() map[string]string {
 		e := standaloneEnv()
-		delete(e, "COLLECTOR_EXPORT_METRICS_URL")
+		delete(e, "COLLECTOR_METRICS_EXPORT_URL")
 		e["COLLECTOR_LOGS_ENABLED"] = "true"
-		e["COLLECTOR_EXPORT_LOGS_URL"] = "https://loki.example/v1/logs"
+		e["COLLECTOR_LOGS_EXPORT_URL"] = "https://loki.example/v1/logs"
 		return e
 	}
 	for name, tc := range map[string]struct {
@@ -527,7 +537,7 @@ func TestMetricsSwitchEffectiveValue(t *testing.T) {
 
 func TestStandaloneErrorsDoNotContainURLCredentials(t *testing.T) {
 	env := standaloneEnv()
-	env["COLLECTOR_EXPORT_METRICS_URL"] = "https://user:hunter2@mimir.example/metrics"
+	env["COLLECTOR_METRICS_EXPORT_URL"] = "https://user:hunter2@mimir.example/metrics"
 	if _, err := loadMap(env); err == nil || strings.Contains(err.Error(), "hunter2") {
 		t.Fatalf("got %v", err)
 	}

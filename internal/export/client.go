@@ -53,7 +53,8 @@ func newClient(settings config.Export) (*client, error) {
 		}
 		u, err := url.Parse(endpoint)
 		if err != nil {
-			return nil, errors.New("COLLECTOR_EXPORT_*_URL is invalid")
+			return nil, errors.New("COLLECTOR_LOGS_EXPORT_URL, COLLECTOR_TRACES_EXPORT_URL or " +
+				"COLLECTOR_METRICS_EXPORT_URL is invalid")
 		}
 		result.clients[endpoint] = &http.Client{
 			Timeout: 10 * time.Second,

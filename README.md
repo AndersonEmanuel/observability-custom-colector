@@ -15,12 +15,12 @@ The smallest Grafana example needs a cluster name, monitored namespaces and thes
 COLLECTOR_CLUSTER_NAME=prod-a
 COLLECTOR_KUBERNETES_NAMESPACES=shop
 COLLECTOR_LOGS_ENABLED=true
+COLLECTOR_LOGS_EXPORT_URL=http://loki.monitoring.svc:3100/otlp/v1/logs
 COLLECTOR_TRACES_ENABLED=true
+COLLECTOR_TRACES_EXPORT_URL=http://tempo.monitoring.svc:4318/v1/traces
 COLLECTOR_METRICS_ENABLED=true
+COLLECTOR_METRICS_EXPORT_URL=http://mimir.monitoring.svc:8080/otlp/v1/metrics
 COLLECTOR_TRACES_PORT=4318
-COLLECTOR_EXPORT_LOGS_URL=http://loki.monitoring.svc:3100/otlp/v1/logs
-COLLECTOR_EXPORT_TRACES_URL=http://tempo.monitoring.svc:4318/v1/traces
-COLLECTOR_EXPORT_METRICS_URL=http://mimir.monitoring.svc:8080/otlp/v1/metrics
 ```
 
 See [docs/README.md](docs/README.md) for all settings, security notes and operations.
