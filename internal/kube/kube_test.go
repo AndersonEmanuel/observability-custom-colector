@@ -44,17 +44,25 @@ func TestWorkload(t *testing.T) {
 		"lone": {Name: "once"},
 		"loop": owned("loop", "ReplicaSet", "loop", "loop"),
 	}
-	for want, pod := range map[string]Metadata{
-		"pay":     owned("p", "ReplicaSet", "pay-7d9", "rs"),
-		"nightly": owned("p", "Job", "nightly-1", "job"),
-		"once":    owned("p", "Job", "once", "lone"),
-		"db":      owned("p", "StatefulSet", "db", "sts"),
-		"unknown": owned("p", "ReplicaSet", "unknown", "not-listed"),
-		"orphan":  {Name: "orphan"},
-		"loop":    owned("p", "ReplicaSet", "loop", "loop"), // a cycle ends
+	deploymentConfig := Metadata{Name: "p"}
+	deploymentConfig.Annotations.DeploymentConfig = "legacy"
+	for _, test := range []struct {
+		name, kind, wantKind, wantName string
+		pod                            Metadata
+	}{
+		{"Deployment", "ReplicaSet", "Deployment", "pay", owned("p", "ReplicaSet", "pay-7d9", "rs")},
+		{"CronJob", "Job", "CronJob", "nightly", owned("p", "Job", "nightly-1", "job")},
+		{"Job", "Job", "Job", "once", owned("p", "Job", "once", "lone")},
+		{"StatefulSet", "StatefulSet", "StatefulSet", "db", owned("p", "StatefulSet", "db", "sts")},
+		{"DaemonSet", "DaemonSet", "DaemonSet", "daemon", owned("p", "DaemonSet", "daemon", "ds")},
+		{"DeploymentConfig", "Pod", "DeploymentConfig", "legacy", deploymentConfig},
+		{"bare pod", "Pod", "Pod", "orphan", Metadata{Name: "orphan"}},
+		{"unknown", "ReplicaSet", "ReplicaSet", "unknown", owned("p", "ReplicaSet", "unknown", "not-listed")},
+		{"cycle", "ReplicaSet", "ReplicaSet", "loop", owned("p", "ReplicaSet", "loop", "loop")},
 	} {
-		if got := owners.Workload(pod); got != want {
-			t.Errorf("got %s, want %s", got, want)
+		kind, name := owners.Owner(test.pod)
+		if kind != test.wantKind || name != test.wantName {
+			t.Errorf("%s: got %s/%s, want %s/%s", test.name, kind, name, test.wantKind, test.wantName)
 		}
 	}
 	two := Metadata{Name: "p", OwnerReferences: []Owner{{Kind: "X", Name: "a"}, {Kind: "DaemonSet", Name: "b", Controller: true}}}

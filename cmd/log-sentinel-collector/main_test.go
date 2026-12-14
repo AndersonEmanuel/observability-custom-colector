@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/pem"
 	"io"
 	"log/slog"
@@ -14,6 +15,175 @@ import (
 	"testing"
 	"time"
 )
+
+type testWireField struct {
+	number, wire uint64
+	value        []byte
+}
+
+func readTestWire(data []byte) ([]testWireField, error) {
+	var fields []testWireField
+	for len(data) > 0 {
+		tag, n := binary.Uvarint(data)
+		if n <= 0 {
+			return nil, os.ErrInvalid
+		}
+		data = data[n:]
+		field := testWireField{number: tag >> 3, wire: tag & 7}
+		switch field.wire {
+		case 0:
+			_, n = binary.Uvarint(data)
+			if n <= 0 {
+				return nil, os.ErrInvalid
+			}
+			data = data[n:]
+		case 1:
+			if len(data) < 8 {
+				return nil, os.ErrInvalid
+			}
+			data = data[8:]
+		case 2:
+			length, size := binary.Uvarint(data)
+			if size <= 0 || length > uint64(len(data)-size) {
+				return nil, os.ErrInvalid
+			}
+			field.value = data[size : size+int(length)]
+			data = data[size+int(length):]
+		default:
+			return nil, os.ErrInvalid
+		}
+		fields = append(fields, field)
+	}
+	return fields, nil
+}
+
+func testField(fields []testWireField, number uint64) (testWireField, bool) {
+	for _, field := range fields {
+		if field.number == number {
+			return field, true
+		}
+	}
+	return testWireField{}, false
+}
+
+func testAttributes(message []byte) (map[string]string, error) {
+	fields, err := readTestWire(message)
+	if err != nil {
+		return nil, err
+	}
+	return testAttributeFields(fields, 1)
+}
+
+func testAttributeFields(fields []testWireField, attributeNumber uint64) (map[string]string, error) {
+	result := map[string]string{}
+	for _, field := range fields {
+		if field.number != attributeNumber {
+			continue
+		}
+		attribute, err := readTestWire(field.value)
+		if err != nil {
+			return nil, err
+		}
+		key, ok := testField(attribute, 1)
+		if !ok {
+			continue
+		}
+		value, ok := testField(attribute, 2)
+		if !ok {
+			continue
+		}
+		any, err := readTestWire(value.value)
+		if err != nil {
+			return nil, err
+		}
+		text, ok := testField(any, 1)
+		if ok {
+			result[string(key.value)] = string(text.value)
+		}
+	}
+	return result, nil
+}
+
+func testResourceAttributes(data []byte) ([]map[string]string, error) {
+	root, err := readTestWire(data)
+	if err != nil {
+		return nil, err
+	}
+	var result []map[string]string
+	for _, item := range root {
+		if item.number != 1 {
+			continue
+		}
+		resourceSignal, err := readTestWire(item.value)
+		if err != nil {
+			return nil, err
+		}
+		resource, ok := testField(resourceSignal, 1)
+		if !ok {
+			continue
+		}
+		attrs, err := testAttributes(resource.value)
+		if err != nil {
+			return nil, err
+		}
+		result = append(result, attrs)
+	}
+	return result, nil
+}
+
+func testMetricPointAttributes(data []byte) ([]map[string]string, error) {
+	root, err := readTestWire(data)
+	if err != nil {
+		return nil, err
+	}
+	var result []map[string]string
+	for _, item := range root {
+		if item.number != 1 {
+			continue
+		}
+		rm, err := readTestWire(item.value)
+		if err != nil {
+			return nil, err
+		}
+		scope, ok := testField(rm, 2)
+		if !ok {
+			continue
+		}
+		scopeFields, _ := readTestWire(scope.value)
+		for _, metric := range scopeFields {
+			if metric.number != 2 {
+				continue
+			}
+			metricFields, _ := readTestWire(metric.value)
+			gauge, ok := testField(metricFields, 5)
+			if !ok {
+				continue
+			}
+			gaugeFields, _ := readTestWire(gauge.value)
+			for _, point := range gaugeFields {
+				if point.number != 1 {
+					continue
+				}
+				pointFields, err := readTestWire(point.value)
+				if err != nil {
+					return nil, err
+				}
+				var pointAttrs []testWireField
+				for _, field := range pointFields {
+					if field.number == 7 {
+						pointAttrs = append(pointAttrs, field)
+					}
+				}
+				attrs, err := testAttributeFields(pointAttrs, 7)
+				if err != nil {
+					return nil, err
+				}
+				result = append(result, attrs)
+			}
+		}
+	}
+	return result, nil
+}
 
 func TestRunRefusesAMissingSetting(t *testing.T) {
 	t.Setenv("COLLECTOR_CLUSTER_NAME", "")
@@ -125,25 +295,41 @@ func TestRunStandaloneEndToEnd(t *testing.T) {
 		if r.Method != http.MethodGet || !strings.Contains(r.URL.Path, "/namespaces/shop/") {
 			t.Errorf("unexpected Kubernetes request %s %s", r.Method, r.URL.Path)
 		}
-		if strings.HasSuffix(r.URL.Path, "/pods/pay-1/log") {
+		if strings.HasSuffix(r.URL.Path, "/pods/my-app-dpl-2-7c9f8d6b5-x2k4q/log") {
 			_, _ = w.Write([]byte(time.Now().UTC().Format(time.RFC3339Nano) + " ERROR password=hunter2\n"))
 			return
 		}
 		if strings.Contains(r.URL.Path, "metrics.k8s.io") {
-			_, _ = w.Write([]byte(`{"items":[{"metadata":{"name":"pay-1","namespace":"shop"},
-				"containers":[{"name":"app","usage":{"memory":"32Mi","cpu":"5m"}}]}]}`))
+			_, _ = w.Write([]byte(`{"items":[{"metadata":{"name":"my-app-dpl-2-7c9f8d6b5-x2k4q","namespace":"shop"},
+				"containers":[{"name":"app","usage":{"memory":"32Mi","cpu":"5m"}},
+				{"name":"istio-proxy","usage":{"memory":"8Mi","cpu":"1m"}}]}]}`))
 			return
 		}
-		_, _ = w.Write([]byte(`{"items":[{"metadata":{"name":"pay-1","namespace":"shop","uid":"u"},
-			"spec":{"containers":[{"name":"app"}]},
+		if strings.Contains(r.URL.Path, "/replicasets") {
+			_, _ = w.Write([]byte(`{"items":[{"metadata":{"name":"my-app-dpl-2-7c9f8d6b5","namespace":"shop","uid":"rs",
+				"ownerReferences":[{"apiVersion":"apps/v1","kind":"Deployment","name":"my-app-dpl-2","uid":"deployment","controller":true}]}}]}`))
+			return
+		}
+		if strings.Contains(r.URL.Path, "/jobs") || strings.Contains(r.URL.Path, "/events") {
+			_, _ = w.Write([]byte(`{"items":[]}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"items":[{"metadata":{"name":"my-app-dpl-2-7c9f8d6b5-x2k4q","namespace":"shop","uid":"u",
+			"ownerReferences":[{"apiVersion":"apps/v1","kind":"ReplicaSet","name":"my-app-dpl-2-7c9f8d6b5","uid":"rs","controller":true}]},
+			"spec":{"containers":[{"name":"app"},{"name":"istio-proxy"}]},
 			"status":{"phase":"Running","podIPs":[{"ip":"127.0.0.1"}],
-			"containerStatuses":[{"name":"app"}]}}]}`))
+			"containerStatuses":[{"name":"app"},{"name":"istio-proxy"}]}}]}`))
 	}))
 	defer kubernetes.Close()
 	hang := make(chan struct{})
-	exports := make(chan string, 20)
+	type exported struct {
+		path string
+		body []byte
+	}
+	exports := make(chan exported, 20)
 	destination := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		exports <- r.URL.Path
+		body, _ := io.ReadAll(r.Body)
+		exports <- exported{path: r.URL.Path, body: body}
 		<-hang
 	}))
 	defer destination.Close()
@@ -171,11 +357,11 @@ func TestRunStandaloneEndToEnd(t *testing.T) {
 	}
 	done := make(chan error, 1)
 	go func() { done <- run(ctx, slog.New(slog.NewTextHandler(os.Stderr, nil))) }()
-	seen := map[string]bool{}
+	seen := map[string][]byte{}
 	for len(seen) < 2 {
 		select {
-		case path := <-exports:
-			seen[path] = true
+		case item := <-exports:
+			seen[item.path] = item.body
 		case <-time.After(22 * time.Second):
 			t.Fatal("standalone export did not receive logs and metrics")
 		}
@@ -189,12 +375,38 @@ func TestRunStandaloneEndToEnd(t *testing.T) {
 	if answer.StatusCode != http.StatusOK {
 		t.Fatalf("standalone trace status=%d", answer.StatusCode)
 	}
-	for !seen["/v1/traces"] {
+	for _, ok := seen["/v1/traces"]; !ok; _, ok = seen["/v1/traces"] {
 		select {
-		case path := <-exports:
-			seen[path] = true
+		case item := <-exports:
+			seen[item.path] = item.body
 		case <-ctx.Done():
 			t.Fatal("standalone trace was not exported")
+		}
+	}
+	for _, signal := range []string{"/v1/logs", "/v1/traces", "/v1/metrics"} {
+		attrs, err := testResourceAttributes(seen[signal])
+		if err != nil || len(attrs) == 0 {
+			t.Fatalf("%s: decode resource: %v", signal, err)
+		}
+		for _, resource := range attrs {
+			for _, key := range []string{"service.name", "service.namespace", "log_sentinel.workload", "k8s.deployment.name"} {
+				want := "my-app-dpl-2"
+				if key == "service.namespace" {
+					want = "shop"
+				}
+				if resource[key] != want {
+					t.Fatalf("%s: %s=%q, want %q", signal, key, resource[key], want)
+				}
+			}
+		}
+	}
+	points, err := testMetricPointAttributes(seen["/v1/metrics"])
+	if err != nil || len(points) == 0 {
+		t.Fatalf("metrics points: %v", err)
+	}
+	for _, point := range points {
+		if point["workload_type"] != "deployment" {
+			t.Fatalf("metric workload_type=%q", point["workload_type"])
 		}
 	}
 	cancel()

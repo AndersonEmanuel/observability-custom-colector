@@ -3,6 +3,7 @@ package otlp
 
 import (
 	"strconv"
+	"strings"
 
 	"andersonemanuel/log-sentinel-collector/internal/inventory"
 )
@@ -104,24 +105,40 @@ const WorkloadKey = "log_sentinel.workload"
 
 // The semantic conventions have one attribute per kind.
 var kindKeys = map[string]string{
-	"Deployment":  "k8s.deployment.name",
-	"StatefulSet": "k8s.statefulset.name",
-	"DaemonSet":   "k8s.daemonset.name",
-	"ReplicaSet":  "k8s.replicaset.name",
-	"CronJob":     "k8s.cronjob.name",
-	"Job":         "k8s.job.name",
+	"Deployment":       "k8s.deployment.name",
+	"StatefulSet":      "k8s.statefulset.name",
+	"DaemonSet":        "k8s.daemonset.name",
+	"ReplicaSet":       "k8s.replicaset.name",
+	"CronJob":          "k8s.cronjob.name",
+	"Job":              "k8s.job.name",
+	"DeploymentConfig": "k8s.deploymentconfig.name",
 }
 
-// PodAttributes identify a pod in its cluster.
-func PodAttributes(cluster string, pod inventory.Pod) []Attribute {
+// ResourceAttributes identify a workload instance consistently in every signal.
+func ResourceAttributes(cluster string, pod inventory.Pod, serviceName, instanceSuffix string) []Attribute {
 	attributes := []Attribute{
 		String("k8s.cluster.name", cluster),
 		String("k8s.namespace.name", pod.Namespace),
 		String("k8s.pod.name", pod.Name),
 		String(WorkloadKey, pod.Workload),
+		String("service.name", serviceName),
+		String("service.namespace", pod.Namespace),
+		String("service.instance.id", pod.Namespace+"/"+pod.Name+instanceSuffix),
 	}
 	if key, known := kindKeys[pod.WorkloadKind]; known {
 		attributes = append(attributes, String(key, pod.Workload))
 	}
 	return attributes
+}
+
+// PointAttributes are the labels needed by Prometheus-compatible metric stores.
+func PointAttributes(cluster string, pod inventory.Pod, workloadKind string) []Attribute {
+	return []Attribute{
+		String("k8s.cluster.name", cluster), String("k8s.namespace.name", pod.Namespace),
+		String("k8s.pod.name", pod.Name), String(WorkloadKey, pod.Workload),
+		String("service.name", pod.Workload), String("cluster", cluster),
+		String("namespace", pod.Namespace), String("pod", pod.Name),
+		String("workload", pod.Workload),
+		String("workload_type", strings.ToLower(workloadKind)),
+	}
 }

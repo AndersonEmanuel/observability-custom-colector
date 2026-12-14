@@ -63,8 +63,8 @@ type collected struct {
 // the pod runs is never taken from the sender.
 func (c *collected) group(resource map[string]string) *group {
 	name := cleanText(resource["service.name"], maxName)
-	if name == "" {
-		name = "unknown"
+	if name == "" || name == "unknown_service" || strings.HasPrefix(name, "unknown_service:") {
+		name = ""
 	}
 	version := cleanText(resource["service.version"], 64)
 	for _, known := range c.groups {
@@ -135,6 +135,11 @@ func cleanAttributes(raw map[string]string) []otlp.Attribute {
 			break
 		}
 		lower := strings.ToLower(key)
+		if lower == "service.name" || lower == "service.namespace" ||
+			lower == "service.instance.id" || lower == "log_sentinel.workload" ||
+			strings.HasPrefix(lower, "k8s.") {
+			continue
+		}
 		if !attributeKey.MatchString(key) ||
 			slices.ContainsFunc(sensitiveKeys, func(part string) bool { return strings.Contains(lower, part) }) {
 			continue

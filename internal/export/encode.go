@@ -5,6 +5,7 @@ import (
 	"errors"
 	"math"
 
+	"andersonemanuel/log-sentinel-collector/internal/inventory"
 	"andersonemanuel/log-sentinel-collector/internal/otlp"
 	"andersonemanuel/log-sentinel-collector/internal/telemetry"
 )
@@ -166,19 +167,15 @@ func encodeMetrics(samples []telemetry.MetricSample) []byte {
 	for _, sample := range samples {
 		group := groups[sample.Identity]
 		if group == nil {
-			shared := []otlp.Attribute{
-				otlp.String("k8s.cluster.name", sample.Identity.Cluster),
-				otlp.String("k8s.namespace.name", sample.Identity.Namespace),
-				otlp.String("k8s.pod.name", sample.Identity.Pod),
-				otlp.String(otlp.WorkloadKey, sample.Identity.Workload),
-			}
+			pod := inventory.Pod{Namespace: sample.Identity.Namespace, Name: sample.Identity.Pod,
+				Workload: sample.Identity.Workload, WorkloadKind: sample.WorkloadKind}
+			point := otlp.PointAttributes(sample.Identity.Cluster, pod, sample.WorkloadKind)
 			var pointAttributes []byte
-			for _, attribute := range shared {
+			for _, attribute := range point {
 				pointAttributes = append(pointAttributes, fieldBytes(7, attr(attribute))...)
 			}
-			resourceAttributes := append(shared,
-				otlp.String("service.name", sample.Identity.Workload),
-				otlp.String("service.instance.id", sample.Identity.Namespace+"/"+sample.Identity.Pod))
+			resourceAttributes := otlp.ResourceAttributes(sample.Identity.Cluster, pod,
+				sample.Identity.Workload, "")
 			var resource []byte
 			for _, attribute := range resourceAttributes {
 				resource = append(resource, fieldBytes(1, attr(attribute))...)
@@ -231,6 +228,7 @@ func encodeMetrics(samples []telemetry.MetricSample) []byte {
 					value = fixed64(6, uint64(sample.Restarts)) // #nosec G115 -- sfixed64 keeps the sign bits
 				}
 				point := append([]byte(nil), group.pointAttributes...)
+				point = append(point, fieldBytes(7, attr(otlp.String("container", sample.Container)))...)
 				point = append(point, fieldBytes(7, attr(otlp.String("k8s.container.name", sample.Container)))...)
 				point = append(point, fixed64(3, uint64(sample.Timestamp.UnixNano()))...)
 				point = append(point, value...)

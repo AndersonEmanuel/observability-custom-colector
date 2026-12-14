@@ -25,6 +25,7 @@ func observe(
 			skipped++
 			continue
 		}
+		kind, _ := state.Owners.Owner(pod.Metadata)
 		statuses = append(statuses, telemetry.PodStatus{
 			Identity: identity, Phase: phase(pod.Status.Phase), Ready: ready(pod),
 		})
@@ -48,6 +49,7 @@ func observe(
 			samples = append(samples, telemetry.MetricSample{
 				Timestamp:             now,
 				Identity:              identity,
+				WorkloadKind:          kind,
 				Container:             container.Name,
 				MemoryBytes:           wholeBytes(used.MemoryBytes),
 				MemoryLimitBytes:      memoryLimit(limits.Memory),

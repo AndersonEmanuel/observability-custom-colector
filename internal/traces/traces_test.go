@@ -163,7 +163,8 @@ func TestBothEncodingsGiveTheSameSpansWithTheSendersIdentity(t *testing.T) {
 	want := `{"resourceSpans":[{"resource":{"attributes":[` +
 		`{"key":"k8s.cluster.name","value":{"stringValue":"prod-a"}},{"key":"k8s.namespace.name","value":{"stringValue":"shop"}},` +
 		`{"key":"k8s.pod.name","value":{"stringValue":"pay-1"}},{"key":"log_sentinel.workload","value":{"stringValue":"pay"}},` +
-		`{"key":"k8s.statefulset.name","value":{"stringValue":"pay"}},{"key":"service.name","value":{"stringValue":"payments"}}]},` +
+		`{"key":"service.name","value":{"stringValue":"payments"}},{"key":"service.namespace","value":{"stringValue":"shop"}},` +
+		`{"key":"service.instance.id","value":{"stringValue":"shop/pay-1"}},{"key":"k8s.statefulset.name","value":{"stringValue":"pay"}}]},` +
 		`"scopeSpans":[{"spans":[{"traceId":"` + traceID + `","spanId":"` + spanID + `","parentSpanId":"00f067aa0ba902b7",` +
 		`"name":"GET /pay/7","kind":2,"startTimeUnixNano":"1000","endTimeUnixNano":"5000","attributes":[` +
 		`{"key":"exception.type","value":{"stringValue":"IOError"}},{"key":"http.request.method","value":{"stringValue":"GET"}},` +
@@ -183,6 +184,58 @@ func TestBothEncodingsGiveTheSameSpansWithTheSendersIdentity(t *testing.T) {
 		if len(transport.bodies) != 1 || transport.bodies[0] != want {
 			t.Errorf("%s: got %q\nwant %s", c.media, transport.bodies, want)
 		}
+	}
+}
+
+func TestServiceNameUsesWorkloadForMissingSDKDefaults(t *testing.T) {
+	for _, test := range []struct {
+		name, declared, want string
+	}{
+		{"declared", "payments", "payments"},
+		{"missing", "", "pay"},
+		{"blank", "   ", "pay"},
+		{"control", `\u0001\u0002`, "pay"},
+		{"unknown", "unknown_service", "pay"},
+		{"java", "unknown_service:java", "pay"},
+		{"node", "unknown_service:node", "pay"},
+		{"python", "unknown_service:python", "pay"},
+		{"dotnet", "unknown_service:/usr/bin/app", "pay"},
+		{"real-prefix", "unknown_services_api", "unknown_services_api"},
+	} {
+		server, transport := newTestServer(t)
+		declared := ""
+		if test.declared != "" {
+			declared = `"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"` +
+				test.declared + `"}}]},`
+		}
+		body := `{"resourceSpans":[{` + declared +
+			`"scopeSpans":[{"spans":[{"traceId":"` + traceID +
+			`","spanId":"` + spanID + `","startTimeUnixNano":1,"endTimeUnixNano":2}]}]}]}`
+		if answer := send(server, call{body: []byte(body)}); answer.Code != 200 {
+			t.Fatalf("%s: status %d", test.name, answer.Code)
+		}
+		needle := `"key":"service.name","value":{"stringValue":"` + test.want + `"}`
+		if !strings.Contains(transport.bodies[0], needle) {
+			t.Fatalf("%s: service.name not %q in %s", test.name, test.want, transport.bodies[0])
+		}
+	}
+}
+
+func TestSecuritySenderCannotSetCollectorIdentity(t *testing.T) {
+	server, transport := newTestServer(t)
+	body := `{"resourceSpans":[{"resource":{"attributes":[` +
+		`{"key":"service.namespace","value":{"stringValue":"evil"}},` +
+		`{"key":"service.instance.id","value":{"stringValue":"evil"}},` +
+		`{"key":"log_sentinel.workload","value":{"stringValue":"evil"}}]},` +
+		`"scopeSpans":[{"spans":[{"traceId":"` + traceID + `","spanId":"` + spanID +
+		`","startTimeUnixNano":"1","endTimeUnixNano":"2","attributes":[` +
+		`{"key":"k8s.namespace.name","value":{"stringValue":"evil"}},` +
+		`{"key":"service.namespace","value":{"stringValue":"evil"}}]}]}]}]}`
+	if answer := send(server, call{body: []byte(body)}); answer.Code != 200 {
+		t.Fatal(answer.Code)
+	}
+	if strings.Contains(transport.bodies[0], `"stringValue":"evil"`) {
+		t.Fatal("sender identity reached the forwarded resource or span")
 	}
 }
 

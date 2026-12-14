@@ -140,7 +140,7 @@ func TestProtobufValuesAndMetricGrouping(t *testing.T) {
 		wantResource := map[string]string{
 			"k8s.cluster.name": "c", "k8s.namespace.name": "n", "k8s.pod.name": samples[i].Identity.Pod,
 			otlp.WorkloadKey: samples[i].Identity.Workload, "service.name": samples[i].Identity.Workload,
-			"service.instance.id": "n/" + samples[i].Identity.Pod,
+			"service.namespace": "n", "service.instance.id": "n/" + samples[i].Identity.Pod,
 		}
 		gotResource := map[string]string{}
 		for _, attributes := range resourceFields {
@@ -188,6 +188,9 @@ func TestProtobufValuesAndMetricGrouping(t *testing.T) {
 			wantPoint := map[string]string{
 				"k8s.cluster.name": "c", "k8s.namespace.name": "n", "k8s.pod.name": samples[i].Identity.Pod,
 				otlp.WorkloadKey: samples[i].Identity.Workload, "k8s.container.name": samples[i].Container,
+				"service.name": samples[i].Identity.Workload, "cluster": "c", "namespace": "n",
+				"pod": samples[i].Identity.Pod, "container": samples[i].Container,
+				"workload": samples[i].Identity.Workload, "workload_type": "",
 			}
 			if !reflect.DeepEqual(pointAttributes, wantPoint) {
 				t.Fatalf("point attributes=%v want=%v", pointAttributes, wantPoint)
@@ -259,6 +262,43 @@ func TestMetricPointsKeepSameContainerNamesDistinct(t *testing.T) {
 		}
 		if got["k8s.namespace.name"] != samples[i].Identity.Namespace || got["k8s.pod.name"] != samples[i].Identity.Pod || got["k8s.container.name"] != "app" {
 			t.Fatalf("point %d attributes=%v", i, got)
+		}
+	}
+}
+
+func TestMetricPointsUseEachContainerName(t *testing.T) {
+	identity := telemetry.PodIdentity{Cluster: "c", Namespace: "shop", Workload: "app", Pod: "app-1"}
+	data := encodeMetrics([]telemetry.MetricSample{
+		{Identity: identity, Container: "app"},
+		{Identity: identity, Container: "istio-proxy"},
+	})
+	root := readWireMust(t, data)
+	rm := readWireMust(t, root[0].value)
+	metrics := readWireMust(t, field(t, rm, 2).value)
+	metric := readWireMust(t, metrics[0].value)
+	gauge := readWireMust(t, field(t, metric, 5).value)
+	points := []wireField{}
+	for _, point := range gauge {
+		if point.number == 1 {
+			points = append(points, point)
+		}
+	}
+	if len(points) != 2 {
+		t.Fatalf("points=%d", len(points))
+	}
+	for index, point := range points {
+		attributes := readWireMust(t, point.value)
+		values := map[string]string{}
+		for _, item := range attributes {
+			if item.number != 7 {
+				continue
+			}
+			pair := readWireMust(t, item.value)
+			values[text(t, pair, 1)] = text(t, readWireMust(t, field(t, pair, 2).value), 1)
+		}
+		want := []string{"app", "istio-proxy"}[index]
+		if values["container"] != want || values["k8s.container.name"] != want {
+			t.Fatalf("point %d attributes=%v, want container %q", index, values, want)
 		}
 	}
 }

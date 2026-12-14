@@ -235,7 +235,11 @@ func (s *Server) forward(ctx context.Context, w http.ResponseWriter, pod invento
 		if len(group.spans) == 0 {
 			continue
 		}
-		attributes := append(otlp.PodAttributes(s.cluster, pod), otlp.String("service.name", group.service))
+		serviceName := group.service
+		if serviceName == "" {
+			serviceName = pod.Workload
+		}
+		attributes := otlp.ResourceAttributes(s.cluster, pod, serviceName, "")
 		if group.version != "" {
 			attributes = append(attributes, otlp.String("service.version", group.version))
 		}

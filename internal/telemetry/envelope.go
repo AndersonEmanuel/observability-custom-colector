@@ -53,6 +53,7 @@ func (i PodIdentity) Valid() bool {
 type MetricSample struct {
 	Timestamp             time.Time   `json:"timestamp"`
 	Identity              PodIdentity `json:"identity"`
+	WorkloadKind          string      `json:"-"`
 	Container             string      `json:"container"`
 	MemoryBytes           int64       `json:"memory_bytes"`
 	MemoryLimitBytes      *int64      `json:"memory_limit_bytes"`

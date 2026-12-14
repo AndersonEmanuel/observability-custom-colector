@@ -33,15 +33,41 @@ newer, and the OTLP receiver must be enabled in Tempo. Mimir with multitenancy n
 `COLLECTOR_EXPORT_TENANT`; otherwise the log says `status 401`. Without authentication, any pod
 that can reach these addresses can write, so limit access with a NetworkPolicy.
 
-Grafana receives five metrics, container logs and traces. The metric labels are
-`k8s.cluster.name`, `k8s.namespace.name`, `k8s.pod.name`, `log_sentinel.workload` and
-`k8s.container.name`. In Mimir, dots become underscores, for example `k8s_pod_name`.
+Grafana receives five metrics, container logs and traces. Metric points have the Kubernetes labels
+`k8s.cluster.name`, `k8s.namespace.name`, `k8s.pod.name`, `k8s.container.name`,
+`log_sentinel.workload` and `service.name`, and the short labels `cluster`, `namespace`, `pod`, `container`, `workload` and `workload_type`. In Mimir, dots
+become underscores, for example `k8s_pod_name`.
 It does not receive events, pod states or cluster resources. Grafana itself stores nothing here,
 so these URLs name Loki, Tempo and Mimir, or an OTLP gateway such as Grafana Alloy or Grafana
 Cloud. Loki uses `/otlp/v1/logs`; Tempo uses `/v1/traces` on port 4318.
 
 To add the central instance later, set either the REST settings or the Kafka settings, then add
 the central OTLP settings when logs or traces should also be sent there. The export URLs may stay.
+
+## Service name
+
+The collector uses one workload identity across the three signals. An application may declare a
+name with `OTEL_SERVICE_NAME`; otherwise the workload name is used.
+SDK defaults such as `unknown_service` and `unknown_service:node` are replaced by the workload.
+
+| Signal | service.name | Grafana label |
+| --- | --- | --- |
+| Logs | workload | Loki: `service_name` |
+| Traces | declared name, or workload for missing or SDK default names | Tempo: `resource.service.name` |
+| Metrics | workload | Mimir: `service_name`; also `job=shop/my-app-dpl-2` |
+
+For workload `my-app-dpl-2`, example queries are:
+
+- LogQL: `{service_name="my-app-dpl-2"} | log_sentinel_workload="my-app-dpl-2"`
+- TraceQL: `{ resource.service.name = "my-app-dpl-2" }`
+- TraceQL by workload: `{ resource.log_sentinel.workload = "my-app-dpl-2" }`
+- PromQL: `k8s_container_memory_usage_bytes{namespace="shop",service_name="my-app-dpl-2"}`
+
+In LogQL, `log_sentinel_workload` is structured metadata, not a stream label. Mimir may add the
+metric unit to the PromQL name, depending on its settings.
+
+The `log_sentinel.workload` attribute joins logs, traces and metrics when the application name is
+different from the workload name.
 
 ## Operations on OpenShift
 

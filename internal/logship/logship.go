@@ -226,8 +226,9 @@ func (s *Shipper) read(ctx context.Context, item target, now time.Time, pending 
 	if len(records) == 0 {
 		return
 	}
-	attributes := append(otlp.PodAttributes(s.cluster, item.pod),
-		otlp.String("k8s.container.name", item.container.Name))
+	attributes := otlp.ResourceAttributes(s.cluster, item.pod, item.pod.Workload,
+		"/"+item.container.Name)
+	attributes = append(attributes, otlp.String("k8s.container.name", item.container.Name))
 	pending.request.ResourceLogs = append(pending.request.ResourceLogs, otlp.ResourceLogs{
 		Resource:  otlp.Resource{Attributes: attributes},
 		ScopeLogs: []otlp.ScopeLogs{{LogRecords: records}},
