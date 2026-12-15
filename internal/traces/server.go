@@ -53,8 +53,8 @@ type Server struct {
 
 // SetExporter adds the optional destination. It gets the cleaned spans whatever the central
 // instance answers: an application that retries may therefore send it the same span twice.
-func (s *Server) SetExporter(exporter export.Sink) {
-	s.exporter = exporter
+func (server *Server) SetExporter(exporter export.Sink) {
+	server.exporter = exporter
 }
 
 // Listen opens the port. Run serves it.
@@ -73,105 +73,105 @@ func Listen(
 }
 
 // Address is where the server listens.
-func (s *Server) Address() string { return s.listener.Addr().String() }
+func (server *Server) Address() string { return server.listener.Addr().String() }
 
 // Run serves until ctx is done.
-func (s *Server) Run(ctx context.Context) {
+func (serverReceiver *Server) Run(shutdownContext context.Context) {
 	server := &http.Server{
-		Handler:           s,
+		Handler:           serverReceiver,
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
 		WriteTimeout:      30 * time.Second,
 		IdleTimeout:       time.Minute,
 		MaxHeaderBytes:    16 << 10,
 		ErrorLog:          slog.NewLogLogger(slog.DiscardHandler, slog.LevelError), // it prints addresses
-		ConnState:         s.limitConnections,
+		ConnState:         serverReceiver.limitConnections,
 	}
-	go s.report(ctx)
+	go serverReceiver.report(shutdownContext)
 	go func() {
-		<-ctx.Done()
-		closing, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		<-shutdownContext.Done()
+		closing, cancel := context.WithTimeout(context.WithoutCancel(shutdownContext), 5*time.Second)
 		defer cancel()
 		_ = server.Shutdown(closing)
 	}()
-	if err := server.Serve(s.listener); !errors.Is(err, http.ErrServerClosed) {
-		s.log.Error("the trace receiver stopped")
+	if err := server.Serve(serverReceiver.listener); !errors.Is(err, http.ErrServerClosed) {
+		serverReceiver.log.Error("the trace receiver stopped")
 	}
 }
 
-func (s *Server) limitConnections(conn net.Conn, state http.ConnState) {
+func (serverReceiver *Server) limitConnections(connection net.Conn, state http.ConnState) {
 	switch state {
 	case http.StateNew:
-		if s.open.Add(1) > maxConnections {
-			_ = conn.Close()
+		if serverReceiver.open.Add(1) > maxConnections {
+			_ = connection.Close()
 		}
 	case http.StateClosed, http.StateHijacked:
-		s.open.Add(-1)
+		serverReceiver.open.Add(-1)
 	}
 }
 
 // report logs what was received every minute. Only counts: never names or addresses.
-func (s *Server) report(ctx context.Context) {
+func (serverReceiver *Server) report(shutdownContext context.Context) {
 	ticker := time.NewTicker(reportEvery)
 	defer ticker.Stop()
 	for {
 		select {
-		case <-ctx.Done():
+		case <-shutdownContext.Done():
 			return
 		case <-ticker.C:
-			s.log.Info("traces", "spans", s.forwarded.Swap(0), "invalid_spans", s.invalid.Swap(0),
-				"unknown_sender", s.unknown.Swap(0), "namespace_not_allowed", s.notAllowed.Swap(0),
-				"malformed", s.malformed.Swap(0), "postponed", s.postponed.Swap(0))
+			serverReceiver.log.Info("traces", "spans", serverReceiver.forwarded.Swap(0), "invalid_spans", serverReceiver.invalid.Swap(0),
+				"unknown_sender", serverReceiver.unknown.Swap(0), "namespace_not_allowed", serverReceiver.notAllowed.Swap(0),
+				"malformed", serverReceiver.malformed.Swap(0), "postponed", serverReceiver.postponed.Swap(0))
 		}
 	}
 }
 
 // ServeHTTP implements the OTLP/HTTP trace export.
-func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	if r.URL.Path != otlp.TracesPath {
-		w.WriteHeader(http.StatusNotFound)
+func (serverReceiver *Server) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
+	writer.Header().Set("X-Content-Type-Options", "nosniff")
+	if request.URL.Path != otlp.TracesPath {
+		writer.WriteHeader(http.StatusNotFound)
 		return
 	}
-	if r.Method != http.MethodPost {
-		w.Header().Set("Allow", http.MethodPost)
-		w.WriteHeader(http.StatusMethodNotAllowed)
+	if request.Method != http.MethodPost {
+		writer.Header().Set("Allow", http.MethodPost)
+		writer.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
-	pod, known := s.sender(r.RemoteAddr)
+	pod, known := serverReceiver.sender(request.RemoteAddr)
 	if !known { // a new pod is known after the next cycle, so the sender may try again
-		s.unknown.Add(1)
-		unavailable(w)
+		serverReceiver.unknown.Add(1)
+		unavailable(writer)
 		return
 	}
-	if !slices.Contains(s.namespaces, pod.Namespace) {
-		s.notAllowed.Add(1)
-		w.WriteHeader(http.StatusForbidden)
+	if !slices.Contains(serverReceiver.namespaces, pod.Namespace) {
+		serverReceiver.notAllowed.Add(1)
+		writer.WriteHeader(http.StatusForbidden)
 		return
 	}
 	select {
-	case s.slots <- struct{}{}:
-		defer func() { <-s.slots }()
+	case serverReceiver.slots <- struct{}{}:
+		defer func() { <-serverReceiver.slots }()
 	default:
-		s.postponed.Add(1)
-		unavailable(w)
+		serverReceiver.postponed.Add(1)
+		unavailable(writer)
 		return
 	}
-	media, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
-	spans, status := decode(w, r, media)
+	media, _, _ := mime.ParseMediaType(request.Header.Get("Content-Type"))
+	spans, status := decode(writer, request, media)
 	if status != 0 {
-		s.malformed.Add(1)
-		w.WriteHeader(status)
+		serverReceiver.malformed.Add(1)
+		writer.WriteHeader(status)
 		return
 	}
-	s.invalid.Add(int64(spans.invalid))
-	if spans.spans > 0 && !s.forward(r.Context(), w, pod, spans) {
+	serverReceiver.invalid.Add(int64(spans.invalid))
+	if spans.spans > 0 && !serverReceiver.forward(request.Context(), writer, pod, spans) {
 		return
 	}
-	s.forwarded.Add(int64(spans.spans))
-	w.Header().Set("Content-Type", media)
+	serverReceiver.forwarded.Add(int64(spans.spans))
+	writer.Header().Set("Content-Type", media)
 	if media == "application/json" {
-		_, _ = w.Write([]byte("{}"))
+		_, _ = writer.Write([]byte("{}"))
 	} // an empty body is a valid protobuf response
 }
 
@@ -229,7 +229,7 @@ func decode(w http.ResponseWriter, r *http.Request, media string) (*collected, i
 }
 
 // forward sends the spans with the identity of the pod. When it returns false the answer is written.
-func (s *Server) forward(ctx context.Context, w http.ResponseWriter, pod inventory.Pod, spans *collected) bool {
+func (serverReceiver *Server) forward(requestContext context.Context, writer http.ResponseWriter, pod inventory.Pod, spans *collected) bool {
 	request := otlp.TracesRequest{}
 	for _, group := range spans.groups {
 		if len(group.spans) == 0 {
@@ -239,7 +239,7 @@ func (s *Server) forward(ctx context.Context, w http.ResponseWriter, pod invento
 		if serviceName == "" {
 			serviceName = pod.Workload
 		}
-		attributes := otlp.ResourceAttributes(s.cluster, pod, serviceName, "")
+		attributes := otlp.ResourceAttributes(serverReceiver.cluster, pod, serviceName, "")
 		if group.version != "" {
 			attributes = append(attributes, otlp.String("service.version", group.version))
 		}
@@ -250,24 +250,24 @@ func (s *Server) forward(ctx context.Context, w http.ResponseWriter, pod invento
 	}
 	body, err := json.Marshal(request)
 	if err != nil {
-		w.WriteHeader(http.StatusInternalServerError)
+		writer.WriteHeader(http.StatusInternalServerError)
 		return false
 	}
-	ctx, cancel := context.WithTimeout(ctx, forwardTimeout)
+	requestContext, cancel := context.WithTimeout(requestContext, forwardTimeout)
 	defer cancel()
-	if s.exporter != nil {
-		s.exporter.OfferTraces(request)
+	if serverReceiver.exporter != nil {
+		serverReceiver.exporter.OfferTraces(request)
 	}
-	result, reason := s.transport.Send(ctx, body)
+	result, reason := serverReceiver.transport.Send(requestContext, body)
 	switch result {
 	case delivery.Delivered:
 		return true
 	case delivery.Rejected:
-		s.log.Warn("traces rejected by the central instance", "reason", reason)
-		w.WriteHeader(http.StatusBadRequest)
+		serverReceiver.log.Warn("traces rejected by the central instance", "reason", reason)
+		writer.WriteHeader(http.StatusBadRequest)
 	default:
-		s.postponed.Add(1)
-		unavailable(w)
+		serverReceiver.postponed.Add(1)
+		unavailable(writer)
 	}
 	return false
 }

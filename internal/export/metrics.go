@@ -129,11 +129,11 @@ func newPodMetrics(sample telemetry.MetricSample) *podMetrics {
 	identity, result := sample.Identity, &podMetrics{}
 	pod := inventory.Pod{Namespace: identity.Namespace, Name: identity.Pod,
 		Workload: identity.Workload, WorkloadKind: sample.WorkloadKind}
-	for _, attribute := range otlp.ResourceAttributes(identity.Cluster, pod, identity.Workload, "") {
-		result.resource = append(result.resource, fieldBytes(1, attr(attribute))...)
+	for _, resourceAttribute := range otlp.ResourceAttributes(identity.Cluster, pod, identity.Workload, "") {
+		result.resource = append(result.resource, fieldBytes(1, attribute(resourceAttribute))...)
 	}
-	for _, attribute := range otlp.PointAttributes(identity.Cluster, pod) {
-		result.labels = append(result.labels, fieldBytes(7, attr(attribute))...)
+	for _, pointAttribute := range otlp.PointAttributes(identity.Cluster, pod) {
+		result.labels = append(result.labels, fieldBytes(7, attribute(pointAttribute))...)
 	}
 	if telemetry.ValidName(sample.Node) {
 		result.labels = append(result.labels, label("node", sample.Node)...)
@@ -141,7 +141,7 @@ func newPodMetrics(sample telemetry.MetricSample) *podMetrics {
 	return result
 }
 
-func label(key, value string) []byte { return fieldBytes(7, attr(otlp.String(key, value))) }
+func label(key, value string) []byte { return fieldBytes(7, attribute(otlp.String(key, value))) }
 func integer(value int64) []byte {
 	return fixed64(6, uint64(value)) // #nosec G115 -- sfixed64 keeps the sign bits
 }

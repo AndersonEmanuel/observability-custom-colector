@@ -39,54 +39,54 @@ func NewBuffer(maxAge time.Duration) *Buffer {
 }
 
 // Len is the number of batches waiting.
-func (b *Buffer) Len() int { return len(b.items) }
+func (buffer *Buffer) Len() int { return len(buffer.items) }
 
 // TakeDropped returns, and resets, how many batches were dropped by age or size.
-func (b *Buffer) TakeDropped() int {
-	dropped := b.dropped
-	b.dropped = 0
+func (buffer *Buffer) TakeDropped() int {
+	dropped := buffer.dropped
+	buffer.dropped = 0
 	return dropped
 }
 
 // Append queues a batch, then drops the oldest ones past the limits.
-func (b *Buffer) Append(body []byte) error {
+func (buffer *Buffer) Append(body []byte) error {
 	if len(body) > maxStoredBatch {
 		return fmt.Errorf("buffer batch is larger than %d bytes", maxStoredBatch)
 	}
 	var compressed bytes.Buffer
-	if b.writer == nil {
+	if buffer.writer == nil {
 		writer, err := gzip.NewWriterLevel(&compressed, gzip.BestSpeed)
 		if err != nil {
 			return fmt.Errorf("buffer batch: %w", err)
 		}
-		b.writer = writer
+		buffer.writer = writer
 	} else {
-		b.writer.Reset(&compressed)
+		buffer.writer.Reset(&compressed)
 	}
-	if _, err := b.writer.Write(body); err != nil {
+	if _, err := buffer.writer.Write(body); err != nil {
 		return fmt.Errorf("buffer batch: %w", err)
 	}
-	if err := b.writer.Close(); err != nil {
+	if err := buffer.writer.Close(); err != nil {
 		return fmt.Errorf("buffer batch: %w", err)
 	}
-	b.items = append(b.items, waiting{since: b.now(), data: compressed.Bytes()})
-	b.size += compressed.Len()
-	b.Expire()
+	buffer.items = append(buffer.items, waiting{since: buffer.now(), data: compressed.Bytes()})
+	buffer.size += compressed.Len()
+	buffer.Expire()
 	return nil
 }
 
 // Expire drops the oldest batches past the age or size limit.
-func (b *Buffer) Expire() {
-	now := b.now()
-	for len(b.items) > 0 && (b.size > b.maxBytes || now.Sub(b.items[0].since) > b.maxAge) {
-		b.Pop()
-		b.dropped++
+func (buffer *Buffer) Expire() {
+	now := buffer.now()
+	for len(buffer.items) > 0 && (buffer.size > buffer.maxBytes || now.Sub(buffer.items[0].since) > buffer.maxAge) {
+		buffer.Pop()
+		buffer.dropped++
 	}
 }
 
 // Front returns the oldest batch, which stays queued until Pop.
-func (b *Buffer) Front() ([]byte, error) {
-	reader, err := gzip.NewReader(bytes.NewReader(b.items[0].data))
+func (buffer *Buffer) Front() ([]byte, error) {
+	reader, err := gzip.NewReader(bytes.NewReader(buffer.items[0].data))
 	if err != nil {
 		return nil, fmt.Errorf("read buffered batch: %w", err)
 	}
@@ -102,8 +102,8 @@ func (b *Buffer) Front() ([]byte, error) {
 }
 
 // Pop removes the oldest batch.
-func (b *Buffer) Pop() {
-	b.size -= len(b.items[0].data)
-	b.items[0] = waiting{} // release the bytes now, not when the slice is reallocated
-	b.items = b.items[1:]
+func (buffer *Buffer) Pop() {
+	buffer.size -= len(buffer.items[0].data)
+	buffer.items[0] = waiting{} // release the bytes now, not when the slice is reallocated
+	buffer.items = buffer.items[1:]
 }

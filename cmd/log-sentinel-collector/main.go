@@ -28,8 +28,8 @@ import (
 const version = "0.1.0-go"
 
 func main() {
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
-	err := run(ctx, slog.New(slog.NewTextHandler(os.Stderr, nil)))
+	shutdownContext, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
+	err := run(shutdownContext, slog.New(slog.NewTextHandler(os.Stderr, nil)))
 	stop()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "invalid configuration:", err)
@@ -38,7 +38,7 @@ func main() {
 }
 
 // run returns an error only for a configuration problem, before the first cycle.
-func run(ctx context.Context, log *slog.Logger) error {
+func run(parentContext context.Context, log *slog.Logger) error {
 	settings, err := config.Load()
 	if err != nil {
 		return err
@@ -93,15 +93,15 @@ func run(ctx context.Context, log *slog.Logger) error {
 				return err
 			}
 		}
-		background = append(background, func(ctx context.Context) { resources.Run(ctx, settings.Resources.Interval) })
+		background = append(background, func(cycleContext context.Context) { resources.Run(cycleContext, settings.Resources.Interval) })
 	}
 	log.Info("collector started", "version", version, "namespaces", len(settings.Namespaces),
 		"metrics", settings.MetricsEnabled, "logs", settings.Logs != nil, "traces", settings.Traces != nil,
 		"resources", settings.Resources != nil)
-	ctx, stop := context.WithCancel(ctx)
+	cycleContext, stop := context.WithCancel(parentContext)
 	var running sync.WaitGroup
 	for _, work := range background {
-		running.Go(func() { work(ctx) })
+		running.Go(func() { work(cycleContext) })
 	}
 	defer running.Wait()
 	defer stop()
@@ -120,7 +120,7 @@ func run(ctx context.Context, log *slog.Logger) error {
 	if exporter != nil {
 		loop.SetExporter(exporter)
 	}
-	loop.Run(ctx, settings.SamplingInterval)
+	loop.Run(cycleContext, settings.SamplingInterval)
 	return nil
 }
 
@@ -146,7 +146,7 @@ func newSignals(
 		if exporter != nil {
 			shipper.SetExporter(exporter)
 		}
-		work = append(work, func(ctx context.Context) { shipper.Run(ctx, settings.SamplingInterval) })
+		work = append(work, func(cycleContext context.Context) { shipper.Run(cycleContext, settings.SamplingInterval) })
 	}
 	if settings.Traces != nil {
 		// One attempt: the application that sent the spans is waiting, and retries by itself.

@@ -34,12 +34,12 @@ type usageReader struct {
 }
 
 // ReadVolumeUsage makes ReadResources also ask baseURL how full the claims are.
-func (c *Client) ReadVolumeUsage(baseURL, caPath string) error {
+func (client *Client) ReadVolumeUsage(baseURL, caPath string) error {
 	roots, err := LoadCA(caPath)
 	if err != nil {
 		return fmt.Errorf("COLLECTOR_RESOURCES_VOLUME_USAGE_CA_FILE: %w", err)
 	}
-	c.volumeUsage = &usageReader{url: baseURL + "/api/v1/query", tokenPath: c.tokenPath, http: &http.Client{
+	client.volumeUsage = &usageReader{url: baseURL + "/api/v1/query", tokenPath: client.tokenPath, http: &http.Client{
 		Timeout: 10 * time.Second,
 		Transport: &http.Transport{ // no Proxy: the request carries the service account token
 			TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: roots},
@@ -51,7 +51,7 @@ func (c *Client) ReadVolumeUsage(baseURL, caPath string) error {
 }
 
 // read adds the usage of the claims in state. A namespace that fails is only named in Failures.
-func (u *usageReader) read(ctx context.Context, state *Resources) {
+func (usageReader *usageReader) read(cycleContext context.Context, state *Resources) {
 	const kind = "volume_usage"
 	claims := map[string]map[string]bool{}
 	for _, claim := range state.Claims {
@@ -61,10 +61,10 @@ func (u *usageReader) read(ctx context.Context, state *Resources) {
 		claims[claim.Namespace][claim.Name] = true
 	}
 	for _, namespace := range slices.Sorted(maps.Keys(claims)) {
-		if ctx.Err() != nil {
+		if cycleContext.Err() != nil {
 			return
 		}
-		stats, reason := u.query(ctx, namespace)
+		stats, reason := usageReader.query(cycleContext, namespace)
 		if reason != "" {
 			state.Failures = append(state.Failures, ReadFailure{kind, namespace, reason})
 			continue
@@ -82,8 +82,8 @@ func (u *usageReader) read(ctx context.Context, state *Resources) {
 }
 
 // query returns the numbers of each claim by the end of the metric's name, or why there are none.
-func (u *usageReader) query(ctx context.Context, namespace string) (stats map[string]map[string]float64, reason string) {
-	token, err := config.ReadSecret(u.tokenPath) // it rotates
+func (usageReader *usageReader) query(requestContext context.Context, namespace string) (stats map[string]map[string]float64, reason string) {
+	token, err := config.ReadSecret(usageReader.tokenPath) // it rotates
 	if err != nil {
 		return nil, "token_unreadable"
 	}
@@ -91,12 +91,12 @@ func (u *usageReader) query(ctx context.Context, namespace string) (stats map[st
 	query := url.Values{"namespace": {namespace}, "query": {
 		`{__name__=~"` + usagePrefix + `(used_bytes|capacity_bytes|inodes_used|inodes)",namespace="` + namespace + `"}`,
 	}}
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, u.url+"?"+query.Encode(), nil)
+	request, err := http.NewRequestWithContext(requestContext, http.MethodGet, usageReader.url+"?"+query.Encode(), nil)
 	if err != nil {
 		return nil, "invalid_request"
 	}
 	request.Header.Set("Authorization", "Bearer "+token)
-	response, err := u.http.Do(request)
+	response, err := usageReader.http.Do(request)
 	if err != nil {
 		return nil, failureReason(err)
 	}

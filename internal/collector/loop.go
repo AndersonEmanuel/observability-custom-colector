@@ -41,8 +41,8 @@ type Loop struct {
 }
 
 // SetExporter adds the optional destination after samples have been cleaned.
-func (l *Loop) SetExporter(exporter export.Sink) {
-	l.exporter = exporter
+func (loop *Loop) SetExporter(exporter export.Sink) {
+	loop.exporter = exporter
 }
 
 // NewLoop remembers at most maxSeenEvents forwarded events, and shares the pods of each cycle in pods.
@@ -69,7 +69,7 @@ func NewLoop(
 }
 
 // AllowMetrics controls whether this loop sends metric samples.
-func (l *Loop) AllowMetrics(enabled bool) { l.metricsEnabled = enabled }
+func (loop *Loop) AllowMetrics(enabled bool) { loop.metricsEnabled = enabled }
 
 // Report counts what one cycle did. Only counts are logged: never names, messages or tokens.
 type Report struct {
@@ -78,84 +78,84 @@ type Report struct {
 }
 
 // Run collects every interval until ctx is done. A failed cycle is retried at the next interval.
-func (l *Loop) Run(ctx context.Context, interval time.Duration) {
+func (loop *Loop) Run(cycleContext context.Context, interval time.Duration) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
-	for ctx.Err() == nil {
-		report, err := l.Cycle(ctx)
+	for cycleContext.Err() == nil {
+		report, err := loop.Cycle(cycleContext)
 		switch {
-		case ctx.Err() != nil:
+		case cycleContext.Err() != nil:
 			return
 		case err != nil: // kube.Error and the encoders' errors hold no cluster text
-			l.log.Warn("collector cycle failed", "error", err.Error())
+			loop.log.Warn("collector cycle failed", "error", err.Error())
 		default:
-			if l.standalone {
-				l.log.Info("collector cycle", "pods", report.Pods, "skipped", report.Skipped,
+			if loop.standalone {
+				loop.log.Info("collector cycle", "pods", report.Pods, "skipped", report.Skipped,
 					"forbidden_namespaces", report.Forbidden, "metrics", report.MetricsState())
 			} else {
-				l.log.Info("collector cycle", "pods", report.Pods, "batches", report.Batches,
+				loop.log.Info("collector cycle", "pods", report.Pods, "batches", report.Batches,
 					"delivered", report.Delivered, "buffered", report.Buffered,
 					"skipped", report.Skipped, "forbidden_namespaces", report.Forbidden, "metrics", report.MetricsState())
 			}
 		}
 		select {
-		case <-ctx.Done():
+		case <-cycleContext.Done():
 		case <-ticker.C:
 		}
 	}
 }
 
 // Cycle reads the cluster once, queues its batches and sends everything queued, oldest first.
-func (l *Loop) Cycle(ctx context.Context) (Report, error) {
-	now := l.now()
-	state, err := l.reader.Read(ctx)
+func (loop *Loop) Cycle(cycleContext context.Context) (Report, error) {
+	now := loop.now()
+	state, err := loop.reader.Read(cycleContext)
 	if err != nil {
 		return Report{}, err
 	}
-	l.reportForbidden(state.Forbidden)
-	l.pods.Set(inventoryOf(l.cluster, state))
-	samples, statuses, skipped := observe(l.cluster, state, now)
-	if !l.metricsEnabled {
+	loop.reportForbidden(state.Forbidden)
+	loop.pods.Set(inventoryOf(loop.cluster, state))
+	samples, statuses, skipped := observe(loop.cluster, state, now)
+	if !loop.metricsEnabled {
 		samples = nil
 	}
-	if l.exporter != nil && l.metricsEnabled {
-		l.exporter.OfferMetrics(samples)
+	if loop.exporter != nil && loop.metricsEnabled {
+		loop.exporter.OfferMetrics(samples)
 	}
-	if l.standalone {
+	if loop.standalone {
 		return Report{Pods: len(state.Pods), Skipped: skipped + state.Skipped,
-			Forbidden: len(state.Forbidden), MetricsEnabled: l.metricsEnabled,
-			MetricsAvailable: l.metricsEnabled && len(state.MetricsIn) > 0}, nil
+			Forbidden: len(state.Forbidden), MetricsEnabled: loop.metricsEnabled,
+			MetricsAvailable: loop.metricsEnabled && len(state.MetricsIn) > 0}, nil
 	}
-	events := newEvents(l.cluster, state.Events, state.Pods, state.Owners, l.seen, now)
+	events := newEvents(loop.cluster, state.Events, state.Pods, state.Owners, loop.seen, now)
 	var resources []telemetry.ResourceStatus
-	if l.resources != nil {
-		resources = l.resources.take()
+	if loop.resources != nil {
+		resources = loop.resources.take()
 	}
-	batches, err := l.builder.Build(samples, statuses, events, resources)
+	batches, err := loop.builder.Build(samples, statuses, events, resources)
 	if err != nil {
 		return Report{}, err
 	}
 	for _, batch := range batches {
-		if err := l.buffer.Append(batch); err != nil {
+		if err := loop.buffer.Append(batch); err != nil {
 			return Report{}, err
 		}
 	}
-	delivered, err := l.flush(ctx)
-	if dropped := l.buffer.TakeDropped(); dropped > 0 {
-		l.log.Warn("telemetry dropped after the buffer limit", "batches", dropped)
+	delivered, err := loop.flush(cycleContext)
+	if dropped := loop.buffer.TakeDropped(); dropped > 0 {
+		loop.log.Warn("telemetry dropped after the buffer limit", "batches", dropped)
 	}
 	return Report{
-		Pods: len(state.Pods), Batches: len(batches), Delivered: delivered, Buffered: l.buffer.Len(),
+		Pods: len(state.Pods), Batches: len(batches), Delivered: delivered, Buffered: loop.buffer.Len(),
 		Skipped: skipped + state.Skipped, Forbidden: len(state.Forbidden),
-		MetricsEnabled: l.metricsEnabled, MetricsAvailable: l.metricsEnabled && len(state.MetricsIn) > 0,
+		MetricsEnabled: loop.metricsEnabled, MetricsAvailable: loop.metricsEnabled && len(state.MetricsIn) > 0,
 	}, err
 }
 
-func (r Report) MetricsState() string {
-	if !r.MetricsEnabled {
+func (report Report) MetricsState() string {
+	if !report.MetricsEnabled {
 		return "off"
 	}
-	if !r.MetricsAvailable {
+	if !report.MetricsAvailable {
 		return "unavailable"
 	}
 	return "available"
@@ -163,40 +163,40 @@ func (r Report) MetricsState() string {
 
 // reportForbidden names the namespaces without permission, once per change. The names are the ones
 // the operator wrote in COLLECTOR_KUBERNETES_NAMESPACES, not text from the cluster.
-func (l *Loop) reportForbidden(forbidden []string) {
-	if slices.Equal(forbidden, l.forbidden) {
+func (loop *Loop) reportForbidden(forbidden []string) {
+	if slices.Equal(forbidden, loop.forbidden) {
 		return
 	}
-	l.forbidden = forbidden
+	loop.forbidden = forbidden
 	if len(forbidden) == 0 {
-		l.log.Info("every configured namespace can be read")
+		loop.log.Info("every configured namespace can be read")
 		return
 	}
 	shown := forbidden[:min(len(forbidden), maxNamesLogged)]
-	l.log.Warn("namespaces skipped: the service account may not list their pods and workloads",
+	loop.log.Warn("namespaces skipped: the service account may not list their pods and workloads",
 		"count", len(forbidden), "namespaces", strings.Join(shown, ","))
 }
 
-func (l *Loop) flush(ctx context.Context) (int, error) {
+func (loop *Loop) flush(cycleContext context.Context) (int, error) {
 	delivered := 0
-	l.buffer.Expire()
-	for l.buffer.Len() > 0 {
-		body, err := l.buffer.Front()
+	loop.buffer.Expire()
+	for loop.buffer.Len() > 0 {
+		body, err := loop.buffer.Front()
 		if err != nil {
-			l.buffer.Pop() // unreadable: never let it block the ones behind
+			loop.buffer.Pop() // unreadable: never let it block the ones behind
 			return delivered, err
 		}
-		result, reason := l.transport.Send(ctx, body)
+		result, reason := loop.transport.Send(cycleContext, body)
 		switch result {
 		case delivery.Retry:
-			l.log.Warn("telemetry delivery postponed", "reason", reason)
+			loop.log.Warn("telemetry delivery postponed", "reason", reason)
 			return delivered, nil
 		case delivery.Rejected: // refused for good: go on with the rest
-			l.log.Warn("telemetry batch rejected", "reason", reason)
+			loop.log.Warn("telemetry batch rejected", "reason", reason)
 		case delivery.Delivered:
 			delivered++
 		}
-		l.buffer.Pop()
+		loop.buffer.Pop()
 	}
 	return delivered, nil
 }

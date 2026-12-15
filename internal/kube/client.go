@@ -37,7 +37,7 @@ type Error struct {
 	Reason   string
 }
 
-func (e *Error) Error() string { return "kubernetes " + e.Resource + ": " + e.Reason }
+func (failure *Error) Error() string { return "kubernetes " + failure.Resource + ": " + failure.Reason }
 
 // forbidden is the answer to a ServiceAccount without permission in the namespace.
 const forbidden = "http_403"
@@ -103,7 +103,7 @@ func NewClient(baseURL, tokenPath, caPath string, namespaces []string, maxItems 
 }
 
 // AllowMetrics controls whether Read asks metrics-server for container usage.
-func (c *Client) AllowMetrics(enabled bool) { c.metricsEnabled = enabled }
+func (client *Client) AllowMetrics(enabled bool) { client.metricsEnabled = enabled }
 
 // LoadCA reads a PEM bundle of certificate authorities.
 func LoadCA(path string) (*x509.CertPool, error) {
@@ -125,14 +125,14 @@ func LoadCA(path string) (*x509.CertPool, error) {
 
 // Read lists the pods, owners, events and usage of every namespace the ServiceAccount can read. It
 // fails when the credential is refused, when no namespace is readable, or when the API is down.
-func (c *Client) Read(ctx context.Context) (Snapshot, error) {
-	c.skipped = 0
-	pods, denied, err := list(ctx, c, "/api/v1", "pods", c.namespaces,
-		func(p *Pod) *Metadata { return &p.Metadata })
+func (client *Client) Read(cycleContext context.Context) (Snapshot, error) {
+	client.skipped = 0
+	pods, denied, err := list(cycleContext, client, "/api/v1", "pods", client.namespaces,
+		func(pod *Pod) *Metadata { return &pod.Metadata })
 	if err != nil {
 		return Snapshot{}, err
 	}
-	owners, moreDenied, err := c.controllers(ctx, without(c.namespaces, denied))
+	owners, moreDenied, err := client.controllers(cycleContext, without(client.namespaces, denied))
 	if err != nil {
 		return Snapshot{}, err
 	}
@@ -142,37 +142,37 @@ func (c *Client) Read(ctx context.Context) (Snapshot, error) {
 			return slices.Contains(moreDenied, p.Metadata.Namespace)
 		})
 	}
-	readable := without(c.namespaces, denied)
+	readable := without(client.namespaces, denied)
 	if len(readable) == 0 {
 		return Snapshot{}, &Error{"pods", forbidden}
 	}
 	var usage map[ContainerKey]Usage
 	var metricsIn map[string]bool
-	if c.metricsEnabled {
-		usage, metricsIn, err = c.metrics(ctx, readable)
+	if client.metricsEnabled {
+		usage, metricsIn, err = client.metrics(cycleContext, readable)
 		if err != nil {
 			return Snapshot{}, err
 		}
 	}
-	events, _, err := list(ctx, c, "/api/v1", "events", readable,
-		func(e *Event) *Metadata { return &e.Metadata })
+	events, _, err := list(cycleContext, client, "/api/v1", "events", readable,
+		func(event *Event) *Metadata { return &event.Metadata })
 	if err != nil {
 		return Snapshot{}, err
 	}
 	return Snapshot{
 		Pods: pods, Owners: owners, Events: events, Usage: usage, MetricsIn: metricsIn,
-		Forbidden: denied, Skipped: c.skipped,
+		Forbidden: denied, Skipped: client.skipped,
 	}, nil
 }
 
 // controllers indexes the ReplicaSets and Jobs by uid.
-func (c *Client) controllers(ctx context.Context, namespaces []string) (Controllers, []string, error) {
+func (client *Client) controllers(cycleContext context.Context, namespaces []string) (Controllers, []string, error) {
 	result := Controllers{}
 	var denied []string
 	for _, source := range []struct{ base, resource string }{
 		{"/apis/apps/v1", "replicasets"}, {"/apis/batch/v1", "jobs"},
 	} {
-		items, refused, err := list(ctx, c, source.base, source.resource, without(namespaces, denied),
+		items, refused, err := list(cycleContext, client, source.base, source.resource, without(namespaces, denied),
 			func(o *controller) *Metadata { return &o.Metadata })
 		if err != nil {
 			return nil, nil, err
@@ -187,10 +187,10 @@ func (c *Client) controllers(ctx context.Context, namespaces []string) (Controll
 
 // metrics reads metrics-server, and returns the namespaces it answered for: none when the cluster
 // has no metrics-server, or it is down.
-func (c *Client) metrics(
-	ctx context.Context, namespaces []string,
+func (client *Client) metrics(
+	cycleContext context.Context, namespaces []string,
 ) (map[ContainerKey]Usage, map[string]bool, error) {
-	pods, denied, err := list(ctx, c, "/apis/metrics.k8s.io/v1beta1", "pods", namespaces,
+	pods, denied, err := list(cycleContext, client, "/apis/metrics.k8s.io/v1beta1", "pods", namespaces,
 		func(p *podMetrics) *Metadata { return &p.Metadata })
 	if failure, ok := errors.AsType[*Error](err); ok {
 		switch failure.Reason {
@@ -211,7 +211,7 @@ func (c *Client) metrics(
 			memory, memoryErr := ParseQuantity(container.Usage.Memory)
 			cpu, cpuErr := ParseQuantity(container.Usage.CPU)
 			if memoryErr != nil || cpuErr != nil { // one malformed quantity skips this container only
-				c.skipped++
+				client.skipped++
 				continue
 			}
 			key := ContainerKey{pod.Metadata.Namespace, pod.Metadata.Name, container.Name}
@@ -230,19 +230,19 @@ func without(namespaces, removed []string) []string {
 // list reads every page of one resource, namespace by namespace, up to maxItems objects. The
 // namespaces that answer 403 are returned in denied.
 func list[T any](
-	ctx context.Context, c *Client, base, resource string, namespaces []string, meta func(*T) *Metadata,
+	cycleContext context.Context, client *Client, base, resource string, namespaces []string, meta func(*T) *Metadata,
 ) (items []T, denied []string, err error) {
 	for _, namespace := range namespaces {
 		keep := func(item *T) {
 			m := meta(item)
-			if !telemetry.ValidName(m.Name) || m.Namespace != namespace || len(items) >= c.maxItems {
-				c.skipped++
+			if !telemetry.ValidName(m.Name) || m.Namespace != namespace || len(items) >= client.maxItems {
+				client.skipped++
 				return
 			}
 			items = append(items, *item)
 		}
 		path := base + "/namespaces/" + url.PathEscape(namespace) + "/" + resource
-		err := listNamespace(ctx, c, resource, path, keep)
+		err := listNamespace(cycleContext, client, resource, path, keep)
 		if failure, ok := errors.AsType[*Error](err); ok && failure.Reason == forbidden {
 			denied = append(denied, namespace)
 			continue
@@ -254,7 +254,7 @@ func list[T any](
 	return items, denied, nil
 }
 
-func listNamespace[T any](ctx context.Context, c *Client, resource, path string, keep func(*T)) error {
+func listNamespace[T any](cycleContext context.Context, client *Client, resource, path string, keep func(*T)) error {
 	token := ""
 	for page := 0; page == 0 || token != ""; page++ {
 		if page == maxPages {
@@ -264,11 +264,11 @@ func listNamespace[T any](ctx context.Context, c *Client, resource, path string,
 		if token != "" {
 			query.Set("continue", token)
 		}
-		body, err := c.get(ctx, resource, path+"?"+query.Encode(), "application/json")
+		body, err := client.get(cycleContext, resource, path+"?"+query.Encode(), "application/json")
 		if err != nil {
 			return err
 		}
-		token, err = decodeList(io.LimitReader(body, maxPageBytes), keep, &c.skipped)
+		token, err = decodeList(io.LimitReader(body, maxPageBytes), keep, &client.skipped)
 		_ = body.Close()
 		if err != nil {
 			return &Error{resource, failureReason(err)}
@@ -276,19 +276,19 @@ func listNamespace[T any](ctx context.Context, c *Client, resource, path string,
 	}
 	return nil
 }
-func (c *Client) get(ctx context.Context, resource, path, accept string) (io.ReadCloser, error) {
+func (client *Client) get(requestContext context.Context, resource, path, accept string) (io.ReadCloser, error) {
 	// Read on every request: the kubelet rotates the service-account token while the pod runs.
-	token, err := config.ReadSecret(c.tokenPath)
+	token, err := config.ReadSecret(client.tokenPath)
 	if err != nil {
 		return nil, &Error{resource, "token_unreadable"}
 	}
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+path, nil)
+	request, err := http.NewRequestWithContext(requestContext, http.MethodGet, client.baseURL+path, nil)
 	if err != nil {
 		return nil, &Error{resource, "invalid_request"}
 	}
 	request.Header.Set("Authorization", "Bearer "+token)
 	request.Header.Set("Accept", accept)
-	response, err := c.http.Do(request)
+	response, err := client.http.Do(request)
 	if err != nil {
 		return nil, &Error{resource, failureReason(err)}
 	}

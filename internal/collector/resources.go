@@ -58,33 +58,33 @@ func NewResourceWatch(cluster string, kinds []string, reader ResourceReader, log
 }
 
 // Run reads every interval until ctx is done.
-func (w *ResourceWatch) Run(ctx context.Context, interval time.Duration) {
+func (resourceWatch *ResourceWatch) Run(cycleContext context.Context, interval time.Duration) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
-		w.read(ctx)
+		resourceWatch.read(cycleContext)
 		select {
-		case <-ctx.Done():
+		case <-cycleContext.Done():
 			return
 		case <-ticker.C:
 		}
 	}
 }
 
-func (w *ResourceWatch) read(ctx context.Context) {
-	state, err := w.reader.ReadResources(ctx, w.kinds)
+func (resourceWatch *ResourceWatch) read(cycleContext context.Context) {
+	state, err := resourceWatch.reader.ReadResources(cycleContext, resourceWatch.kinds)
 	if err != nil { // only when ctx is done
 		return
 	}
-	statuses := evaluateResources(w.cluster, state, w.now())
-	w.latest.Store(&statuses)
-	w.log.Info("cluster resources", "resources", len(statuses), "failed", len(state.Failures), "skipped", state.Skipped)
-	w.reportFailures(state.Failures)
+	statuses := evaluateResources(resourceWatch.cluster, state, resourceWatch.now())
+	resourceWatch.latest.Store(&statuses)
+	resourceWatch.log.Info("cluster resources", "resources", len(statuses), "failed", len(state.Failures), "skipped", state.Skipped)
+	resourceWatch.reportFailures(state.Failures)
 }
 
 // take returns the last reading, or nothing when it was already taken.
-func (w *ResourceWatch) take() []telemetry.ResourceStatus {
-	if statuses := w.latest.Swap(nil); statuses != nil {
+func (resourceWatch *ResourceWatch) take() []telemetry.ResourceStatus {
+	if statuses := resourceWatch.latest.Swap(nil); statuses != nil {
 		return *statuses
 	}
 	return nil
@@ -92,20 +92,20 @@ func (w *ResourceWatch) take() []telemetry.ResourceStatus {
 
 // reportFailures names what could not be read, once per change. The names are the kinds and the
 // namespaces of the settings, not text from the cluster.
-func (w *ResourceWatch) reportFailures(failures []kube.ReadFailure) {
-	if slices.Equal(failures, w.failures) {
+func (resourceWatch *ResourceWatch) reportFailures(failures []kube.ReadFailure) {
+	if slices.Equal(failures, resourceWatch.failures) {
 		return
 	}
-	w.failures = failures
+	resourceWatch.failures = failures
 	if len(failures) == 0 {
-		w.log.Info("every chosen resource can be read")
+		resourceWatch.log.Info("every chosen resource can be read")
 		return
 	}
 	var shown []string
 	for _, failure := range failures[:min(len(failures), maxNamesLogged)] {
 		shown = append(shown, failure.Namespace+"/"+failure.Kind+":"+failure.Reason)
 	}
-	w.log.Warn("resources left out", "count", len(failures), "resources", strings.Join(shown, ","))
+	resourceWatch.log.Warn("resources left out", "count", len(failures), "resources", strings.Join(shown, ","))
 }
 
 // verdict collects what is wrong with one resource. The state is the worst of its reasons.
@@ -115,35 +115,37 @@ type verdict struct {
 	details map[string]string
 }
 
-func (v *verdict) add(reason, state string) {
+func (verdict *verdict) add(reason, state string) {
 	order := []string{stateHealthy, stateUnknown, stateDegraded, stateCritical}
-	if slices.Index(order, state) > slices.Index(order, v.state) {
-		v.state = state
+	if slices.Index(order, state) > slices.Index(order, verdict.state) {
+		verdict.state = state
 	}
-	if !slices.Contains(v.reasons, reason) {
-		v.reasons = append(v.reasons, reason)
+	if !slices.Contains(verdict.reasons, reason) {
+		verdict.reasons = append(verdict.reasons, reason)
 	}
 }
 
 // set keeps a detail as one clean, masked and short line. An empty one is left out.
-func (v *verdict) set(name, value string) {
+func (verdict *verdict) set(name, value string) {
 	value = telemetry.SanitizeLabel(telemetry.SanitizeText(value, telemetry.MaxResourceDetail), telemetry.MaxResourceDetail)
 	if value != "" {
-		v.details[name] = value
+		verdict.details[name] = value
 	}
 }
 
 // at leaves out a time that is not known.
-func (v *verdict) at(name string, value time.Time) {
+func (verdict *verdict) at(name string, value time.Time) {
 	if !value.IsZero() {
-		v.set(name, value.UTC().Format(time.RFC3339))
+		verdict.set(name, value.UTC().Format(time.RFC3339))
 	}
 }
 
-func (v *verdict) count(name string, value int64) { v.set(name, strconv.FormatInt(value, 10)) }
+func (verdict *verdict) count(name string, value int64) {
+	verdict.set(name, strconv.FormatInt(value, 10))
+}
 
 // names keeps the first names and how many are not shown.
-func (v *verdict) names(name string, values []string) {
+func (verdict *verdict) names(name string, values []string) {
 	shown := values[:min(len(values), maxListedNames)]
 	const room = telemetry.MaxResourceDetail - len(" (+99999)")
 	for len(shown) > 1 && len(strings.Join(shown, ", ")) > room {
@@ -153,7 +155,7 @@ func (v *verdict) names(name string, values []string) {
 	if hidden := len(values) - len(shown); hidden > 0 {
 		text += " (+" + strconv.Itoa(hidden) + ")"
 	}
-	v.set(name, text)
+	verdict.set(name, text)
 }
 
 type evaluation struct {
@@ -165,56 +167,56 @@ type evaluation struct {
 
 // evaluateResources gives every resource a state, with reasons from a closed list.
 func evaluateResources(cluster string, state *kube.Resources, now time.Time) []telemetry.ResourceStatus {
-	e := &evaluation{cluster: cluster, now: now, state: state}
+	evaluationState := &evaluation{cluster: cluster, now: now, state: state}
 	for _, claim := range state.Claims {
-		e.report("persistentvolumeclaims", claim.ResourceMeta, func(v *verdict) { e.claim(v, claim) })
+		evaluationState.report("persistentvolumeclaims", claim.ResourceMeta, func(verdict *verdict) { evaluationState.claim(verdict, claim) })
 	}
 	for _, ingress := range state.Ingresses {
-		e.report("ingresses", ingress.ResourceMeta, func(v *verdict) { e.ingress(v, ingress) })
+		evaluationState.report("ingresses", ingress.ResourceMeta, func(verdict *verdict) { evaluationState.ingress(verdict, ingress) })
 	}
 	for _, route := range state.Routes {
-		e.report("routes", route.ResourceMeta, func(v *verdict) { e.route(v, route) })
+		evaluationState.report("routes", route.ResourceMeta, func(verdict *verdict) { evaluationState.route(verdict, route) })
 	}
 	if state.ReportServices {
 		for _, key := range sortedKeys(state.Services) {
 			service := state.Services[key]
-			e.report("services", service.ResourceMeta, func(v *verdict) { e.service(v, service) })
+			evaluationState.report("services", service.ResourceMeta, func(verdict *verdict) { evaluationState.service(verdict, service) })
 		}
 	}
 	for _, workload := range state.Workloads {
-		e.report(workload.Kind, workload.ResourceMeta, func(v *verdict) { evaluateWorkload(v, workload) })
+		evaluationState.report(workload.Kind, workload.ResourceMeta, func(verdict *verdict) { evaluateWorkload(verdict, workload) })
 	}
 	for _, autoscaler := range state.Autoscalers {
-		e.report("horizontalpodautoscalers", autoscaler.ResourceMeta, func(v *verdict) { evaluateAutoscaler(v, autoscaler) })
+		evaluationState.report("horizontalpodautoscalers", autoscaler.ResourceMeta, func(verdict *verdict) { evaluateAutoscaler(verdict, autoscaler) })
 	}
 	for _, job := range state.CronJobs {
-		e.report("cronjobs", job.ResourceMeta, func(v *verdict) { e.cronJob(v, job) })
+		evaluationState.report("cronjobs", job.ResourceMeta, func(verdict *verdict) { evaluationState.cronJob(verdict, job) })
 	}
 	for _, quota := range state.Quotas {
-		e.report("resourcequotas", quota.ResourceMeta, func(v *verdict) { evaluateQuota(v, quota) })
+		evaluationState.report("resourcequotas", quota.ResourceMeta, func(verdict *verdict) { evaluateQuota(verdict, quota) })
 	}
 	for _, job := range state.Jobs {
-		e.report("jobs", job.ResourceMeta, func(v *verdict) { evaluateJob(v, job) })
+		evaluationState.report("jobs", job.ResourceMeta, func(verdict *verdict) { evaluateJob(verdict, job) })
 	}
 	for _, budget := range state.Budgets {
-		e.report("poddisruptionbudgets", budget.ResourceMeta, func(v *verdict) { evaluateBudget(v, budget) })
+		evaluationState.report("poddisruptionbudgets", budget.ResourceMeta, func(verdict *verdict) { evaluateBudget(verdict, budget) })
 	}
 	for _, key := range sortedKeys(state.LastBuilds) {
 		// One for each BuildConfig: the list would grow with every build.
-		e.report("builds", kube.ResourceMeta{Namespace: key.Namespace, Name: key.Name}, func(v *verdict) {
-			evaluateBuild(v, state.LastBuilds[key])
+		evaluationState.report("builds", kube.ResourceMeta{Namespace: key.Namespace, Name: key.Name}, func(verdict *verdict) {
+			evaluateBuild(verdict, state.LastBuilds[key])
 		})
 	}
 	for _, stream := range state.ImageStreams {
-		e.report("imagestreams", stream.ResourceMeta, func(v *verdict) { evaluateImageStream(v, stream) })
+		evaluationState.report("imagestreams", stream.ResourceMeta, func(verdict *verdict) { evaluateImageStream(verdict, stream) })
 	}
 	for _, certificate := range state.Certificates {
-		e.report("certificates", certificate.ResourceMeta, func(v *verdict) { e.certificate(v, certificate) })
+		evaluationState.report("certificates", certificate.ResourceMeta, func(verdict *verdict) { evaluationState.certificate(verdict, certificate) })
 	}
 	for _, route := range state.HTTPRoutes {
-		e.report("httproutes", route.ResourceMeta, func(v *verdict) { evaluateHTTPRoute(v, route) })
+		evaluationState.report("httproutes", route.ResourceMeta, func(verdict *verdict) { evaluateHTTPRoute(verdict, route) })
 	}
-	return e.statuses
+	return evaluationState.statuses
 }
 
 func sortedKeys[V any](objects map[kube.ObjectKey]V) []kube.ObjectKey {

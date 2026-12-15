@@ -20,11 +20,11 @@ type LogRequest struct {
 }
 
 // AllowLogs sets the namespaces Logs accepts. Without it, every log is refused.
-func (c *Client) AllowLogs(namespaces []string) { c.logNamespaces = namespaces }
+func (client *Client) AllowLogs(namespaces []string) { client.logNamespaces = namespaces }
 
 // Logs opens a container's log, oldest line first, each line starting with its RFC 3339 timestamp.
-func (c *Client) Logs(ctx context.Context, request LogRequest) (io.ReadCloser, error) {
-	if !slices.Contains(c.logNamespaces, request.Namespace) {
+func (client *Client) Logs(requestContext context.Context, request LogRequest) (io.ReadCloser, error) {
+	if !slices.Contains(client.logNamespaces, request.Namespace) {
 		return nil, &Error{"pods/log", "namespace_not_allowed"}
 	}
 	query := url.Values{
@@ -38,5 +38,5 @@ func (c *Client) Logs(ctx context.Context, request LogRequest) (io.ReadCloser, e
 	}
 	path := "/api/v1/namespaces/" + url.PathEscape(request.Namespace) +
 		"/pods/" + url.PathEscape(request.Pod) + "/log?" + query.Encode()
-	return c.get(ctx, "pods/log", path, "*/*")
+	return client.get(requestContext, "pods/log", path, "*/*")
 }

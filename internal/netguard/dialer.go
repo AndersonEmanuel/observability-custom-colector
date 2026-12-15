@@ -18,18 +18,18 @@ func Dialer(allowPublic bool) *net.Dialer {
 		if err != nil {
 			return ErrAddress
 		}
-		ip := address.Addr().Unmap()
-		if refusedIP(ip) || isPublic(ip) && !allowPublic {
+		ipAddress := address.Addr().Unmap()
+		if refusedIP(ipAddress) || isPublic(ipAddress) && !allowPublic {
 			return ErrAddress
 		}
 		return nil
 	}}
 }
 
-func refusedIP(ip netip.Addr) bool {
-	return ip.IsUnspecified() || ip.IsMulticast() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsInterfaceLocalMulticast()
+func refusedIP(address netip.Addr) bool {
+	return address.IsUnspecified() || address.IsMulticast() || address.IsLinkLocalUnicast() || address.IsLinkLocalMulticast() || address.IsInterfaceLocalMulticast()
 }
 
-func isPublic(ip netip.Addr) bool {
-	return !ip.IsLoopback() && !ip.IsPrivate() && !netip.MustParsePrefix("100.64.0.0/10").Contains(ip)
+func isPublic(address netip.Addr) bool {
+	return !address.IsLoopback() && !address.IsPrivate() && !netip.MustParsePrefix("100.64.0.0/10").Contains(address)
 }

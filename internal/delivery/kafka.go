@@ -68,10 +68,10 @@ func NewKafka(cluster string, settings config.Kafka) (*Kafka, error) {
 
 // Send waits at most kafkaAckTimeout for the acknowledgement. A batch that times out may still
 // arrive and is sent again later: the central instance recognizes its batch_id.
-func (k *Kafka) Send(ctx context.Context, body []byte) (Result, string) {
+func (kafka *Kafka) Send(requestContext context.Context, body []byte) (Result, string) {
 	done := make(chan error, 1)
-	record := &kgo.Record{Topic: k.topic, Value: body}
-	k.client.TryProduce(ctx, record, func(_ *kgo.Record, err error) { done <- err })
+	record := &kgo.Record{Topic: kafka.topic, Value: body}
+	kafka.client.TryProduce(requestContext, record, func(_ *kgo.Record, err error) { done <- err })
 	timer := time.NewTimer(kafkaAckTimeout)
 	defer timer.Stop()
 	select {
@@ -86,10 +86,10 @@ func (k *Kafka) Send(ctx context.Context, body []byte) (Result, string) {
 		}
 	case <-timer.C:
 		return Retry, "kafka_timeout"
-	case <-ctx.Done():
+	case <-requestContext.Done():
 		return Retry, "canceled"
 	}
 }
 
 // Close drops what is still in flight; undelivered batches are only in memory.
-func (k *Kafka) Close() { k.client.Close() }
+func (kafka *Kafka) Close() { kafka.client.Close() }

@@ -18,8 +18,8 @@ const (
 type Nanos uint64
 
 // MarshalJSON implements json.Marshaler.
-func (n Nanos) MarshalJSON() ([]byte, error) {
-	return []byte(`"` + strconv.FormatUint(uint64(n), 10) + `"`), nil
+func (nanoseconds Nanos) MarshalJSON() ([]byte, error) {
+	return []byte(`"` + strconv.FormatUint(uint64(nanoseconds), 10) + `"`), nil
 }
 
 // Value is a string AnyValue, the only kind the collector sends.

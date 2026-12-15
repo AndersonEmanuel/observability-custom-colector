@@ -51,14 +51,14 @@ func SanitizeLabel(value string, limit int) string {
 }
 
 func clean(text string, multiline bool) string {
-	return strings.Map(func(r rune) rune {
-		if multiline && (r == '\t' || r == '\n' || r == '\r') {
-			return r
+	return strings.Map(func(character rune) rune {
+		if multiline && (character == '\t' || character == '\n' || character == '\r') {
+			return character
 		}
-		if unicode.IsControl(r) || unicode.Is(unicode.Bidi_Control, r) {
+		if unicode.IsControl(character) || unicode.Is(unicode.Bidi_Control, character) {
 			return -1
 		}
-		return r
+		return character
 	}, strings.ToValidUTF8(text, "�"))
 }
 

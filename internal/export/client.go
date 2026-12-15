@@ -68,68 +68,68 @@ func newClient(settings config.Export) (*client, error) {
 	return result, nil
 }
 
-func (c *client) close() {
-	for _, httpClient := range c.clients {
+func (client *client) close() {
+	for _, httpClient := range client.clients {
 		httpClient.CloseIdleConnections()
 	}
 }
 
-func (c *client) send(ctx context.Context, endpoint, authPath, tenant string, body []byte) (bool, string) {
-	httpClient := c.clients[endpoint]
+func (client *client) send(requestContext context.Context, endpoint, authorizationPath, tenant string, body []byte) (bool, string) {
+	httpClient := client.clients[endpoint]
 	if httpClient == nil {
 		return false, "address refused"
 	}
 	lastReason := ""
 	for attempt := 0; attempt < 3; attempt++ {
 		auth := ""
-		if authPath != "" {
+		if authorizationPath != "" {
 			var err error
-			auth, err = config.ReadSecret(authPath)
+			auth, err = config.ReadSecret(authorizationPath)
 			if err != nil {
 				return false, "credential unreadable"
 			}
 		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(string(body)))
+		request, err := http.NewRequestWithContext(requestContext, http.MethodPost, endpoint, strings.NewReader(string(body)))
 		if err != nil {
 			return false, "invalid request"
 		}
 		if auth != "" {
-			req.Header.Set("Authorization", auth)
+			request.Header.Set("Authorization", auth)
 		}
-		req.Header.Set("Content-Type", "application/x-protobuf")
+		request.Header.Set("Content-Type", "application/x-protobuf")
 		if tenant != "" {
-			req.Header.Set("X-Scope-OrgID", tenant)
+			request.Header.Set("X-Scope-OrgID", tenant)
 		}
-		resp, err := httpClient.Do(req)
+		response, err := httpClient.Do(request)
 		if err != nil {
-			if ctx.Err() != nil {
+			if requestContext.Err() != nil {
 				return false, "canceled"
 			}
 			if errors.Is(err, netguard.ErrAddress) {
 				return false, "address refused"
 			}
 			lastReason = "no answer"
-			if attempt < 2 && wait(ctx, retryDelay(attempt)) {
+			if attempt < 2 && wait(requestContext, retryDelay(attempt)) {
 				continue
 			}
 			return false, lastReason
 		}
-		_, _ = io.CopyN(io.Discard, resp.Body, 4096)
-		_ = resp.Body.Close()
-		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		_, _ = io.CopyN(io.Discard, response.Body, 4096)
+		_ = response.Body.Close()
+		if response.StatusCode >= 200 && response.StatusCode < 300 {
 			return true, ""
 		}
-		retry := resp.StatusCode == 429 || resp.StatusCode == 502 || resp.StatusCode == 503 || resp.StatusCode == 504
-		lastReason = "status " + strconv.Itoa(resp.StatusCode)
+		retry := response.StatusCode == 429 || response.StatusCode == 502 || response.StatusCode == 503 || response.StatusCode == 504
+		lastReason = "status " + strconv.Itoa(response.StatusCode)
 		if !retry {
 			return false, lastReason
 		}
 		if attempt < 2 {
-			delay := retryAfter(resp.Header.Get("Retry-After"))
+			delay := retryAfter(response.Header.Get("Retry-After"))
 			if delay < 0 {
 				delay = retryDelay(attempt)
 			}
-			if !wait(ctx, delay) {
+			if !wait(requestContext, delay) {
 				return false, "canceled"
 			}
 		}
@@ -137,11 +137,11 @@ func (c *client) send(ctx context.Context, endpoint, authPath, tenant string, bo
 	return false, lastReason
 }
 
-func wait(ctx context.Context, delay time.Duration) bool {
+func wait(requestContext context.Context, delay time.Duration) bool {
 	timer := time.NewTimer(delay)
 	defer timer.Stop()
 	select {
-	case <-ctx.Done():
+	case <-requestContext.Done():
 		return false
 	case <-timer.C:
 		return true
@@ -151,16 +151,17 @@ func retryDelay(attempt int) time.Duration {
 	// #nosec G404 -- jitter between attempts, not a secret
 	return 250*time.Millisecond<<attempt + time.Duration(rand.Int64N(int64(250*time.Millisecond)))
 }
+
 func retryAfter(raw string) time.Duration {
-	n, err := strconv.ParseFloat(raw, 64)
-	if err != nil || math.IsNaN(n) {
+	seconds, err := strconv.ParseFloat(raw, 64)
+	if err != nil || math.IsNaN(seconds) {
 		return -1
 	}
-	if n > 60 {
+	if seconds > 60 {
 		return time.Minute
 	}
-	if n < 0 {
+	if seconds < 0 {
 		return -1
 	}
-	return time.Duration(n * float64(time.Second))
+	return time.Duration(seconds * float64(time.Second))
 }

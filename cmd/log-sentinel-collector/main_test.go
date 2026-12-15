@@ -24,19 +24,19 @@ type testWireField struct {
 func readTestWire(data []byte) ([]testWireField, error) {
 	var fields []testWireField
 	for len(data) > 0 {
-		tag, n := binary.Uvarint(data)
-		if n <= 0 {
+		tag, bytesRead := binary.Uvarint(data)
+		if bytesRead <= 0 {
 			return nil, os.ErrInvalid
 		}
-		data = data[n:]
+		data = data[bytesRead:]
 		field := testWireField{number: tag >> 3, wire: tag & 7}
 		switch field.wire {
 		case 0:
-			_, n = binary.Uvarint(data)
-			if n <= 0 {
+			_, bytesRead = binary.Uvarint(data)
+			if bytesRead <= 0 {
 				return nil, os.ErrInvalid
 			}
-			data = data[n:]
+			data = data[bytesRead:]
 		case 1:
 			if len(data) < 8 {
 				return nil, os.ErrInvalid
@@ -122,11 +122,11 @@ func testResourceAttributes(data []byte) ([]map[string]string, error) {
 		if !ok {
 			continue
 		}
-		attrs, err := testAttributes(resource.value)
+		attributes, err := testAttributes(resource.value)
 		if err != nil {
 			return nil, err
 		}
-		result = append(result, attrs)
+		result = append(result, attributes)
 	}
 	return result, nil
 }
@@ -141,11 +141,11 @@ func testMetricPointAttributes(data []byte) ([]map[string]string, error) {
 		if item.number != 1 {
 			continue
 		}
-		rm, err := readTestWire(item.value)
+		resourceMetrics, err := readTestWire(item.value)
 		if err != nil {
 			return nil, err
 		}
-		scope, ok := testField(rm, 2)
+		scope, ok := testField(resourceMetrics, 2)
 		if !ok {
 			continue
 		}
@@ -209,34 +209,34 @@ func freePort(t *testing.T) string {
 
 // TestRunEndToEnd runs the process wiring against a Kubernetes API and an intake over HTTP.
 func TestRunEndToEnd(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	requestContext, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
-	kubernetes := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet || !strings.Contains(r.URL.Path, "/namespaces/shop/") {
-			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+	kubernetes := httptest.NewTLSServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		if request.Method != http.MethodGet || !strings.Contains(request.URL.Path, "/namespaces/shop/") {
+			t.Errorf("unexpected request %s %s", request.Method, request.URL.Path)
 		}
-		if strings.HasSuffix(r.URL.Path, "/pods/pay-1/log") {
-			_, _ = w.Write([]byte(time.Now().UTC().Format(time.RFC3339Nano) + " ERROR payment refused\n"))
+		if strings.HasSuffix(request.URL.Path, "/pods/pay-1/log") {
+			_, _ = writer.Write([]byte(time.Now().UTC().Format(time.RFC3339Nano) + " ERROR payment refused\n"))
 			return
 		}
-		if strings.Contains(r.URL.Path, "metrics.k8s.io") {
-			w.WriteHeader(http.StatusNotFound)
+		if strings.Contains(request.URL.Path, "metrics.k8s.io") {
+			writer.WriteHeader(http.StatusNotFound)
 			return
 		}
-		_, _ = w.Write([]byte(`{"items":[{"metadata":{"name":"pay-1","namespace":"shop","uid":"u"},"status":{"phase":"Running",
+		_, _ = writer.Write([]byte(`{"items":[{"metadata":{"name":"pay-1","namespace":"shop","uid":"u"},"status":{"phase":"Running",
 			"podIPs":[{"ip":"127.0.0.1"}],"containerStatuses":[{"name":"app"}]}}]}`))
 	}))
 	defer kubernetes.Close()
 	bodies := make(chan string, 1)
 	otlpPaths := make(chan string, 100)
 	port := freePort(t)
-	central := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusAccepted)
-		if strings.HasPrefix(r.URL.Path, "/v1/") {
-			otlpPaths <- r.URL.Path
+	central := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		writer.WriteHeader(http.StatusAccepted)
+		if strings.HasPrefix(request.URL.Path, "/v1/") {
+			otlpPaths <- request.URL.Path
 			return
 		}
-		body, _ := io.ReadAll(r.Body)
+		body, _ := io.ReadAll(request.Body)
 		select {
 		case bodies <- string(body):
 		default:
@@ -263,13 +263,13 @@ func TestRunEndToEnd(t *testing.T) {
 		t.Setenv(name, value)
 	}
 	done := make(chan error, 1)
-	go func() { done <- run(ctx, slog.New(slog.DiscardHandler)) }()
+	go func() { done <- run(requestContext, slog.New(slog.DiscardHandler)) }()
 	select {
 	case body := <-bodies:
 		if !strings.Contains(body, `"pod":"pay-1"`) || !strings.Contains(body, `"samples":[]`) {
 			t.Errorf("got %s", body)
 		}
-	case <-ctx.Done():
+	case <-requestContext.Done():
 		t.Fatal("no batch was sent")
 	}
 	const span = `{"resourceSpans":[{"scopeSpans":[{"spans":[{"traceId":"0af7651916cd43dd8448eb211c80319c",
@@ -301,32 +301,32 @@ func TestRunEndToEnd(t *testing.T) {
 }
 
 func TestRunStandaloneEndToEnd(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	requestContext, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
-	kubernetes := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet || !strings.Contains(r.URL.Path, "/namespaces/shop/") {
-			t.Errorf("unexpected Kubernetes request %s %s", r.Method, r.URL.Path)
+	kubernetes := httptest.NewTLSServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		if request.Method != http.MethodGet || !strings.Contains(request.URL.Path, "/namespaces/shop/") {
+			t.Errorf("unexpected Kubernetes request %s %s", request.Method, request.URL.Path)
 		}
-		if strings.HasSuffix(r.URL.Path, "/pods/my-app-dpl-2-7c9f8d6b5-x2k4q/log") {
-			_, _ = w.Write([]byte(time.Now().UTC().Format(time.RFC3339Nano) + " ERROR password=hunter2\n"))
+		if strings.HasSuffix(request.URL.Path, "/pods/my-app-dpl-2-7c9f8d6b5-x2k4q/log") {
+			_, _ = writer.Write([]byte(time.Now().UTC().Format(time.RFC3339Nano) + " ERROR password=hunter2\n"))
 			return
 		}
-		if strings.Contains(r.URL.Path, "metrics.k8s.io") {
-			_, _ = w.Write([]byte(`{"items":[{"metadata":{"name":"my-app-dpl-2-7c9f8d6b5-x2k4q","namespace":"shop"},
+		if strings.Contains(request.URL.Path, "metrics.k8s.io") {
+			_, _ = writer.Write([]byte(`{"items":[{"metadata":{"name":"my-app-dpl-2-7c9f8d6b5-x2k4q","namespace":"shop"},
 				"containers":[{"name":"app","usage":{"memory":"32Mi","cpu":"5m"}},
 				{"name":"istio-proxy","usage":{"memory":"8Mi","cpu":"1m"}}]}]}`))
 			return
 		}
-		if strings.Contains(r.URL.Path, "/replicasets") {
-			_, _ = w.Write([]byte(`{"items":[{"metadata":{"name":"my-app-dpl-2-7c9f8d6b5","namespace":"shop","uid":"rs",
+		if strings.Contains(request.URL.Path, "/replicasets") {
+			_, _ = writer.Write([]byte(`{"items":[{"metadata":{"name":"my-app-dpl-2-7c9f8d6b5","namespace":"shop","uid":"rs",
 				"ownerReferences":[{"apiVersion":"apps/v1","kind":"Deployment","name":"my-app-dpl-2","uid":"deployment","controller":true}]}}]}`))
 			return
 		}
-		if strings.Contains(r.URL.Path, "/jobs") || strings.Contains(r.URL.Path, "/events") {
-			_, _ = w.Write([]byte(`{"items":[]}`))
+		if strings.Contains(request.URL.Path, "/jobs") || strings.Contains(request.URL.Path, "/events") {
+			_, _ = writer.Write([]byte(`{"items":[]}`))
 			return
 		}
-		_, _ = w.Write([]byte(`{"items":[{"metadata":{"name":"my-app-dpl-2-7c9f8d6b5-x2k4q","namespace":"shop","uid":"u",
+		_, _ = writer.Write([]byte(`{"items":[{"metadata":{"name":"my-app-dpl-2-7c9f8d6b5-x2k4q","namespace":"shop","uid":"u",
 			"ownerReferences":[{"apiVersion":"apps/v1","kind":"ReplicaSet","name":"my-app-dpl-2-7c9f8d6b5","uid":"rs","controller":true}]},
 			"spec":{"containers":[{"name":"app"},{"name":"istio-proxy"}]},
 			"status":{"phase":"Running","podIPs":[{"ip":"127.0.0.1"}],
@@ -372,7 +372,7 @@ func TestRunStandaloneEndToEnd(t *testing.T) {
 		t.Setenv(name, value)
 	}
 	done := make(chan error, 1)
-	go func() { done <- run(ctx, slog.New(slog.NewTextHandler(os.Stderr, nil))) }()
+	go func() { done <- run(requestContext, slog.New(slog.NewTextHandler(os.Stderr, nil))) }()
 	seen := map[string][]byte{}
 	for len(seen) < 2 {
 		select {
@@ -395,16 +395,16 @@ func TestRunStandaloneEndToEnd(t *testing.T) {
 		select {
 		case item := <-exports:
 			seen[item.path] = item.body
-		case <-ctx.Done():
+		case <-requestContext.Done():
 			t.Fatal("standalone trace was not exported")
 		}
 	}
 	for _, signal := range []string{"/v1/logs", "/v1/traces", "/v1/metrics"} {
-		attrs, err := testResourceAttributes(seen[signal])
-		if err != nil || len(attrs) == 0 {
+		attributes, err := testResourceAttributes(seen[signal])
+		if err != nil || len(attributes) == 0 {
 			t.Fatalf("%s: decode resource: %v", signal, err)
 		}
-		for _, resource := range attrs {
+		for _, resource := range attributes {
 			for _, key := range []string{"service.name", "service.namespace", "log_sentinel.workload", "k8s.deployment.name"} {
 				want := "my-app-dpl-2"
 				if key == "service.namespace" {

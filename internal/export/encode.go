@@ -8,15 +8,15 @@ import (
 )
 
 func tag(number int, wire byte) []byte {
-	var b [10]byte
-	n := binary.PutUvarint(b[:], uint64(number<<3)|uint64(wire)) // #nosec G115 -- never negative
-	return b[:n]
+	var buffer [10]byte
+	bytesWritten := binary.PutUvarint(buffer[:], uint64(number<<3)|uint64(wire)) // #nosec G115 -- never negative
+	return buffer[:bytesWritten]
 }
 func fieldBytes(number int, value []byte) []byte {
 	b := tag(number, 2)
 	var length [10]byte
-	n := binary.PutUvarint(length[:], uint64(len(value)))
-	return append(append(b, length[:n]...), value...)
+	bytesWritten := binary.PutUvarint(length[:], uint64(len(value)))
+	return append(append(b, length[:bytesWritten]...), value...)
 }
 func message(number int, fields ...[]byte) []byte {
 	var value []byte
@@ -38,13 +38,13 @@ func varint(number int, value uint64) []byte {
 	return append(b, v[:n]...)
 }
 
-func attr(value otlp.Attribute) []byte {
+func attribute(value otlp.Attribute) []byte {
 	return append(stringField(1, value.Key), message(2, stringField(1, value.Value.StringValue))...)
 }
 func resource(value otlp.Resource) []byte {
 	var fields []byte
-	for _, attribute := range value.Attributes {
-		fields = append(fields, fieldBytes(1, attr(attribute))...)
+	for _, resourceAttribute := range value.Attributes {
+		fields = append(fields, fieldBytes(1, attribute(resourceAttribute))...)
 	}
 	return fields
 }
@@ -137,8 +137,8 @@ func encodeTraces(value otlp.TracesRequest) []byte {
 				fields = append(fields, varint(6, uint64(span.Kind))...) // #nosec G115 -- never negative
 				fields = append(fields, fixed64(7, uint64(span.StartTimeUnixNano))...)
 				fields = append(fields, fixed64(8, uint64(span.EndTimeUnixNano))...)
-				for _, attribute := range span.Attributes {
-					fields = append(fields, fieldBytes(9, attr(attribute))...)
+				for _, spanAttribute := range span.Attributes {
+					fields = append(fields, fieldBytes(9, attribute(spanAttribute))...)
 				}
 				fields = append(fields, message(15, stringField(2, span.Status.Message), varint(3, uint64(span.Status.Code)))...) // #nosec G115 -- never negative
 				spans = append(spans, message(2, fields)...)

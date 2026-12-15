@@ -58,7 +58,7 @@ type Shipper struct {
 }
 
 // SetExporter adds the optional destination without changing central delivery.
-func (s *Shipper) SetExporter(exporter export.Sink) { s.exporter = exporter }
+func (shipper *Shipper) SetExporter(exporter export.Sink) { shipper.exporter = exporter }
 
 // New reads at most maxCycleBytes of log in each cycle.
 func New(
@@ -84,26 +84,26 @@ type Report struct {
 }
 
 // Run reads the logs every interval until ctx is done.
-func (s *Shipper) Run(ctx context.Context, interval time.Duration) {
+func (shipper *Shipper) Run(cycleContext context.Context, interval time.Duration) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
-	for ctx.Err() == nil {
-		limited, cancel := context.WithTimeout(ctx, interval)
-		report := s.Cycle(limited)
+	for cycleContext.Err() == nil {
+		limited, cancel := context.WithTimeout(cycleContext, interval)
+		report := shipper.Cycle(limited)
 		cancel()
-		if ctx.Err() != nil {
+		if cycleContext.Err() != nil {
 			return
 		}
 		level := slog.LevelInfo
 		if report.Forbidden > 0 || report.Gaps > 0 {
 			level = slog.LevelWarn
 		}
-		s.log.Log(ctx, level, "container logs", "containers", report.Containers,
+		shipper.log.Log(cycleContext, level, "container logs", "containers", report.Containers,
 			"records", report.Records, "bytes", report.Bytes, "failed", report.Failed,
 			"forbidden", report.Forbidden, "gaps", report.Gaps, "malformed", report.Malformed,
 			"postponed", report.Postponed)
 		select {
-		case <-ctx.Done():
+		case <-cycleContext.Done():
 		case <-ticker.C:
 		}
 	}
@@ -114,10 +114,10 @@ type target struct {
 	container inventory.Container
 }
 
-func (s *Shipper) targets() []target {
+func (shipper *Shipper) targets() []target {
 	var result []target
-	for _, pod := range s.pods.Pods() {
-		if !slices.Contains(s.namespaces, pod.Namespace) {
+	for _, pod := range shipper.pods.Pods() {
+		if !slices.Contains(shipper.namespaces, pod.Namespace) {
 			continue
 		}
 		for _, container := range pod.Containers {
@@ -136,60 +136,60 @@ type batch struct {
 }
 
 // Cycle reads each container once, within the byte budget and the deadline of ctx.
-func (s *Shipper) Cycle(ctx context.Context) Report {
+func (shipper *Shipper) Cycle(cycleContext context.Context) Report {
 	var report Report
-	now := s.now()
-	if s.started.IsZero() {
-		s.started = now
+	now := shipper.now()
+	if shipper.started.IsZero() {
+		shipper.started = now
 	}
-	targets := s.targets()
-	s.forget(targets)
+	targets := shipper.targets()
+	shipper.forget(targets)
 	if len(targets) == 0 {
 		return report
 	}
 	pending := batch{positions: map[key]position{}}
-	first := s.next % len(targets)
+	first := shipper.next % len(targets)
 	for offset := range targets {
 		index := (first + offset) % len(targets)
-		if ctx.Err() != nil || report.Bytes >= s.maxBytes {
+		if cycleContext.Err() != nil || report.Bytes >= shipper.maxBytes {
 			report.Postponed = true
-			s.next = index
+			shipper.next = index
 			break
 		}
-		s.read(ctx, targets[index], now, &pending, &report)
+		shipper.read(cycleContext, targets[index], now, &pending, &report)
 		if pending.bytes >= flushBytes || pending.records >= flushRecords {
-			if !s.flush(ctx, &pending) {
+			if !shipper.flush(cycleContext, &pending) {
 				report.Postponed = true
-				s.next = index
+				shipper.next = index
 				return report
 			}
 		}
 	}
-	if !s.flush(ctx, &pending) {
+	if !shipper.flush(cycleContext, &pending) {
 		report.Postponed = true
 	}
 	return report
 }
 
 // forget drops the positions of the containers that no longer exist.
-func (s *Shipper) forget(targets []target) {
+func (shipper *Shipper) forget(targets []target) {
 	alive := make(map[key]bool, len(targets))
 	for _, item := range targets {
 		alive[key{item.pod.UID, item.container.Name}] = true
 	}
-	for known := range s.positions {
+	for known := range shipper.positions {
 		if !alive[known] {
-			delete(s.positions, known)
+			delete(shipper.positions, known)
 		}
 	}
 }
 
 // read adds the new lines of one container to the batch, with the position they lead to.
-func (s *Shipper) read(ctx context.Context, item target, now time.Time, pending *batch, report *Report) {
+func (shipper *Shipper) read(cycleContext context.Context, item target, now time.Time, pending *batch, report *Report) {
 	id := key{item.pod.UID, item.container.Name}
-	at, known := s.positions[id]
+	at, known := shipper.positions[id]
 	if !known { // the history from before the collector is not sent
-		at = position{last: s.started.Add(-time.Minute), restarts: item.container.Restarts}
+		at = position{last: shipper.started.Add(-time.Minute), restarts: item.container.Restarts}
 	}
 	if oldest := now.Add(-maxLag); at.last.Before(oldest) {
 		if at.behind {
@@ -205,7 +205,7 @@ func (s *Shipper) read(ctx context.Context, item target, now time.Time, pending 
 		runs = []bool{true, false}
 	}
 	for _, previous := range runs {
-		found, more, err := s.readRun(ctx, item, previous, &at, report)
+		found, more, err := shipper.readRun(cycleContext, item, previous, &at, report)
 		if err != nil {
 			if previous && reasonOf(err) != "http_403" {
 				continue // the previous run is gone: go on with the current one
@@ -226,7 +226,7 @@ func (s *Shipper) read(ctx context.Context, item target, now time.Time, pending 
 	if len(records) == 0 {
 		return
 	}
-	attributes := otlp.ResourceAttributes(s.cluster, item.pod, item.pod.Workload,
+	attributes := otlp.ResourceAttributes(shipper.cluster, item.pod, item.pod.Workload,
 		"/"+item.container.Name)
 	attributes = append(attributes, otlp.String("k8s.container.name", item.container.Name))
 	pending.request.ResourceLogs = append(pending.request.ResourceLogs, otlp.ResourceLogs{
@@ -241,10 +241,10 @@ func (s *Shipper) read(ctx context.Context, item target, now time.Time, pending 
 }
 
 // readRun reads one run of a container and moves the position. more says that the limit was hit.
-func (s *Shipper) readRun(
-	ctx context.Context, item target, previous bool, at *position, report *Report,
+func (shipper *Shipper) readRun(
+	cycleContext context.Context, item target, previous bool, at *position, report *Report,
 ) (records []otlp.LogRecord, more bool, err error) {
-	body, err := s.source.Logs(ctx, kube.LogRequest{
+	body, err := shipper.source.Logs(cycleContext, kube.LogRequest{
 		Namespace: item.pod.Namespace, Pod: item.pod.Name, Container: item.container.Name,
 		Since: at.last, Previous: previous, MaxBytes: maxContainerBytes,
 	})
@@ -272,26 +272,26 @@ func (s *Shipper) readRun(
 
 // flush sends the batch. The positions are kept only when the receiver has the lines, or refuses
 // them for good: those would block the container forever.
-func (s *Shipper) flush(ctx context.Context, pending *batch) bool {
+func (shipper *Shipper) flush(cycleContext context.Context, pending *batch) bool {
 	if len(pending.request.ResourceLogs) > 0 {
 		body, err := json.Marshal(pending.request)
 		if err != nil {
 			return false
 		}
-		switch result, reason := s.transport.Send(ctx, body); result {
+		switch result, reason := shipper.transport.Send(cycleContext, body); result {
 		case delivery.Retry:
-			s.log.Warn("log delivery postponed", "reason", reason)
+			shipper.log.Warn("log delivery postponed", "reason", reason)
 			return false
 		case delivery.Rejected:
-			s.log.Warn("log records rejected", "reason", reason, "records", pending.records)
+			shipper.log.Warn("log records rejected", "reason", reason, "records", pending.records)
 		case delivery.Delivered:
-			if s.exporter != nil {
-				s.exporter.OfferLogs(pending.request)
+			if shipper.exporter != nil {
+				shipper.exporter.OfferLogs(pending.request)
 			}
 		}
 	}
 	for id, at := range pending.positions {
-		s.positions[id] = at
+		shipper.positions[id] = at
 	}
 	*pending = batch{positions: map[key]position{}}
 	return true

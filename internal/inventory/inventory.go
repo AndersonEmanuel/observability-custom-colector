@@ -32,7 +32,7 @@ type Inventory struct {
 }
 
 // Set replaces the pods with a copy. An address claimed by two pods identifies neither.
-func (i *Inventory) Set(pods []Pod) {
+func (inventory *Inventory) Set(pods []Pod) {
 	owned := clonePods(pods)
 	byAddress := make(map[netip.Addr]int, len(owned))
 	for index, pod := range owned {
@@ -44,27 +44,27 @@ func (i *Inventory) Set(pods []Pod) {
 			byAddress[address] = index
 		}
 	}
-	i.mu.Lock()
-	defer i.mu.Unlock()
-	i.pods, i.byAddress = owned, byAddress
+	inventory.mu.Lock()
+	defer inventory.mu.Unlock()
+	inventory.pods, inventory.byAddress = owned, byAddress
 }
 
 // Pods returns a copy of the last pods, including their nested slices.
-func (i *Inventory) Pods() []Pod {
-	i.mu.RLock()
-	defer i.mu.RUnlock()
-	return clonePods(i.pods)
+func (inventory *Inventory) Pods() []Pod {
+	inventory.mu.RLock()
+	defer inventory.mu.RUnlock()
+	return clonePods(inventory.pods)
 }
 
 // ByAddress finds the pod that uses an address.
-func (i *Inventory) ByAddress(address netip.Addr) (Pod, bool) {
-	i.mu.RLock()
-	defer i.mu.RUnlock()
-	index, known := i.byAddress[address.Unmap()]
+func (inventory *Inventory) ByAddress(address netip.Addr) (Pod, bool) {
+	inventory.mu.RLock()
+	defer inventory.mu.RUnlock()
+	index, known := inventory.byAddress[address.Unmap()]
 	if !known || index < 0 {
 		return Pod{}, false
 	}
-	return clonePods(i.pods[index : index+1])[0], true
+	return clonePods(inventory.pods[index : index+1])[0], true
 }
 
 func clonePods(pods []Pod) []Pod {
