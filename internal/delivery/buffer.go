@@ -50,6 +50,9 @@ func (b *Buffer) TakeDropped() int {
 
 // Append queues a batch, then drops the oldest ones past the limits.
 func (b *Buffer) Append(body []byte) error {
+	if len(body) > maxStoredBatch {
+		return fmt.Errorf("buffer batch is larger than %d bytes", maxStoredBatch)
+	}
 	var compressed bytes.Buffer
 	if b.writer == nil {
 		writer, err := gzip.NewWriterLevel(&compressed, gzip.BestSpeed)
@@ -87,9 +90,13 @@ func (b *Buffer) Front() ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read buffered batch: %w", err)
 	}
-	body, err := io.ReadAll(io.LimitReader(reader, maxStoredBatch))
+	defer reader.Close()
+	body, err := io.ReadAll(io.LimitReader(reader, maxStoredBatch+1))
 	if err != nil {
 		return nil, fmt.Errorf("read buffered batch: %w", err)
+	}
+	if len(body) > maxStoredBatch {
+		return nil, fmt.Errorf("buffered batch is larger than %d bytes", maxStoredBatch)
 	}
 	return body, nil
 }

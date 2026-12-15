@@ -3,6 +3,7 @@ package inventory
 
 import (
 	"net/netip"
+	"slices"
 	"sync"
 )
 
@@ -30,10 +31,11 @@ type Inventory struct {
 	byAddress map[netip.Addr]int
 }
 
-// Set replaces the pods. An address claimed by two pods identifies neither.
+// Set replaces the pods with a copy. An address claimed by two pods identifies neither.
 func (i *Inventory) Set(pods []Pod) {
-	byAddress := make(map[netip.Addr]int, len(pods))
-	for index, pod := range pods {
+	owned := clonePods(pods)
+	byAddress := make(map[netip.Addr]int, len(owned))
+	for index, pod := range owned {
 		for _, address := range pod.Addresses {
 			if _, taken := byAddress[address]; taken {
 				byAddress[address] = -1
@@ -44,14 +46,14 @@ func (i *Inventory) Set(pods []Pod) {
 	}
 	i.mu.Lock()
 	defer i.mu.Unlock()
-	i.pods, i.byAddress = pods, byAddress
+	i.pods, i.byAddress = owned, byAddress
 }
 
-// Pods returns the last pods. The slice is never modified.
+// Pods returns a copy of the last pods, including their nested slices.
 func (i *Inventory) Pods() []Pod {
 	i.mu.RLock()
 	defer i.mu.RUnlock()
-	return i.pods
+	return clonePods(i.pods)
 }
 
 // ByAddress finds the pod that uses an address.
@@ -62,5 +64,14 @@ func (i *Inventory) ByAddress(address netip.Addr) (Pod, bool) {
 	if !known || index < 0 {
 		return Pod{}, false
 	}
-	return i.pods[index], true
+	return clonePods(i.pods[index : index+1])[0], true
+}
+
+func clonePods(pods []Pod) []Pod {
+	result := slices.Clone(pods)
+	for index := range result {
+		result[index].Addresses = slices.Clone(result[index].Addresses)
+		result[index].Containers = slices.Clone(result[index].Containers)
+	}
+	return result
 }

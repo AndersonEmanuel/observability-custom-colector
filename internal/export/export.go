@@ -41,7 +41,6 @@ type Exporter struct {
 	authPath, tenant string
 	client           *client
 	log              *slog.Logger
-	ctx              context.Context
 	cancel           context.CancelFunc
 	closing          bool
 	wg               sync.WaitGroup
@@ -65,14 +64,14 @@ func New(settings config.Export, log *slog.Logger) (*Exporter, error) {
 		return nil, err
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	e := &Exporter{urls: [3]string{settings.LogsURL, settings.TracesURL, settings.MetricsURL}, authPath: settings.AuthPath, tenant: settings.Tenant, client: httpClient, log: log, ctx: ctx, cancel: cancel}
+	e := &Exporter{urls: [3]string{settings.LogsURL, settings.TracesURL, settings.MetricsURL}, authPath: settings.AuthPath, tenant: settings.Tenant, client: httpClient, log: log, cancel: cancel}
 	for signal, endpoint := range e.urls {
 		if endpoint == "" {
 			continue
 		}
 		e.notify[signal] = make(chan struct{}, 1)
 		e.wg.Add(1)
-		go e.worker(signal)
+		go e.worker(ctx, signal)
 	}
 	return e, nil
 }
@@ -180,7 +179,7 @@ func (e *Exporter) totalBytes() int {
 	return total
 }
 
-func (e *Exporter) worker(signal int) {
+func (e *Exporter) worker(ctx context.Context, signal int) {
 	defer e.wg.Done()
 	ticker := time.NewTicker(time.Minute)
 	defer ticker.Stop()
@@ -188,13 +187,13 @@ func (e *Exporter) worker(signal int) {
 		select {
 		case <-e.notify[signal]:
 			for {
-				if !e.deliverOne(signal) {
+				if !e.deliverOne(ctx, signal) {
 					break
 				}
 			}
 		case <-ticker.C:
 			e.report(signal)
-		case <-e.ctx.Done():
+		case <-ctx.Done():
 			e.dropAll(signal, "canceled")
 			e.report(signal)
 			return
@@ -209,7 +208,7 @@ func (e *Exporter) worker(signal int) {
 	}
 }
 
-func (e *Exporter) deliverOne(signal int) bool {
+func (e *Exporter) deliverOne(ctx context.Context, signal int) bool {
 	e.mu.Lock()
 	if len(e.queues[signal].items) == 0 {
 		e.mu.Unlock()
@@ -221,7 +220,7 @@ func (e *Exporter) deliverOne(signal int) bool {
 	e.queues[signal].bytes -= len(current.body)
 	e.inflight += len(current.body)
 	e.mu.Unlock()
-	ok, reason := e.client.send(e.ctx, e.urls[signal], e.authPath, e.tenant, current.body)
+	ok, reason := e.client.send(ctx, e.urls[signal], e.authPath, e.tenant, current.body)
 	e.mu.Lock()
 	e.inflight -= len(current.body)
 	if ok {

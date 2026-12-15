@@ -387,3 +387,23 @@ func TestInventoryKeepsOnlyAddressesThatIdentifyAPod(t *testing.T) {
 		t.Errorf("got %+v", pods.Pods())
 	}
 }
+
+func TestInventoryCopiesPodsAndNestedSlices(t *testing.T) {
+	address := netip.MustParseAddr("10.0.0.1")
+	input := []inventory.Pod{{Name: "before", Addresses: []netip.Addr{address}, Containers: []inventory.Container{{Name: "app"}}}}
+	pods := &inventory.Inventory{}
+	pods.Set(input)
+	input[0].Name = "changed"
+	input[0].Addresses[0] = netip.MustParseAddr("10.0.0.2")
+	input[0].Containers[0].Name = "changed"
+	if got, ok := pods.ByAddress(address); !ok || got.Name != "before" || got.Containers[0].Name != "app" {
+		t.Fatalf("input mutation changed inventory: %+v, %v", got, ok)
+	}
+	result := pods.Pods()
+	result[0].Name = "changed"
+	result[0].Addresses[0] = netip.MustParseAddr("10.0.0.3")
+	result[0].Containers[0].Name = "changed"
+	if got, ok := pods.ByAddress(address); !ok || got.Name != "before" || got.Containers[0].Name != "app" {
+		t.Fatalf("result mutation changed inventory: %+v, %v", got, ok)
+	}
+}

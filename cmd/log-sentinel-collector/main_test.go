@@ -279,12 +279,24 @@ func TestRunEndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = answer.Body.Close()
-	if path := <-otlpPaths; answer.StatusCode != http.StatusOK || path != "/v1/traces" {
+	var path string
+	select {
+	case path = <-otlpPaths:
+	case <-time.After(time.Second):
+		t.Fatal("trace path was not recorded")
+	}
+	if answer.StatusCode != http.StatusOK || path != "/v1/traces" {
 		t.Errorf("trace: got %d, %s", answer.StatusCode, path)
 	}
 	cancel() // as SIGTERM does
-	if err := <-done; err != nil {
-		t.Errorf("a stopped collector returned %v", err)
+	var runErr error
+	select {
+	case runErr = <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("collector did not stop")
+	}
+	if runErr != nil {
+		t.Errorf("a stopped collector returned %v", runErr)
 	}
 }
 
@@ -330,7 +342,11 @@ func TestRunStandaloneEndToEnd(t *testing.T) {
 	destination := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		exports <- exported{path: r.URL.Path, body: body}
-		<-hang
+		select {
+		case <-hang:
+		case <-r.Context().Done():
+		case <-time.After(time.Second):
+		}
 	}))
 	defer destination.Close()
 	defer close(hang)

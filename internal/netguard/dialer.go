@@ -8,6 +8,7 @@ import (
 	"syscall"
 )
 
+// ErrAddress reports that a destination address is outside the export policy.
 var ErrAddress = errors.New("address refused")
 
 // Dialer checks the resolved address of each connection, preventing DNS from bypassing policy.

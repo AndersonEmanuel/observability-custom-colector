@@ -87,12 +87,19 @@ func TestReadResourcesStopsWithTheContext(t *testing.T) {
 	started := make(chan struct{}, 100)
 	client, _ := newTestClient(t, 100, func(_ http.ResponseWriter, r *http.Request) {
 		started <- struct{}{}
-		<-r.Context().Done()
+		select {
+		case <-r.Context().Done():
+		case <-time.After(5 * time.Second):
+		}
 	})
 	ctx, cancel := context.WithCancel(t.Context())
 	go func() {
-		<-started
-		cancel()
+		select {
+		case <-started:
+			cancel()
+		case <-time.After(5 * time.Second):
+			cancel()
+		}
 	}()
 	begin := time.Now()
 	if state, err := client.ReadResources(ctx, everyKind); err == nil || state != nil {

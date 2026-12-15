@@ -510,6 +510,8 @@ func (f fakeResources) ReadResources(ctx context.Context, _ []string) (*kube.Res
 		return read(ctx)
 	case <-ctx.Done():
 		return nil, ctx.Err()
+	case <-time.After(5 * time.Second):
+		return nil, context.DeadlineExceeded
 	}
 }
 
@@ -519,7 +521,11 @@ func TestAHangingReadDelaysNeitherTheCyclesNorTheShutdown(t *testing.T) {
 	reader := fakeResources{reads: make(chan func(context.Context) (*kube.Resources, error), 1)}
 	reader.reads <- func(ctx context.Context) (*kube.Resources, error) {
 		close(hanging)
-		<-ctx.Done()
+		select {
+		case <-ctx.Done():
+		case <-time.After(5 * time.Second):
+			return nil, context.DeadlineExceeded
+		}
 		return nil, ctx.Err()
 	}
 	loop.resources = NewResourceWatch("prod-a", nil, reader, slog.New(slog.DiscardHandler))
@@ -529,7 +535,11 @@ func TestAHangingReadDelaysNeitherTheCyclesNorTheShutdown(t *testing.T) {
 		loop.resources.Run(ctx, time.Hour)
 		close(done)
 	}()
-	<-hanging
+	select {
+	case <-hanging:
+	case <-time.After(time.Second):
+		t.Fatal("resource read did not start")
+	}
 	cycle(t, loop)
 	if len(transport.sent) != 1 {
 		t.Errorf("%d batches", len(transport.sent))

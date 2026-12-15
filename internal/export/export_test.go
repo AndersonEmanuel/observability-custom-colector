@@ -584,7 +584,13 @@ func TestExportCredentialRotation(t *testing.T) {
 			LogRecords: []otlp.LogRecord{{Body: otlp.Value{StringValue: "one"}}},
 		}},
 	}}})
-	if got := <-headers; got != "Bearer one" {
+	var got string
+	select {
+	case got = <-headers:
+	case <-time.After(time.Second):
+		t.Fatal("first authorization header was not recorded")
+	}
+	if got != "Bearer one" {
 		t.Fatal(got)
 	}
 	if err := os.WriteFile(path, []byte("Bearer two"), 0600); err != nil {
@@ -595,7 +601,12 @@ func TestExportCredentialRotation(t *testing.T) {
 			LogRecords: []otlp.LogRecord{{Body: otlp.Value{StringValue: "two"}}},
 		}},
 	}}})
-	if got := <-headers; got != "Bearer two" {
+	select {
+	case got = <-headers:
+	case <-time.After(time.Second):
+		t.Fatal("second authorization header was not recorded")
+	}
+	if got != "Bearer two" {
 		t.Fatal(got)
 	}
 	e.Close()
@@ -651,8 +662,8 @@ func TestExport401IsNotRetriedAndLogsStatus(t *testing.T) {
 	seen := make(chan struct{}, 1)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests.Add(1)
-		seen <- struct{}{}
 		w.WriteHeader(http.StatusUnauthorized)
+		seen <- struct{}{}
 	}))
 	defer server.Close()
 	var logs bytes.Buffer
@@ -661,17 +672,13 @@ func TestExport401IsNotRetriedAndLogsStatus(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.OfferLogs(otlp.LogsRequest{ResourceLogs: []otlp.ResourceLogs{{ScopeLogs: []otlp.ScopeLogs{{LogRecords: []otlp.LogRecord{{Body: otlp.Value{StringValue: "x"}}}}}}}})
-	defer e.Close()
 	select {
 	case <-seen:
 	case <-time.After(time.Second):
 		t.Fatal("request was not sent")
 	}
-	deadline := time.Now().Add(time.Second)
-	for logs.Len() == 0 && time.Now().Before(deadline) {
-		e.report(0)
-		time.Sleep(10 * time.Millisecond)
-	}
+	e.Close()
+	e.report(0)
 	if requests.Load() != 1 || !strings.Contains(logs.String(), "status 401") {
 		t.Fatalf("requests=%d logs=%q", requests.Load(), logs.String())
 	}

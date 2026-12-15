@@ -1,6 +1,7 @@
 package delivery
 
 import (
+	"bytes"
 	"compress/gzip"
 	"context"
 	"io"
@@ -252,5 +253,28 @@ func TestBufferIsFIFOAndDropsTheOldest(t *testing.T) {
 	buffer.Pop()
 	if buffer.size != 0 || buffer.Len() != 0 {
 		t.Errorf("size %d, %d batches after emptying", buffer.size, buffer.Len())
+	}
+}
+
+func TestBufferRefusesAnOversizedBatch(t *testing.T) {
+	buffer := NewBuffer(time.Minute)
+	if err := buffer.Append(make([]byte, maxStoredBatch+1)); err == nil {
+		t.Fatal("an oversized batch was accepted")
+	}
+}
+
+func TestBufferFrontRefusesAnOversizedCompressedBatch(t *testing.T) {
+	var compressed bytes.Buffer
+	writer := gzip.NewWriter(&compressed)
+	if _, err := writer.Write(make([]byte, maxStoredBatch+1)); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	buffer := NewBuffer(time.Minute)
+	buffer.items = []waiting{{data: compressed.Bytes()}}
+	if _, err := buffer.Front(); err == nil {
+		t.Fatal("an oversized compressed batch was accepted")
 	}
 }

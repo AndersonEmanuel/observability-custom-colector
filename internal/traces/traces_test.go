@@ -444,7 +444,11 @@ func TestRunServesAndStops(t *testing.T) {
 		t.Errorf("got %d %s", answer.StatusCode, body)
 	}
 	cancel()
-	<-done
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("trace server did not stop")
+	}
 }
 
 func FuzzProtobuf(f *testing.F) {
