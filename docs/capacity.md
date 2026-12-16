@@ -1,0 +1,70 @@
+# Capacity
+
+The benchmark is `BenchmarkCycleCapacity` in `internal/collector/capacity_test.go`. Run it from
+this module with:
+
+```bash
+go test ./internal/collector -run '^$' -bench . -benchmem -count 3
+```
+
+The benchmark uses a local fake Kubernetes reader with 100, 1,000 and 3,000 pods, two containers
+per pod, metrics enabled, and the same cycle builder and delivery buffer used by the collector.
+It does not measure a real API server or container-log streaming; log volume must therefore be
+added to the sizing estimate below. Heap metrics are `heap_inuse_bytes/op` and `heap_sys_bytes/op`.
+
+Measured on 2026-12-16 on Windows 11, Windows/amd64, Intel(R) Core(TM) i5-10300H CPU @ 2.50GHz,
+using `go1.23.2` (`go version`):
+
+| Pods | ns/op | B/op | allocs/op | peak heap in use | peak heap system |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 100 | 573,625 | 193,428 | 230 | 3,719,168 | 12,386,304 |
+| 1,000 | 6,905,597 | 2,517,265 | 2,058 | 3,006,464 | 12,386,304 |
+| 3,000 | 20,086,888 | 8,788,728 | 6,080 | 7,446,528 | 20,774,912 |
+
+The values above are measured values, not estimates. The benchmark's custom heap metrics are
+sampled after each cycle and are not a process-wide maximum.
+
+## Series model
+
+For each container, metrics export creates these series when their source fields exist:
+
+- `container_memory_working_set_bytes{cluster,namespace,pod,container,node,service_name,workload,workload_type,image}`;
+- `container_cpu_usage_seconds_total` with the same labels;
+- `kube_pod_container_status_restarts_total{cluster,namespace,pod,container,service_name,workload,workload_type}`;
+- optional `kube_pod_container_resource_limits` and `kube_pod_container_resource_requests`, each with
+  `resource` and `unit` in addition to the common labels;
+- optional `kube_pod_container_status_last_terminated_reason` with `reason`;
+- five `kube_pod_status_phase{...,phase}` series per pod (`Pending`, `Running`, `Succeeded`,
+  `Failed`, `Unknown`), when a phase is known.
+
+Workload metrics add `kube_deployment_spec_replicas`, `kube_deployment_status_replicas_available`,
+`kube_statefulset_replicas`, or `kube_statefulset_status_replicas_ready`, with
+`namespace`, `cluster`, `service_name`, and the workload-kind label. Self metrics are additional
+bounded series; their names and labels are listed in `docs/README.md`.
+
+## API and log cost
+
+For `N` readable namespaces, one metrics-enabled cycle makes `N` paginated list walks for pods,
+ReplicaSets, Jobs, metrics-server pods, deployments, statefulsets and events: `7N` logical list
+requests before pagination. Metrics-disabled cycles omit the metrics-server walk, giving `6N`.
+Each list walk can make up to `ceil(items/pageSize)` requests, with a page size of 250. Logs add
+one bounded `pods/log` request per selected container that has new data, up to
+`COLLECTOR_LOGS_MAX_SIZE` per cycle. Kubernetes API latency and log bytes are estimates until a
+real cluster run is recorded.
+
+## Starting sizes
+
+These are conservative recommendations, not measurements. They assume two containers per pod,
+metrics on, no cluster resources, and modest log traffic. Increase CPU before memory when logs are
+enabled; the export queues and central buffer can retain data during an outage.
+
+| Pods | Memory request | Memory limit | Recommendation |
+| ---: | ---: | ---: | --- |
+| 100 | 64 MiB | 128 MiB | Default example is sufficient. |
+| 1,000 | 128 MiB | 256 MiB | Allow for two-container metric labels and API pages. |
+| 3,000 | 256 MiB | 512 MiB | Prefer a 1 CPU limit and watch queue gauges. |
+
+The collector's central buffer is bounded at 16 MiB compressed, and each export queue at 8 MiB.
+Set alerts on `log_sentinel_collector_queue_items` and confirm memory with container metrics.
+No numerical comparison with Grafana Alloy is known from this work; only the qualitative fact that
+this collector has explicit bounded queues and a Go process is established here.

@@ -2,7 +2,7 @@
 set -eu
 
 usage() {
-    printf '%s\n' "usage: $0 add|remove <collector-namespace> <namespace>..." >&2
+    printf '%s\n' "usage: $0 add|remove|labels <collector-namespace> <namespace>..." >&2
     exit 2
 }
 
@@ -19,12 +19,16 @@ valid_name() {
 action=$1
 collector_namespace=$2
 shift 2
-case "$action" in add|remove) ;; *) usage ;; esac
+case "$action" in add|remove|labels) ;; *) usage ;; esac
 valid_name "$collector_namespace" || { printf '%s\n' "invalid namespace" >&2; exit 2; }
 
+first_document=true
 for namespace in "$@"; do
     valid_name "$namespace" || { printf '%s\n' "invalid namespace" >&2; exit 2; }
     if [ "$action" = add ]; then
+        if [ "$first_document" = false ]; then
+            printf '%s\n' '---'
+        fi
         cat <<EOF
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -40,6 +44,8 @@ subjects:
     name: log-sentinel-collector
     namespace: $collector_namespace
 EOF
+        first_document=false
+    elif [ "$action" = labels ]; then
         printf '%s\n' "oc label namespace $namespace log-sentinel.io/traces=enabled --overwrite"
     else
         printf '%s\n' "oc delete rolebinding log-sentinel-collector -n $namespace"

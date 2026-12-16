@@ -234,7 +234,7 @@ func encodeSelfMetrics(samples []selfmetrics.Sample) []byte {
 		}
 		point := message(1, attributes, double(sample.Value))
 		data := message(5, point)
-		if sample.Name != "build_info" && sample.Name != "cycle_duration_seconds" && sample.Name != "queue_items" {
+		if !selfmetrics.IsGauge(sample.Name) {
 			data = message(7, point, varint(2, 2), varint(3, 1))
 		}
 		metrics = append(metrics, message(2, stringField(1, "log_sentinel_collector_"+sample.Name), data)...)

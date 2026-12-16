@@ -182,6 +182,15 @@ func (loop *Loop) Cycle(cycleContext context.Context) (Report, error) {
 	delivered, err := loop.flush(cycleContext)
 	if dropped := loop.buffer.TakeDropped(); dropped > 0 {
 		loop.log.Warn("telemetry dropped after the buffer limit", "batches", dropped)
+		if loop.selfMetrics != nil {
+			loop.selfMetrics.Add("items_dropped_total", uint64(dropped),
+				selfmetrics.Label{Name: "destination", Value: "central"},
+				selfmetrics.Label{Name: "reason", Value: "queue_full"})
+		}
+	}
+	if loop.selfMetrics != nil {
+		loop.selfMetrics.Set("queue_items", float64(loop.buffer.Len()),
+			selfmetrics.Label{Name: "destination", Value: "central"})
 	}
 	return Report{
 		Pods: len(state.Pods), Batches: len(batches), Delivered: delivered, Buffered: loop.buffer.Len(),

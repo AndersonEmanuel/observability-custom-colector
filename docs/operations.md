@@ -1,0 +1,49 @@
+# Operations runbook
+
+| Symptom | Log line or metric | Likely cause | Fix |
+| --- | --- | --- | --- |
+| Crash loop on startup | `configuration: ...` or `COLLECTOR_*` error | Unknown setting, bad URL, or missing file | Correct the named setting and mounted file; do not put a token in logs. |
+| Destination returns 401/403 | `telemetry delivery postponed` or export failure | Token, tenant, or central permission | Rotate the mounted authorization file and verify the destination tenant/RBAC. |
+| No answer | `delivery postponed` with timeout | Destination or NetworkPolicy unavailable | Check DNS, egress, endpoint health and retry without changing the queue limits. |
+| Queue full | `items_dropped_total{reason="queue_full"}` or queue gauge | Destination outage or too-small CPU limit | Restore the destination, then size memory for the bounded queues. |
+| Token rejected | `http_401`/`http_403` | Revoked or wrong-cluster credential | Replace the Secret; files are reread for HTTP requests. |
+| Traces 503 for a new pod | `unknown_sender` or receiver 503 | Pod is not in the last completed inventory | Wait one cycle, grant `view`, and check the trace namespace label. |
+| Metrics unavailable | `metrics=unavailable` | metrics-server unavailable or forbidden | Check metrics-server and RBAC; readiness can still succeed. |
+| Logs forbidden | `container logs` with `forbidden` | `pods/log` permission missing | Bind `view` in the monitored namespace. |
+| Readiness never true | `/readyz` is 503 | No successful cycle or trace receiver not serving | Check API 443/6443 routing, RBAC, and trace ports. |
+| API or probes blocked | NetworkPolicy denies 443 vs 6443 or health traffic | Cluster API/probe port mismatch | Permit the actual API server port (usually 6443) and health probe ingress. |
+
+The optional rule file is `deploy/openshift/alerts.yaml`; apply it separately because the base
+kustomization does not require the Prometheus Operator CRD. In plain Prometheus form the rules are:
+
+```promql
+sum by (signal, destination) (rate(log_sentinel_collector_items_dropped_total[10m])) > 0
+log_sentinel_collector_queue_items > 100
+time() - log_sentinel_collector_last_success_timestamp_seconds > 600
+rate(log_sentinel_collector_trace_spans_received_total{result="invalid"}[10m]) > 0 or rate(log_sentinel_collector_export_requests_total{result="failure"}[10m]) > 0
+up{job="log-sentinel-collector"} == 0
+increase(kube_pod_container_status_restarts_total{container="collector"}[15m]) > 2
+```
+
+There is no self metric for metrics-server availability. Use the `metrics=unavailable` log line;
+the rule file consequently has no false-positive `MetricsUnavailable` alert.
+
+## Lifecycle and GitOps
+
+Uninstall with `oc delete -k deploy/openshift`, then remove bindings with
+`scripts/namespaces.sh remove log-sentinel-collector shop payments | sh`. Roll back by restoring the
+previous image digest in `kustomization.yaml` and applying it again.
+
+For ArgoCD, commit the rendered namespace-script output to Git when GitOps owns RoleBindings. Use
+sync waves so namespace comes first, RBAC and namespace bindings second, and the Deployment third.
+There is no required `ignoreDifferences` entry; if an admission controller mutates resources,
+ignore only that known field and review it explicitly.
+
+In an air-gapped cluster, mirror the image with `oc image mirror` or `skopeo copy`, pin the mirror
+digest, and mount a private CA through `COLLECTOR_EXPORT_CA_FILE` (or the signal-specific setting
+when only one destination needs it). Confirm the setting name in `internal/config` before rollout.
+
+For several clusters in one Grafana, set a distinct `COLLECTOR_CLUSTER_NAME` per cluster. Use
+separate tenants when isolation is required, or a shared tenant with dashboards and queries
+filtered by the `cluster` label. Avoid duplicate series by never reusing a cluster name for two
+collectors.

@@ -70,6 +70,15 @@ func (exporter *Exporter) SetSelfMetrics(registry *selfmetrics.Registry) {
 	exporter.selfMetrics = registry
 }
 
+func (exporter *Exporter) setQueueMetric(signal int) {
+	if exporter.selfMetrics == nil {
+		return
+	}
+	exporter.selfMetrics.Set("queue_items", float64(len(exporter.queues[signal].items)),
+		selfmetrics.Label{Name: "destination", Value: "export"},
+		selfmetrics.Label{Name: "signal", Value: signalName(signal)})
+}
+
 // New validates credentials and starts workers for configured signals.
 func New(settings config.Export, log *slog.Logger) (*Exporter, error) {
 	if log == nil {
@@ -249,6 +258,7 @@ func (exporter *Exporter) offer(signal int, encode func() []byte, count int) {
 	}
 	exporter.queues[signal].items = append(exporter.queues[signal].items, item{body, count})
 	exporter.queues[signal].bytes += len(body)
+	exporter.setQueueMetric(signal)
 	select {
 	case exporter.notify[signal] <- struct{}{}:
 	default:
@@ -302,6 +312,7 @@ func (exporter *Exporter) deliverOne(requestContext context.Context, signal int)
 	exporter.queues[signal].items[0] = item{}
 	exporter.queues[signal].items = exporter.queues[signal].items[1:]
 	exporter.queues[signal].bytes -= len(current.body)
+	exporter.setQueueMetric(signal)
 	exporter.inflight += len(current.body)
 	exporter.mu.Unlock()
 	authorizationPath, tenant := exporter.credentials(signal)
@@ -338,6 +349,7 @@ func (exporter *Exporter) dropAll(signal int, reason string) {
 	}
 	exporter.queues[signal].items = nil
 	exporter.queues[signal].bytes = 0
+	exporter.setQueueMetric(signal)
 	exporter.queues[signal].reason = reason
 	exporter.mu.Unlock()
 }

@@ -11,6 +11,9 @@ docker build -t log-sentinel-collector:dev .
 
 See [docs/README.md](docs/README.md) for the detailed guide, security notes and operations.
 
+Operational material: [capacity](docs/capacity.md), [operations](docs/operations.md), and the
+optional [Prometheus rules](deploy/openshift/alerts.yaml).
+
 The public OpenShift starting point is `deploy/openshift/`; replace its `REPLACE_*` values before
 applying. `scripts/namespaces.sh` prints validated RoleBinding YAML and trace-label commands for
 namespace onboarding without contacting the cluster.

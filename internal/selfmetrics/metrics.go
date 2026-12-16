@@ -7,6 +7,7 @@ import (
 	"math"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -128,7 +129,7 @@ func (registry *Registry) Render(writer io.Writer) error {
 	for _, item := range items {
 		if item.Name != lastMetric {
 			kind := "counter"
-			if isGauge(item.Name) {
+			if IsGauge(item.Name) {
 				kind = "gauge"
 			}
 			if _, err := fmt.Fprintf(writer, "# TYPE %s%s %s\n", metricPrefix, item.Name, kind); err != nil {
@@ -171,12 +172,13 @@ func metricName(name string) string {
 	return name
 }
 
-func isGauge(name string) bool {
+// IsGauge reports whether a self metric is a last-value gauge.
+func IsGauge(name string) bool {
 	return name == "last_success_timestamp_seconds" || name == "queue_items" || name == "cycle_duration_seconds" || name == "build_info"
 }
 
 func seriesValue(name string, series *counter) float64 {
-	if isGauge(name) {
+	if IsGauge(name) {
 		return math.Float64frombits(series.value.Load())
 	}
 	return float64(series.value.Load())
@@ -191,9 +193,13 @@ func renderLabels(labels []Label) string {
 		if index > 0 {
 			result += ","
 		}
-		result += label.Name + "=\"" + label.Value + "\""
+		result += label.Name + "=\"" + escapeLabelValue(label.Value) + "\""
 	}
 	return result + "}"
+}
+
+func escapeLabelValue(value string) string {
+	return strings.NewReplacer("\\", "\\\\", "\"", "\\\"", "\n", "\\n").Replace(value)
 }
 
 func valid(name string, labels []Label) bool {

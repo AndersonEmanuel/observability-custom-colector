@@ -1,0 +1,42 @@
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: log-sentinel-collector
+  namespace: log-sentinel-collector
+  labels:
+    app.kubernetes.io/name: log-sentinel
+    app.kubernetes.io/component: collector
+spec:
+  groups:
+    - name: log-sentinel-collector
+      rules:
+        - alert: LogSentinelCollectorDropping
+          expr: sum by (signal, destination) (rate(log_sentinel_collector_items_dropped_total[10m])) > 0
+          for: 10m
+          labels: {severity: warning}
+          annotations: {summary: "The collector is dropping telemetry"}
+        - alert: LogSentinelCollectorQueueFull
+          expr: log_sentinel_collector_queue_items > 100
+          for: 10m
+          labels: {severity: warning}
+          annotations: {summary: "A collector queue has more than 100 pending batches"}
+        - alert: LogSentinelCollectorDestinationStale
+          expr: time() - log_sentinel_collector_last_success_timestamp_seconds > 600
+          for: 10m
+          labels: {severity: warning}
+          annotations: {summary: "A collector destination has not succeeded for 10 minutes"}
+        - alert: LogSentinelCollectorTraceRejections
+          expr: rate(log_sentinel_collector_trace_spans_received_total{result="invalid"}[10m]) > 0 or rate(log_sentinel_collector_export_requests_total{result="failure"}[10m]) > 0
+          for: 10m
+          labels: {severity: warning}
+          annotations: {summary: "The collector is rejecting traces or export requests"}
+        - alert: LogSentinelCollectorDown
+          expr: up{job="log-sentinel-collector"} == 0
+          for: 5m
+          labels: {severity: critical}
+          annotations: {summary: "The collector metrics endpoint is down"}
+        - alert: LogSentinelCollectorCrashLooping
+          expr: increase(kube_pod_container_status_restarts_total{container="collector"}[15m]) > 2
+          for: 5m
+          labels: {severity: critical}
+          annotations: {summary: "The collector container is restarting repeatedly"}

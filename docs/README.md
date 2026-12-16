@@ -1,5 +1,9 @@
 # log-sentinel-collector (Go)
 
+Capacity evidence is in [capacity.md](capacity.md), the operations runbook is in
+[operations.md](operations.md), and optional OpenShift Prometheus rules are in
+[deploy/openshift/alerts.yaml](../deploy/openshift/alerts.yaml).
+
 The collector runs once per monitored Kubernetes cluster. It reads pods, their owners, metrics and
 events through the Kubernetes HTTP API and sends them to Log Sentinel as `TelemetryBatch` v1, by
 REST or Kafka. Optionally it also sends the container logs of chosen namespaces and receives the
@@ -88,7 +92,7 @@ and Mimir gateway address before applying. Loki, Tempo and Mimir themselves were
 ## Running
 
 ```bash
-docker build -f deploy/docker/collector-go.Dockerfile -t log-sentinel-collector:dev .
+docker build -f Dockerfile -t log-sentinel-collector:dev .
 kubectl apply -k deploy/k8s/overlays/collector-example          # REST
 kubectl apply -k deploy/k8s/overlays/collector-example-kafka    # Kafka
 ```

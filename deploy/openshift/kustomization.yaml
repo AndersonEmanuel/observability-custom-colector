@@ -10,4 +10,4 @@ resources:
 images:
   - name: log-sentinel-collector
     newName: ghcr.io/REPLACE_OWNER/REPLACE_REPOSITORY
-    newTag: REPLACE_TAG
+    digest: REPLACE_DIGEST

@@ -19,6 +19,7 @@ import (
 	"andersonemanuel/log-sentinel-collector/internal/inventory"
 	"andersonemanuel/log-sentinel-collector/internal/kube"
 	"andersonemanuel/log-sentinel-collector/internal/otlp"
+	"andersonemanuel/log-sentinel-collector/internal/selfmetrics"
 	"andersonemanuel/log-sentinel-collector/internal/telemetry"
 )
 
@@ -52,11 +53,12 @@ func parse[T any](t *testing.T, raw string) T {
 }
 
 type fakeReader struct {
-	pods      []kube.Pod
-	events    []kube.Event
-	noMetrics bool
-	forbidden []string
-	err       error
+	pods          []kube.Pod
+	capacityUsage map[kube.ContainerKey]kube.Usage
+	events        []kube.Event
+	noMetrics     bool
+	forbidden     []string
+	err           error
 }
 
 func (reader *fakeReader) Read(context.Context) (kube.Snapshot, error) {
@@ -73,6 +75,9 @@ func (reader *fakeReader) Read(context.Context) (kube.Snapshot, error) {
 		state.MetricsIn = map[string]bool{"shop": true}
 		state.Usage = map[kube.ContainerKey]kube.Usage{
 			{Namespace: "shop", Pod: "pay-1", Container: "app"}: {MemoryBytes: 32 << 20, CPUMillicores: 5.5},
+		}
+		if reader.capacityUsage != nil {
+			state.Usage = reader.capacityUsage
 		}
 	}
 	return state, nil
@@ -227,6 +232,23 @@ func TestCycleReportsTheDeploymentAndEachEventOnce(t *testing.T) {
 	if len(transport.sent[1].Events) != 0 || len(transport.sent[2].Events) != 1 {
 		t.Error("an event must be sent once per change")
 	}
+}
+
+func TestCycleReportsCentralQueueGauge(t *testing.T) {
+	reader := &fakeReader{pods: []kube.Pod{parse[kube.Pod](t, podJSON)}}
+	loop, _, _ := newTestLoop(t, reader)
+	registry := selfmetrics.New("test")
+	loop.SetSelfMetrics(registry)
+	cycle(t, loop)
+	for _, sample := range registry.Samples() {
+		if sample.Name == "queue_items" && len(sample.Labels) == 1 && sample.Labels[0].Value == "central" {
+			if sample.Value != 0 {
+				t.Fatalf("central queue=%v", sample.Value)
+			}
+			return
+		}
+	}
+	t.Fatal("central queue gauge was not recorded")
 }
 
 func TestWithoutMetricsServerNoSampleIsSent(t *testing.T) {
