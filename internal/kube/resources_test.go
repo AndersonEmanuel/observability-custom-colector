@@ -58,16 +58,16 @@ func TestServicesAreReadForAnIngressWithoutBeingReported(t *testing.T) {
 
 func TestOneFailureLeavesOutOnlyThatKindAndNamespace(t *testing.T) {
 	ok := answerByPath()
-	client, _ := newTestClient(t, 100, func(w http.ResponseWriter, r *http.Request) {
+	client, _ := newTestClient(t, 100, func(writer http.ResponseWriter, request *http.Request) {
 		switch {
-		case strings.HasSuffix(r.URL.Path, "/shop/cronjobs"):
-			http.Error(w, "SENTINEL", http.StatusForbidden)
-		case strings.HasSuffix(r.URL.Path, "/pay/endpointslices"):
-			http.Error(w, "SENTINEL", http.StatusInternalServerError)
-		case strings.HasSuffix(r.URL.Path, "/routes"):
-			http.Error(w, "SENTINEL", http.StatusNotFound) // not OpenShift
+		case strings.HasSuffix(request.URL.Path, "/shop/cronjobs"):
+			http.Error(writer, "SENTINEL", http.StatusForbidden)
+		case strings.HasSuffix(request.URL.Path, "/pay/endpointslices"):
+			http.Error(writer, "SENTINEL", http.StatusInternalServerError)
+		case strings.HasSuffix(request.URL.Path, "/routes"):
+			http.Error(writer, "SENTINEL", http.StatusNotFound) // not OpenShift
 		default:
-			ok(w, r)
+			ok(writer, request)
 		}
 	})
 	state := readResources(t, client, everyKind...)
@@ -85,14 +85,14 @@ func TestOneFailureLeavesOutOnlyThatKindAndNamespace(t *testing.T) {
 
 func TestReadResourcesStopsWithTheContext(t *testing.T) {
 	started := make(chan struct{}, 100)
-	client, _ := newTestClient(t, 100, func(_ http.ResponseWriter, r *http.Request) {
+	client, _ := newTestClient(t, 100, func(_ http.ResponseWriter, request *http.Request) {
 		started <- struct{}{}
 		select {
-		case <-r.Context().Done():
+		case <-request.Context().Done():
 		case <-time.After(5 * time.Second):
 		}
 	})
-	ctx, cancel := context.WithCancel(t.Context())
+	cycleContext, cancel := context.WithCancel(t.Context())
 	go func() {
 		select {
 		case <-started:
@@ -102,7 +102,7 @@ func TestReadResourcesStopsWithTheContext(t *testing.T) {
 		}
 	}()
 	begin := time.Now()
-	if state, err := client.ReadResources(ctx, everyKind); err == nil || state != nil {
+	if state, err := client.ReadResources(cycleContext, everyKind); err == nil || state != nil {
 		t.Errorf("an interrupted read gave %v, %v", state, err)
 	}
 	if time.Since(begin) > 5*time.Second {
@@ -111,12 +111,12 @@ func TestReadResourcesStopsWithTheContext(t *testing.T) {
 }
 
 func TestSecurityHostileResourcesAreSkippedAndCapped(t *testing.T) {
-	client, _ := newTestClient(t, 3, func(w http.ResponseWriter, r *http.Request) {
-		if strings.Contains(r.URL.Path, "/pay/") {
-			_, _ = fmt.Fprint(w, `{"items":[]}`)
+	client, _ := newTestClient(t, 3, func(writer http.ResponseWriter, request *http.Request) {
+		if strings.Contains(request.URL.Path, "/pay/") {
+			_, _ = fmt.Fprint(writer, `{"items":[]}`)
 			return
 		}
-		_, _ = fmt.Fprint(w, `{"items":[
+		_, _ = fmt.Fprint(writer, `{"items":[
 			{"metadata":{"name":"<script>","namespace":"shop"}},
 			{"metadata":{"name":"stolen","namespace":"other"}},
 			{"metadata":{"name":"bad","namespace":"shop"},"spec":"text"},
@@ -135,12 +135,12 @@ func TestSecurityHostileResourcesAreSkippedAndCapped(t *testing.T) {
 }
 
 func TestReadyEndpointsCountByNamespace(t *testing.T) {
-	client, _ := newTestClient(t, 100, func(w http.ResponseWriter, r *http.Request) {
-		if !strings.HasSuffix(r.URL.Path, "/shop/endpointslices") {
-			_, _ = fmt.Fprint(w, `{"items":[]}`)
+	client, _ := newTestClient(t, 100, func(writer http.ResponseWriter, request *http.Request) {
+		if !strings.HasSuffix(request.URL.Path, "/shop/endpointslices") {
+			_, _ = fmt.Fprint(writer, `{"items":[]}`)
 			return
 		}
-		_, _ = fmt.Fprint(w, `{"items":[{"metadata":{"name":"api-1","namespace":"shop",
+		_, _ = fmt.Fprint(writer, `{"items":[{"metadata":{"name":"api-1","namespace":"shop",
 			"labels":{"kubernetes.io/service-name":"api"}},
 			"endpoints":[{"conditions":{"ready":true}},{"conditions":{}},{"conditions":{"ready":false}}]}]}`)
 	})
@@ -155,12 +155,12 @@ func TestReadyEndpointsCountByNamespace(t *testing.T) {
 
 // answerShop gives items to the namespace shop and nothing to the others.
 func answerShop(items string) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		if !strings.Contains(r.URL.Path, "/shop/") {
-			_, _ = fmt.Fprint(w, `{"items":[]}`)
+	return func(writer http.ResponseWriter, request *http.Request) {
+		if !strings.Contains(request.URL.Path, "/shop/") {
+			_, _ = fmt.Fprint(writer, `{"items":[]}`)
 			return
 		}
-		_, _ = fmt.Fprintf(w, `{"items":[%s]}`, items)
+		_, _ = fmt.Fprintf(writer, `{"items":[%s]}`, items)
 	}
 }
 

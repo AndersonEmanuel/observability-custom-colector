@@ -36,13 +36,13 @@ type rawSpan struct {
 }
 
 // exception keeps the type and the message of a recorded exception, not its stack trace.
-func (s *rawSpan) exception(event string, attributes map[string]string) {
+func (span *rawSpan) exception(event string, attributes map[string]string) {
 	if event != "exception" {
 		return
 	}
 	for _, key := range []string{"exception.type", "exception.message"} {
 		if value := attributes[key]; value != "" {
-			s.attributes[key] = value
+			span.attributes[key] = value
 		}
 	}
 }
@@ -61,51 +61,51 @@ type collected struct {
 
 // group starts the spans of one resource. Only the service name and version are kept from it: where
 // the pod runs is never taken from the sender.
-func (c *collected) group(resource map[string]string) *group {
+func (collectedSpans *collected) group(resource map[string]string) *group {
 	name := cleanText(resource["service.name"], maxName)
 	if name == "" || name == "unknown_service" || strings.HasPrefix(name, "unknown_service:") {
 		name = ""
 	}
 	version := cleanText(resource["service.version"], 64)
-	for _, known := range c.groups {
-		if known.service == name && known.version == version || len(c.groups) >= maxGroups {
+	for _, known := range collectedSpans.groups {
+		if known.service == name && known.version == version || len(collectedSpans.groups) >= maxGroups {
 			return known
 		}
 	}
 	result := &group{service: name, version: version}
-	c.groups = append(c.groups, result)
+	collectedSpans.groups = append(collectedSpans.groups, result)
 	return result
 }
 
-func (c *collected) add(to *group, raw rawSpan) error {
-	if c.spans >= maxSpans {
+func (collectedSpans *collected) add(group *group, rawSpan rawSpan) error {
+	if collectedSpans.spans >= maxSpans {
 		return errTooManySpans
 	}
-	if !validID(raw.traceID, 16) || !validID(raw.spanID, 8) || raw.start == 0 || raw.end < raw.start {
-		c.invalid++
+	if !validID(rawSpan.traceID, 16) || !validID(rawSpan.spanID, 8) || rawSpan.start == 0 || rawSpan.end < rawSpan.start {
+		collectedSpans.invalid++
 		return nil
 	}
 	parent := ""
-	if validID(raw.parentID, 8) {
-		parent = strings.ToLower(raw.parentID)
+	if validID(rawSpan.parentID, 8) {
+		parent = strings.ToLower(rawSpan.parentID)
 	}
-	name := cleanText(withoutQuery(raw.name), maxName)
+	name := cleanText(withoutQuery(rawSpan.name), maxName)
 	if name == "" {
 		name = "unnamed"
 	}
-	kind, status := raw.kind, raw.status
+	kind, status := rawSpan.kind, rawSpan.status
 	if kind < 0 || kind > 5 {
 		kind = 0
 	}
 	if status < 0 || status > 2 {
 		status = 0
 	}
-	c.spans++
-	to.spans = append(to.spans, otlp.Span{
-		TraceID: strings.ToLower(raw.traceID), SpanID: strings.ToLower(raw.spanID), ParentSpanID: parent,
-		Name: name, Kind: kind, StartTimeUnixNano: raw.start, EndTimeUnixNano: raw.end,
-		Attributes: cleanAttributes(raw.attributes),
-		Status:     otlp.Status{Code: status, Message: cleanText(raw.statusMessage, maxValue)},
+	collectedSpans.spans++
+	group.spans = append(group.spans, otlp.Span{
+		TraceID: strings.ToLower(rawSpan.traceID), SpanID: strings.ToLower(rawSpan.spanID), ParentSpanID: parent,
+		Name: name, Kind: kind, StartTimeUnixNano: rawSpan.start, EndTimeUnixNano: rawSpan.end,
+		Attributes: cleanAttributes(rawSpan.attributes),
+		Status:     otlp.Status{Code: status, Message: cleanText(rawSpan.statusMessage, maxValue)},
 	})
 	return nil
 }
@@ -116,7 +116,7 @@ func validID(value string, size int) bool {
 		return false
 	}
 	raw, err := hex.DecodeString(value)
-	return err == nil && slices.ContainsFunc(raw, func(b byte) bool { return b != 0 })
+	return err == nil && slices.ContainsFunc(raw, func(byteValue byte) bool { return byteValue != 0 })
 }
 
 var attributeKey = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,128}$`)

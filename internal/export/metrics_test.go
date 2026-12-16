@@ -179,11 +179,11 @@ func TestCPUStateHoldsOnlyTheLastCycle(t *testing.T) {
 }
 
 func TestDroppedMetricsKeepTheCPUTime(t *testing.T) {
-	e := &Exporter{urls: [3]string{2: "http://127.0.0.1:1"}}
+	exporter := &Exporter{urls: [3]string{2: "http://127.0.0.1:1"}}
 	for i := range 3 {
-		e.OfferMetrics([]telemetry.MetricSample{usage("app", time.Duration(i)*time.Minute, 500, 0)})
+		exporter.OfferMetrics([]telemetry.MetricSample{usage("app", time.Duration(i)*time.Minute, 500, 0)})
 	}
-	for _, total := range e.cpu.totals {
+	for _, total := range exporter.cpu.totals {
 		if total.seconds != 60 {
 			t.Fatalf("%v seconds", total.seconds)
 		}

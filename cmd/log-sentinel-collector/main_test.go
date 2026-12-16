@@ -168,17 +168,17 @@ func testMetricPointAttributes(data []byte) ([]map[string]string, error) {
 				if err != nil {
 					return nil, err
 				}
-				var pointAttrs []testWireField
+				var pointAttributes []testWireField
 				for _, field := range pointFields {
 					if field.number == 7 {
-						pointAttrs = append(pointAttrs, field)
+						pointAttributes = append(pointAttributes, field)
 					}
 				}
-				attrs, err := testAttributeFields(pointAttrs, 7)
+				attributes, err := testAttributeFields(pointAttributes, 7)
 				if err != nil {
 					return nil, err
 				}
-				result = append(result, attrs)
+				result = append(result, attributes)
 			}
 		}
 	}
@@ -245,16 +245,16 @@ func TestRunEndToEnd(t *testing.T) {
 	defer central.Close()
 
 	dir := t.TempDir()
-	token, ca := filepath.Join(dir, "token"), filepath.Join(dir, "ca.crt")
+	token, certificateAuthority := filepath.Join(dir, "token"), filepath.Join(dir, "ca.crt")
 	certificate := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: kubernetes.Certificate().Raw})
-	for path, content := range map[string][]byte{token: []byte("t"), ca: certificate} {
+	for path, content := range map[string][]byte{token: []byte("t"), certificateAuthority: certificate} {
 		if err := os.WriteFile(path, content, 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
 	for name, value := range map[string]string{
 		"COLLECTOR_CLUSTER_NAME": "prod-a", "COLLECTOR_KUBERNETES_NAMESPACES": "shop",
-		"COLLECTOR_KUBERNETES_URL": kubernetes.URL, "COLLECTOR_KUBERNETES_TOKEN_FILE": token, "COLLECTOR_KUBERNETES_CA_FILE": ca,
+		"COLLECTOR_KUBERNETES_URL": kubernetes.URL, "COLLECTOR_KUBERNETES_TOKEN_FILE": token, "COLLECTOR_KUBERNETES_CA_FILE": certificateAuthority,
 		"COLLECTOR_CENTRAL_URL": central.URL, "COLLECTOR_CENTRAL_TOKEN_FILE": token,
 		"COLLECTOR_CENTRAL_OTLP_URL": central.URL, "COLLECTOR_LOGS_ENABLED": "true", "COLLECTOR_LOGS_NAMESPACES": "shop",
 		"COLLECTOR_TRACES_ENABLED": "true", "COLLECTOR_TRACES_NAMESPACES": "shop", "COLLECTOR_TRACES_PORT": port,
@@ -339,12 +339,12 @@ func TestRunStandaloneEndToEnd(t *testing.T) {
 		body []byte
 	}
 	exports := make(chan exported, 20)
-	destination := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		body, _ := io.ReadAll(r.Body)
-		exports <- exported{path: r.URL.Path, body: body}
+	destination := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, request *http.Request) {
+		body, _ := io.ReadAll(request.Body)
+		exports <- exported{path: request.URL.Path, body: body}
 		select {
 		case <-hang:
-		case <-r.Context().Done():
+		case <-request.Context().Done():
 		case <-time.After(time.Second):
 		}
 	}))
@@ -352,9 +352,9 @@ func TestRunStandaloneEndToEnd(t *testing.T) {
 	defer close(hang)
 	port := freePort(t)
 	dir := t.TempDir()
-	token, ca := filepath.Join(dir, "token"), filepath.Join(dir, "ca.crt")
+	token, certificateAuthority := filepath.Join(dir, "token"), filepath.Join(dir, "ca.crt")
 	certificate := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: kubernetes.Certificate().Raw})
-	for path, content := range map[string][]byte{token: []byte("t"), ca: certificate} {
+	for path, content := range map[string][]byte{token: []byte("t"), certificateAuthority: certificate} {
 		if err := os.WriteFile(path, content, 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -362,7 +362,7 @@ func TestRunStandaloneEndToEnd(t *testing.T) {
 	for name, value := range map[string]string{
 		"COLLECTOR_CLUSTER_NAME": "prod-a", "COLLECTOR_KUBERNETES_NAMESPACES": "shop",
 		"COLLECTOR_KUBERNETES_URL": kubernetes.URL, "COLLECTOR_KUBERNETES_TOKEN_FILE": token,
-		"COLLECTOR_KUBERNETES_CA_FILE": ca, "COLLECTOR_LOGS_ENABLED": "true",
+		"COLLECTOR_KUBERNETES_CA_FILE": certificateAuthority, "COLLECTOR_LOGS_ENABLED": "true",
 		"COLLECTOR_TRACES_ENABLED": "true", "COLLECTOR_TRACES_PORT": port,
 		"COLLECTOR_LOGS_EXPORT_URL":    destination.URL + "/v1/logs",
 		"COLLECTOR_TRACES_EXPORT_URL":  destination.URL + "/v1/traces",

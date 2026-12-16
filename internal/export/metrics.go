@@ -29,13 +29,13 @@ type cpuTotal struct {
 type cpuCounter struct{ totals map[cpuKey]cpuTotal }
 
 // update returns the total of each sample, in the same order.
-func (c *cpuCounter) update(samples []telemetry.MetricSample) []cpuTotal {
+func (counter *cpuCounter) update(samples []telemetry.MetricSample) []cpuTotal {
 	next := make(map[cpuKey]cpuTotal, len(samples))
 	result := make([]cpuTotal, len(samples))
 	for i, sample := range samples {
 		key := cpuKey{sample.Identity, sample.Container}
 		total := cpuTotal{start: sample.Timestamp, at: sample.Timestamp, restarts: sample.Restarts}
-		last, known := c.totals[key]
+		last, known := counter.totals[key]
 		elapsed := sample.Timestamp.Sub(last.at)
 		if known && last.restarts == sample.Restarts && elapsed <= maxCPUGap {
 			total.start, total.seconds = last.start, last.seconds
@@ -48,7 +48,7 @@ func (c *cpuCounter) update(samples []telemetry.MetricSample) []cpuTotal {
 		}
 		next[key], result[i] = total, total
 	}
-	c.totals = next
+	counter.totals = next
 	return result
 }
 
@@ -75,8 +75,8 @@ type podMetrics struct {
 	points           [len(metricKinds)][]byte
 }
 
-func (p *podMetrics) add(kind int, fields ...[]byte) {
-	p.points[kind] = append(p.points[kind], message(1, fields...)...)
+func (metrics *podMetrics) add(kind int, fields ...[]byte) {
+	metrics.points[kind] = append(metrics.points[kind], message(1, fields...)...)
 }
 
 // encodeMetrics writes one resource for each pod. cpu holds the total of each sample.

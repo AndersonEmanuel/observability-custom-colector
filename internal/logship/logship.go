@@ -33,7 +33,7 @@ type Source interface {
 	Logs(context.Context, kube.LogRequest) (io.ReadCloser, error)
 }
 
-type key struct{ uid, container string }
+type key struct{ uniqueIdentifier, container string }
 
 type position struct {
 	last     time.Time
@@ -83,7 +83,7 @@ type Report struct {
 	Postponed bool
 }
 
-// Run reads the logs every interval until ctx is done.
+// Run reads the logs every interval until cycleContext is done.
 func (shipper *Shipper) Run(cycleContext context.Context, interval time.Duration) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
@@ -135,7 +135,7 @@ type batch struct {
 	records   int
 }
 
-// Cycle reads each container once, within the byte budget and the deadline of ctx.
+// Cycle reads each container once, within the byte budget and the deadline of cycleContext.
 func (shipper *Shipper) Cycle(cycleContext context.Context) Report {
 	var report Report
 	now := shipper.now()
@@ -186,8 +186,8 @@ func (shipper *Shipper) forget(targets []target) {
 
 // read adds the new lines of one container to the batch, with the position they lead to.
 func (shipper *Shipper) read(cycleContext context.Context, item target, now time.Time, pending *batch, report *Report) {
-	id := key{item.pod.UID, item.container.Name}
-	at, known := shipper.positions[id]
+	positionKey := key{item.pod.UID, item.container.Name}
+	at, known := shipper.positions[positionKey]
 	if !known { // the history from before the collector is not sent
 		at = position{last: shipper.started.Add(-time.Minute), restarts: item.container.Restarts}
 	}
@@ -222,7 +222,7 @@ func (shipper *Shipper) read(cycleContext context.Context, item target, now time
 		}
 		at.restarts = item.container.Restarts
 	}
-	pending.positions[id] = at
+	pending.positions[positionKey] = at
 	if len(records) == 0 {
 		return
 	}
@@ -290,8 +290,8 @@ func (shipper *Shipper) flush(cycleContext context.Context, pending *batch) bool
 			}
 		}
 	}
-	for id, at := range pending.positions {
-		shipper.positions[id] = at
+	for positionKey, at := range pending.positions {
+		shipper.positions[positionKey] = at
 	}
 	*pending = batch{positions: map[key]position{}}
 	return true

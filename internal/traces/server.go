@@ -75,43 +75,43 @@ func Listen(
 // Address is where the server listens.
 func (server *Server) Address() string { return server.listener.Addr().String() }
 
-// Run serves until ctx is done.
-func (serverReceiver *Server) Run(shutdownContext context.Context) {
-	server := &http.Server{
-		Handler:           serverReceiver,
+// Run serves until shutdownContext is done.
+func (server *Server) Run(shutdownContext context.Context) {
+	httpServer := &http.Server{
+		Handler:           server,
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
 		WriteTimeout:      30 * time.Second,
 		IdleTimeout:       time.Minute,
 		MaxHeaderBytes:    16 << 10,
 		ErrorLog:          slog.NewLogLogger(slog.DiscardHandler, slog.LevelError), // it prints addresses
-		ConnState:         serverReceiver.limitConnections,
+		ConnState:         server.limitConnections,
 	}
-	go serverReceiver.report(shutdownContext)
+	go server.report(shutdownContext)
 	go func() {
 		<-shutdownContext.Done()
 		closing, cancel := context.WithTimeout(context.WithoutCancel(shutdownContext), 5*time.Second)
 		defer cancel()
-		_ = server.Shutdown(closing)
+		_ = httpServer.Shutdown(closing)
 	}()
-	if err := server.Serve(serverReceiver.listener); !errors.Is(err, http.ErrServerClosed) {
-		serverReceiver.log.Error("the trace receiver stopped")
+	if err := httpServer.Serve(server.listener); !errors.Is(err, http.ErrServerClosed) {
+		server.log.Error("the trace receiver stopped")
 	}
 }
 
-func (serverReceiver *Server) limitConnections(connection net.Conn, state http.ConnState) {
+func (server *Server) limitConnections(connection net.Conn, state http.ConnState) {
 	switch state {
 	case http.StateNew:
-		if serverReceiver.open.Add(1) > maxConnections {
+		if server.open.Add(1) > maxConnections {
 			_ = connection.Close()
 		}
 	case http.StateClosed, http.StateHijacked:
-		serverReceiver.open.Add(-1)
+		server.open.Add(-1)
 	}
 }
 
 // report logs what was received every minute. Only counts: never names or addresses.
-func (serverReceiver *Server) report(shutdownContext context.Context) {
+func (server *Server) report(shutdownContext context.Context) {
 	ticker := time.NewTicker(reportEvery)
 	defer ticker.Stop()
 	for {
@@ -119,15 +119,15 @@ func (serverReceiver *Server) report(shutdownContext context.Context) {
 		case <-shutdownContext.Done():
 			return
 		case <-ticker.C:
-			serverReceiver.log.Info("traces", "spans", serverReceiver.forwarded.Swap(0), "invalid_spans", serverReceiver.invalid.Swap(0),
-				"unknown_sender", serverReceiver.unknown.Swap(0), "namespace_not_allowed", serverReceiver.notAllowed.Swap(0),
-				"malformed", serverReceiver.malformed.Swap(0), "postponed", serverReceiver.postponed.Swap(0))
+			server.log.Info("traces", "spans", server.forwarded.Swap(0), "invalid_spans", server.invalid.Swap(0),
+				"unknown_sender", server.unknown.Swap(0), "namespace_not_allowed", server.notAllowed.Swap(0),
+				"malformed", server.malformed.Swap(0), "postponed", server.postponed.Swap(0))
 		}
 	}
 }
 
 // ServeHTTP implements the OTLP/HTTP trace export.
-func (serverReceiver *Server) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
+func (server *Server) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 	writer.Header().Set("X-Content-Type-Options", "nosniff")
 	if request.URL.Path != otlp.TracesPath {
 		writer.WriteHeader(http.StatusNotFound)
@@ -138,58 +138,58 @@ func (serverReceiver *Server) ServeHTTP(writer http.ResponseWriter, request *htt
 		writer.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
-	pod, known := serverReceiver.sender(request.RemoteAddr)
+	pod, known := server.sender(request.RemoteAddr)
 	if !known { // a new pod is known after the next cycle, so the sender may try again
-		serverReceiver.unknown.Add(1)
+		server.unknown.Add(1)
 		unavailable(writer)
 		return
 	}
-	if !slices.Contains(serverReceiver.namespaces, pod.Namespace) {
-		serverReceiver.notAllowed.Add(1)
+	if !slices.Contains(server.namespaces, pod.Namespace) {
+		server.notAllowed.Add(1)
 		writer.WriteHeader(http.StatusForbidden)
 		return
 	}
 	select {
-	case serverReceiver.slots <- struct{}{}:
-		defer func() { <-serverReceiver.slots }()
+	case server.slots <- struct{}{}:
+		defer func() { <-server.slots }()
 	default:
-		serverReceiver.postponed.Add(1)
+		server.postponed.Add(1)
 		unavailable(writer)
 		return
 	}
 	media, _, _ := mime.ParseMediaType(request.Header.Get("Content-Type"))
 	spans, status := decode(writer, request, media)
 	if status != 0 {
-		serverReceiver.malformed.Add(1)
+		server.malformed.Add(1)
 		writer.WriteHeader(status)
 		return
 	}
-	serverReceiver.invalid.Add(int64(spans.invalid))
-	if spans.spans > 0 && !serverReceiver.forward(request.Context(), writer, pod, spans) {
+	server.invalid.Add(int64(spans.invalid))
+	if spans.spans > 0 && !server.forward(request.Context(), writer, pod, spans) {
 		return
 	}
-	serverReceiver.forwarded.Add(int64(spans.spans))
+	server.forwarded.Add(int64(spans.spans))
 	writer.Header().Set("Content-Type", media)
 	if media == "application/json" {
 		_, _ = writer.Write([]byte("{}"))
 	} // an empty body is a valid protobuf response
 }
 
-func (s *Server) sender(remote string) (inventory.Pod, bool) {
+func (server *Server) sender(remote string) (inventory.Pod, bool) {
 	address, err := netip.ParseAddrPort(remote)
 	if err != nil {
 		return inventory.Pod{}, false
 	}
-	return s.pods.ByAddress(address.Addr().WithZone(""))
+	return server.pods.ByAddress(address.Addr().WithZone(""))
 }
 
-func unavailable(w http.ResponseWriter) {
-	w.Header().Set("Retry-After", retryAfter)
-	w.WriteHeader(http.StatusServiceUnavailable)
+func unavailable(writer http.ResponseWriter) {
+	writer.Header().Set("Retry-After", retryAfter)
+	writer.WriteHeader(http.StatusServiceUnavailable)
 }
 
 // decode reads the request within the limits. A status other than 0 refuses it.
-func decode(w http.ResponseWriter, r *http.Request, media string) (*collected, int) {
+func decode(writer http.ResponseWriter, request *http.Request, media string) (*collected, int) {
 	var read func([]byte, *collected) error
 	switch media {
 	case "application/x-protobuf":
@@ -199,8 +199,8 @@ func decode(w http.ResponseWriter, r *http.Request, media string) (*collected, i
 	default:
 		return nil, http.StatusUnsupportedMediaType
 	}
-	var body io.Reader = http.MaxBytesReader(w, r.Body, maxBody)
-	switch r.Header.Get("Content-Encoding") {
+	var body io.Reader = http.MaxBytesReader(writer, request.Body, maxBody)
+	switch request.Header.Get("Content-Encoding") {
 	case "", "identity":
 	case "gzip":
 		reader, err := gzip.NewReader(body)
@@ -229,7 +229,7 @@ func decode(w http.ResponseWriter, r *http.Request, media string) (*collected, i
 }
 
 // forward sends the spans with the identity of the pod. When it returns false the answer is written.
-func (serverReceiver *Server) forward(requestContext context.Context, writer http.ResponseWriter, pod inventory.Pod, spans *collected) bool {
+func (server *Server) forward(requestContext context.Context, writer http.ResponseWriter, pod inventory.Pod, spans *collected) bool {
 	request := otlp.TracesRequest{}
 	for _, group := range spans.groups {
 		if len(group.spans) == 0 {
@@ -239,7 +239,7 @@ func (serverReceiver *Server) forward(requestContext context.Context, writer htt
 		if serviceName == "" {
 			serviceName = pod.Workload
 		}
-		attributes := otlp.ResourceAttributes(serverReceiver.cluster, pod, serviceName, "")
+		attributes := otlp.ResourceAttributes(server.cluster, pod, serviceName, "")
 		if group.version != "" {
 			attributes = append(attributes, otlp.String("service.version", group.version))
 		}
@@ -255,18 +255,18 @@ func (serverReceiver *Server) forward(requestContext context.Context, writer htt
 	}
 	requestContext, cancel := context.WithTimeout(requestContext, forwardTimeout)
 	defer cancel()
-	if serverReceiver.exporter != nil {
-		serverReceiver.exporter.OfferTraces(request)
+	if server.exporter != nil {
+		server.exporter.OfferTraces(request)
 	}
-	result, reason := serverReceiver.transport.Send(requestContext, body)
+	result, reason := server.transport.Send(requestContext, body)
 	switch result {
 	case delivery.Delivered:
 		return true
 	case delivery.Rejected:
-		serverReceiver.log.Warn("traces rejected by the central instance", "reason", reason)
+		server.log.Warn("traces rejected by the central instance", "reason", reason)
 		writer.WriteHeader(http.StatusBadRequest)
 	default:
-		serverReceiver.postponed.Add(1)
+		server.postponed.Add(1)
 		unavailable(writer)
 	}
 	return false

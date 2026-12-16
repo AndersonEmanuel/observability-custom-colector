@@ -34,18 +34,18 @@ func secretFile(t *testing.T, content string) string {
 func newTestREST(t *testing.T, retryAfter string, statuses ...int) (*REST, *[]time.Duration, *int) {
 	t.Helper()
 	requests, delays := 0, []time.Duration{}
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		body, _ := io.ReadAll(r.Body)
-		if r.URL.Path != intakePath || r.Header.Get("Authorization") != "Bearer token" || string(body) != "{}" {
-			t.Errorf("unexpected request: %s %s", r.URL.Path, body)
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		body, _ := io.ReadAll(request.Body)
+		if request.URL.Path != intakePath || request.Header.Get("Authorization") != "Bearer token" || string(body) != "{}" {
+			t.Errorf("unexpected request: %s %s", request.URL.Path, body)
 		}
 		if retryAfter != "" {
-			w.Header().Set("Retry-After", retryAfter)
+			writer.Header().Set("Retry-After", retryAfter)
 		}
 		if statuses[requests] == http.StatusFound {
-			w.Header().Set("Location", "/elsewhere")
+			writer.Header().Set("Location", "/elsewhere")
 		}
-		w.WriteHeader(statuses[requests])
+		writer.WriteHeader(statuses[requests])
 		requests++
 	}))
 	t.Cleanup(server.Close)
@@ -58,7 +58,7 @@ func newTestREST(t *testing.T, retryAfter string, statuses ...int) (*REST, *[]ti
 }
 
 func TestRESTStatuses(t *testing.T) {
-	for _, c := range []struct {
+	for _, testCase := range []struct {
 		statuses []int
 		want     Result
 		reason   string
@@ -73,27 +73,27 @@ func TestRESTStatuses(t *testing.T) {
 		{[]int{413}, Rejected, "http_413"},
 		{[]int{500, 422}, Rejected, "http_422"},
 	} {
-		rest, _, requests := newTestREST(t, "", c.statuses...)
+		rest, _, requests := newTestREST(t, "", testCase.statuses...)
 		result, reason := rest.Send(t.Context(), []byte("{}"))
-		if result != c.want || reason != c.reason || *requests != len(c.statuses) {
-			t.Errorf("%v: got %v %q after %d requests", c.statuses, result, reason, *requests)
+		if result != testCase.want || reason != testCase.reason || *requests != len(testCase.statuses) {
+			t.Errorf("%v: got %v %q after %d requests", testCase.statuses, result, reason, *requests)
 		}
 	}
 }
 
 func TestOTLPIsCompressedAndTriedAsOftenAsAsked(t *testing.T) {
 	requests := 0
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		requests++
-		reader, err := gzip.NewReader(r.Body)
-		if err != nil || r.Header.Get("Content-Encoding") != "gzip" || r.URL.Path != "/v1/logs" {
-			t.Errorf("unexpected request: %v %v", err, r.Header)
+		reader, err := gzip.NewReader(request.Body)
+		if err != nil || request.Header.Get("Content-Encoding") != "gzip" || request.URL.Path != "/v1/logs" {
+			t.Errorf("unexpected request: %v %v", err, request.Header)
 			return
 		}
 		if body, _ := io.ReadAll(reader); string(body) != "{}" {
 			t.Errorf("got %s", body)
 		}
-		w.WriteHeader(http.StatusServiceUnavailable)
+		writer.WriteHeader(http.StatusServiceUnavailable)
 	}))
 	defer server.Close()
 	transport, err := NewOTLP(config.OTLP{URL: server.URL, TokenPath: secretFile(t, "token")}, "/v1/logs", 1)
@@ -138,10 +138,10 @@ func TestRESTUnreachableAndCanceled(t *testing.T) {
 		t.Errorf("got %v %q", result, reason)
 	}
 	rest.sleep = sleep
-	ctx, cancel := context.WithCancel(t.Context())
+	requestContext, cancel := context.WithCancel(t.Context())
 	cancel()
 	started := time.Now()
-	if result, _ := rest.Send(ctx, []byte("{}")); result != Retry || time.Since(started) > time.Second {
+	if result, _ := rest.Send(requestContext, []byte("{}")); result != Retry || time.Since(started) > time.Second {
 		t.Error("a stopped collector kept retrying")
 	}
 }
@@ -196,9 +196,9 @@ func TestKafkaProducesWithSCRAM(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer consumer.Close()
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	requestContext, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	records := consumer.PollFetches(ctx).Records()
+	records := consumer.PollFetches(requestContext).Records()
 	if len(records) != 1 || string(records[0].Value) != "{}" {
 		t.Errorf("got %d records", len(records))
 	}
@@ -213,9 +213,9 @@ func TestKafkaUnavailableKeepsTheBatch(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer transport.Close()
-	ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+	requestContext, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
 	defer cancel()
-	if result, _ := transport.Send(ctx, []byte("{}")); result != Retry {
+	if result, _ := transport.Send(requestContext, []byte("{}")); result != Retry {
 		t.Errorf("got %v", result)
 	}
 }

@@ -121,13 +121,13 @@ type Controllers map[string]Metadata
 
 // Workload follows owner references to the Deployment, StatefulSet, DaemonSet or CronJob above a
 // pod. Without one it is the last owner known, or the pod itself.
-func (c Controllers) Workload(pod Metadata) string {
-	_, name := c.Owner(pod)
+func (controllers Controllers) Workload(pod Metadata) string {
+	_, name := controllers.Owner(pod)
 	return name
 }
 
 // Owner is Workload with the kind of the object. The kind of a pod without owner is Pod.
-func (c Controllers) Owner(pod Metadata) (kind, name string) {
+func (controllers Controllers) Owner(pod Metadata) (kind, name string) {
 	if pod.Annotations.DeploymentConfig != "" {
 		return "DeploymentConfig", pod.Annotations.DeploymentConfig
 	}
@@ -136,9 +136,9 @@ func (c Controllers) Owner(pod Metadata) (kind, name string) {
 		if len(current.OwnerReferences) == 0 {
 			break
 		}
-		index := slices.IndexFunc(current.OwnerReferences, func(o Owner) bool { return o.Controller })
+		index := slices.IndexFunc(current.OwnerReferences, func(owner Owner) bool { return owner.Controller })
 		owner := current.OwnerReferences[max(0, index)]
-		next, known := c[owner.UID]
+		next, known := controllers[owner.UID]
 		if !known || (owner.Kind != "ReplicaSet" && owner.Kind != "Job") {
 			return owner.Kind, owner.Name
 		}

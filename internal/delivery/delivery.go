@@ -19,7 +19,7 @@ const (
 // Transport sends one batch. The reason is a fixed word or a status, safe to log; it is empty when
 // the batch was delivered.
 type Transport interface {
-	Send(ctx context.Context, body []byte) (result Result, reason string)
+	Send(requestContext context.Context, body []byte) (result Result, reason string)
 	Close()
 }
 

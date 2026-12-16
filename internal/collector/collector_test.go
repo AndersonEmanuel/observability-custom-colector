@@ -59,17 +59,17 @@ type fakeReader struct {
 	err       error
 }
 
-func (f *fakeReader) Read(context.Context) (kube.Snapshot, error) {
-	if f.err != nil {
-		return kube.Snapshot{}, f.err
+func (reader *fakeReader) Read(context.Context) (kube.Snapshot, error) {
+	if reader.err != nil {
+		return kube.Snapshot{}, reader.err
 	}
 	state := kube.Snapshot{
-		Pods: f.pods, Events: f.events, Forbidden: f.forbidden,
+		Pods: reader.pods, Events: reader.events, Forbidden: reader.forbidden,
 		Owners: kube.Controllers{"rs": {Name: "pay-7d9f8", OwnerReferences: []kube.Owner{
 			{Kind: "Deployment", Name: "pay", UID: "dep", Controller: true},
 		}}},
 	}
-	if !f.noMetrics {
+	if !reader.noMetrics {
 		state.MetricsIn = map[string]bool{"shop": true}
 		state.Usage = map[kube.ContainerKey]kube.Usage{
 			{Namespace: "shop", Pod: "pay-1", Container: "app"}: {MemoryBytes: 32 << 20, CPUMillicores: 5.5},
@@ -94,24 +94,26 @@ type fakeTransport struct {
 
 type standaloneSink struct{ metrics, logs, traces int }
 
-func (s *standaloneSink) OfferMetrics(value []telemetry.MetricSample) { s.metrics += len(value) }
-func (s *standaloneSink) OfferLogs(value otlp.LogsRequest)            { s.logs += len(value.ResourceLogs) }
-func (s *standaloneSink) OfferTraces(value otlp.TracesRequest)        { s.traces += len(value.ResourceSpans) }
+func (sink *standaloneSink) OfferMetrics(value []telemetry.MetricSample) { sink.metrics += len(value) }
+func (sink *standaloneSink) OfferLogs(value otlp.LogsRequest)            { sink.logs += len(value.ResourceLogs) }
+func (sink *standaloneSink) OfferTraces(value otlp.TracesRequest) {
+	sink.traces += len(value.ResourceSpans)
+}
 
 var _ export.Sink = (*standaloneSink)(nil)
 
-func (f *fakeTransport) Send(_ context.Context, body []byte) (delivery.Result, string) {
-	decoded := parse[batch](f.t, string(body))
-	result := f.answer(decoded)
+func (transport *fakeTransport) Send(_ context.Context, body []byte) (delivery.Result, string) {
+	decoded := parse[batch](transport.t, string(body))
+	result := transport.answer(decoded)
 	if result == delivery.Delivered {
-		f.sent = append(f.sent, decoded)
-		f.raw = append(f.raw, body)
+		transport.sent = append(transport.sent, decoded)
+		transport.raw = append(transport.raw, body)
 		return result, ""
 	}
 	return result, "test"
 }
 
-func (f *fakeTransport) Close() {}
+func (transport *fakeTransport) Close() {}
 
 func always(result delivery.Result) func(batch) delivery.Result {
 	return func(batch) delivery.Result { return result }
@@ -141,9 +143,9 @@ func TestStandaloneCycleOffersMetricsWithoutCentralBatchDelivery(t *testing.T) {
 	if report.Batches != 0 || report.Delivered != 0 || report.Buffered != 0 || sink.metrics == 0 {
 		t.Fatalf("standalone delivery: %+v, metrics=%d", report, sink.metrics)
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Millisecond)
+	cycleContext, cancel := context.WithTimeout(t.Context(), 2*time.Millisecond)
 	defer cancel()
-	loop.Run(ctx, time.Millisecond)
+	loop.Run(cycleContext, time.Millisecond)
 	if strings.Contains(logs.String(), "delivered") || strings.Contains(logs.String(), "buffered") {
 		t.Fatalf("standalone cycle claimed central delivery: %s", logs.String())
 	}
@@ -272,13 +274,13 @@ func TestSecurityOneHostilePodDoesNotCostTheCycle(t *testing.T) {
 	if len(sent.Pods) != 2 || len(sent.Samples) != 5 {
 		t.Fatalf("%d pods, %d samples", len(sent.Pods), len(sent.Samples))
 	}
-	c, d, e := sent.Samples[0], sent.Samples[1], sent.Samples[2]
-	if len(sent.Pods[0].Phase) != telemetry.MaxPhase || len(*c.LastTerminationReason) != telemetry.MaxReason ||
-		c.Restarts != 0 || c.MemoryLimitBytes != nil || c.CPULimitMillicores != nil {
-		t.Errorf("unbounded values: %+v", c)
+	firstSample, secondSample, thirdSample := sent.Samples[0], sent.Samples[1], sent.Samples[2]
+	if len(sent.Pods[0].Phase) != telemetry.MaxPhase || len(*firstSample.LastTerminationReason) != telemetry.MaxReason ||
+		firstSample.Restarts != 0 || firstSample.MemoryLimitBytes != nil || firstSample.CPULimitMillicores != nil {
+		t.Errorf("unbounded values: %+v", firstSample)
 	}
-	if d.MemoryLimitBytes != nil || *d.CPULimitMillicores != telemetry.MaxMillicores || *e.MemoryLimitBytes != 1<<63-1 {
-		t.Errorf("limits out of range: %+v %+v", d, e)
+	if secondSample.MemoryLimitBytes != nil || *secondSample.CPULimitMillicores != telemetry.MaxMillicores || *thirdSample.MemoryLimitBytes != 1<<63-1 {
+		t.Errorf("limits out of range: %+v %+v", secondSample, thirdSample)
 	}
 }
 
@@ -301,11 +303,11 @@ func TestSecurityEventTimesAreBounded(t *testing.T) {
 func TestSeenEventsIsBounded(t *testing.T) {
 	seen := newSeenEvents(2)
 	for index, want := range []struct {
-		uid string
-		new bool
+		uniqueIdentifier string
+		new              bool
 	}{{"a", true}, {"b", true}, {"a", false}, {"c", true}, {"a", false}, {"b", true}} {
-		if got := seen.add(want.uid, "1"); got != want.new {
-			t.Errorf("step %d (%s): got %v", index, want.uid, got)
+		if got := seen.add(want.uniqueIdentifier, "1"); got != want.new {
+			t.Errorf("step %d (%s): got %v", index, want.uniqueIdentifier, got)
 		}
 	}
 	if len(seen.items) != 2 || seen.order.Len() != 2 {
@@ -316,7 +318,7 @@ func TestSeenEventsIsBounded(t *testing.T) {
 func TestRunSurvivesAFailedCycleAndLogsNoNames(t *testing.T) {
 	reader := &fakeReader{pods: []kube.Pod{parse[kube.Pod](t, podJSON)}, err: &kube.Error{Resource: "pods", Reason: "http_500"}}
 	loop, transport, logs := newTestLoop(t, reader)
-	ctx, cancel := context.WithCancel(t.Context())
+	cycleContext, cancel := context.WithCancel(t.Context())
 	transport.answer = func(batch) delivery.Result { cancel(); return delivery.Retry }
 	cycles := 0
 	loop.now = func() time.Time {
@@ -325,7 +327,7 @@ func TestRunSurvivesAFailedCycleAndLogsNoNames(t *testing.T) {
 		}
 		return now
 	}
-	loop.Run(ctx, time.Millisecond)
+	loop.Run(cycleContext, time.Millisecond)
 	text := logs.String()
 	if cycles != 2 || !strings.Contains(text, "http_500") {
 		t.Errorf("%d cycles, logs: %s", cycles, text)

@@ -13,10 +13,10 @@ func tag(number int, wire byte) []byte {
 	return buffer[:bytesWritten]
 }
 func fieldBytes(number int, value []byte) []byte {
-	b := tag(number, 2)
+	buffer := tag(number, 2)
 	var length [10]byte
 	bytesWritten := binary.PutUvarint(length[:], uint64(len(value)))
-	return append(append(b, length[:bytesWritten]...), value...)
+	return append(append(buffer, length[:bytesWritten]...), value...)
 }
 func message(number int, fields ...[]byte) []byte {
 	var value []byte
@@ -27,15 +27,15 @@ func message(number int, fields ...[]byte) []byte {
 }
 func stringField(number int, value string) []byte { return fieldBytes(number, []byte(value)) }
 func fixed64(number int, value uint64) []byte {
-	b := append(tag(number, 1), make([]byte, 8)...)
-	binary.LittleEndian.PutUint64(b[len(b)-8:], value)
-	return b
+	buffer := append(tag(number, 1), make([]byte, 8)...)
+	binary.LittleEndian.PutUint64(buffer[len(buffer)-8:], value)
+	return buffer
 }
 func varint(number int, value uint64) []byte {
-	b := tag(number, 0)
-	var v [10]byte
-	n := binary.PutUvarint(v[:], value)
-	return append(b, v[:n]...)
+	buffer := tag(number, 0)
+	var encodedValue [10]byte
+	bytesWritten := binary.PutUvarint(encodedValue[:], value)
+	return append(buffer, encodedValue[:bytesWritten]...)
 }
 
 func attribute(value otlp.Attribute) []byte {
@@ -101,8 +101,8 @@ func hexNibble(value byte) (byte, bool) {
 	return 0, false
 }
 func nonzero(value []byte) bool {
-	for _, b := range value {
-		if b != 0 {
+	for _, byteValue := range value {
+		if byteValue != 0 {
 			return true
 		}
 	}
@@ -151,20 +151,20 @@ func encodeTraces(value otlp.TracesRequest) []byte {
 }
 
 func countLogs(value otlp.LogsRequest) int {
-	n := 0
+	count := 0
 	for _, resource := range value.ResourceLogs {
 		for _, scope := range resource.ScopeLogs {
-			n += len(scope.LogRecords)
+			count += len(scope.LogRecords)
 		}
 	}
-	return n
+	return count
 }
 func countTraces(value otlp.TracesRequest) int {
-	n := 0
+	count := 0
 	for _, resource := range value.ResourceSpans {
 		for _, scope := range resource.ScopeSpans {
-			n += len(scope.Spans)
+			count += len(scope.Spans)
 		}
 	}
-	return n
+	return count
 }

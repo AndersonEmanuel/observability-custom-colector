@@ -36,16 +36,16 @@ type fakeSource struct {
 	requests          []kube.LogRequest
 }
 
-func (f *fakeSource) Logs(_ context.Context, r kube.LogRequest) (io.ReadCloser, error) {
-	f.requests = append(f.requests, r)
-	if f.err != nil {
-		return nil, f.err
+func (source *fakeSource) Logs(_ context.Context, request kube.LogRequest) (io.ReadCloser, error) {
+	source.requests = append(source.requests, request)
+	if source.err != nil {
+		return nil, source.err
 	}
-	source := f.current
-	if r.Previous {
-		source = f.previous
+	logLines := source.current
+	if request.Previous {
+		logLines = source.previous
 	}
-	text, ok := source[r.Pod]
+	text, ok := logLines[request.Pod]
 	if !ok {
 		return nil, &kube.Error{Resource: "pods/log", Reason: "http_400"}
 	}
@@ -53,13 +53,13 @@ func (f *fakeSource) Logs(_ context.Context, r kube.LogRequest) (io.ReadCloser, 
 	for item := range strings.Lines(text) {
 		stamp, _, _ := strings.Cut(item, " ")
 		at, err := time.Parse(time.RFC3339Nano, stamp)
-		if err == nil && at.Before(r.Since.Truncate(time.Second)) {
+		if err == nil && at.Before(request.Since.Truncate(time.Second)) {
 			continue
 		}
 		out.WriteString(item)
 	}
 	result := out.String()
-	return io.NopCloser(strings.NewReader(result[:min(len(result), r.MaxBytes)])), nil
+	return io.NopCloser(strings.NewReader(result[:min(len(result), request.MaxBytes)])), nil
 }
 
 type sentRecord struct{ Workload, Level, Body string }
@@ -70,13 +70,13 @@ type fakeTransport struct {
 	raw    string
 }
 
-func (f *fakeTransport) Close() {}
+func (transport *fakeTransport) Close() {}
 
-func (f *fakeTransport) Send(_ context.Context, body []byte) (delivery.Result, string) {
-	if f.result != delivery.Delivered {
-		return f.result, "test"
+func (transport *fakeTransport) Send(_ context.Context, body []byte) (delivery.Result, string) {
+	if transport.result != delivery.Delivered {
+		return transport.result, "test"
 	}
-	f.raw = string(body)
+	transport.raw = string(body)
 	var request struct {
 		ResourceLogs []struct {
 			Resource struct {
@@ -104,15 +104,15 @@ func (f *fakeTransport) Send(_ context.Context, body []byte) (delivery.Result, s
 			}
 		}
 		for _, record := range resource.ScopeLogs[0].LogRecords {
-			f.sent = append(f.sent, sentRecord{workload, record.SeverityText, record.Body.StringValue})
+			transport.sent = append(transport.sent, sentRecord{workload, record.SeverityText, record.Body.StringValue})
 		}
 	}
 	return delivery.Delivered, ""
 }
 
-func (f *fakeTransport) bodies() []string {
+func (transport *fakeTransport) bodies() []string {
 	var result []string
-	for _, item := range f.sent {
+	for _, item := range transport.sent {
 		result = append(result, item.Body)
 	}
 	return result
@@ -159,11 +159,11 @@ func TestEachLineIsSentOnceAndOnlyFromTheChosenNamespaces(t *testing.T) {
 
 type standaloneLogSink struct{ values []string }
 
-func (s *standaloneLogSink) OfferLogs(value otlp.LogsRequest) {
+func (sink *standaloneLogSink) OfferLogs(value otlp.LogsRequest) {
 	for _, resource := range value.ResourceLogs {
 		for _, scope := range resource.ScopeLogs {
 			for _, record := range scope.LogRecords {
-				s.values = append(s.values, record.Body.StringValue)
+				sink.values = append(sink.values, record.Body.StringValue)
 			}
 		}
 	}
@@ -284,7 +284,7 @@ func TestAnUnreadableLogIsCounted(t *testing.T) {
 }
 
 func TestRunStops(t *testing.T) {
-	ctx, cancel := context.WithCancel(t.Context())
+	cycleContext, cancel := context.WithCancel(t.Context())
 	source := &fakeSource{current: map[string]string{"pay": line(1, "one")}}
 	shipper, _, _ := newTestShipper(1<<20, source, pod("shop", "pay", 0))
 	cycles := 0
@@ -294,7 +294,7 @@ func TestRunStops(t *testing.T) {
 		}
 		return start
 	}
-	shipper.Run(ctx, 10*time.Millisecond)
+	shipper.Run(cycleContext, 10*time.Millisecond)
 	if cycles != 2 {
 		t.Errorf("%d cycles", cycles)
 	}
@@ -371,10 +371,10 @@ func TestSecurityDestinationGetsCleanedLogsAfterCentralAcceptance(t *testing.T) 
 	source := &fakeSource{current: map[string]string{"pay": line(1, `{"level":"ERROR","password":"hunter2"}`)}}
 	shipper, central, _ := newTestShipper(10<<20, source, pod("shop", "pay", 0))
 	body := make(chan []byte, 1)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		value, _ := io.ReadAll(r.Body)
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		value, _ := io.ReadAll(request.Body)
 		body <- value
-		w.WriteHeader(http.StatusAccepted)
+		writer.WriteHeader(http.StatusAccepted)
 	}))
 	defer server.Close()
 	destination, err := export.New(config.Export{LogsURL: server.URL}, slog.Default())
@@ -402,10 +402,9 @@ func TestSecurityStandaloneExportGetsCleanedLogs(t *testing.T) {
 	shipper, _, _ := newTestShipper(10<<20, source, pod("shop", "pay", 0))
 	shipper.transport = delivery.Noop{}
 	body := make(chan []byte, 1)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		value, _ := io.ReadAll(r.Body)
+	server := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, request *http.Request) {
+		value, _ := io.ReadAll(request.Body)
 		body <- value
-		w.WriteHeader(http.StatusAccepted)
 	}))
 	defer server.Close()
 	destination, err := export.New(config.Export{LogsURL: server.URL}, slog.Default())

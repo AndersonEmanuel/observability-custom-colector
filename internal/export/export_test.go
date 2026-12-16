@@ -31,48 +31,48 @@ type wireField struct {
 func readWire(data []byte) ([]wireField, error) {
 	var result []wireField
 	for len(data) > 0 {
-		tag, n := binary.Uvarint(data)
-		if n <= 0 {
+		tag, bytesRead := binary.Uvarint(data)
+		if bytesRead <= 0 {
 			return nil, os.ErrInvalid
 		}
-		data = data[n:]
-		f := wireField{number: tag >> 3, wire: tag & 7}
-		switch f.wire {
+		data = data[bytesRead:]
+		field := wireField{number: tag >> 3, wire: tag & 7}
+		switch field.wire {
 		case 0:
-			v, n := binary.Uvarint(data)
-			if n <= 0 {
+			value, bytesRead := binary.Uvarint(data)
+			if bytesRead <= 0 {
 				return nil, os.ErrInvalid
 			}
-			f.fixed = v
-			data = data[n:]
+			field.fixed = value
+			data = data[bytesRead:]
 		case 1:
 			if len(data) < 8 {
 				return nil, os.ErrInvalid
 			}
-			f.fixed = binary.LittleEndian.Uint64(data[:8])
+			field.fixed = binary.LittleEndian.Uint64(data[:8])
 			data = data[8:]
 		case 2:
-			l, n := binary.Uvarint(data)
-			if n <= 0 || l > uint64(len(data)-n) {
+			length, bytesRead := binary.Uvarint(data)
+			if bytesRead <= 0 || length > uint64(len(data)-bytesRead) {
 				return nil, os.ErrInvalid
 			}
-			f.value = data[n : n+int(l)]
-			data = data[n+int(l):]
+			field.value = data[bytesRead : bytesRead+int(length)]
+			data = data[bytesRead+int(length):]
 		default:
 			return nil, os.ErrInvalid
 		}
-		result = append(result, f)
+		result = append(result, field)
 	}
 	return result, nil
 }
 func one(t *testing.T, fields []wireField, number, wire uint64) wireField {
 	t.Helper()
-	for _, f := range fields {
-		if f.number == number {
-			if f.wire != wire {
-				t.Fatalf("field %d wire %d, want %d", number, f.wire, wire)
+	for _, field := range fields {
+		if field.number == number {
+			if field.wire != wire {
+				t.Fatalf("field %d wire %d, want %d", number, field.wire, wire)
 			}
-			return f
+			return field
 		}
 	}
 	t.Fatalf("missing field %d", number)
@@ -134,8 +134,8 @@ func TestProtobufValuesAndMetricGrouping(t *testing.T) {
 		t.Fatalf("resource metrics=%d", len(root))
 	}
 	for i, resourceMetric := range root {
-		rm, _ := readWire(resourceMetric.value)
-		resource := field(t, rm, 1)
+		resourceMetrics, _ := readWire(resourceMetric.value)
+		resource := field(t, resourceMetrics, 1)
 		resourceFields, _ := readWire(resource.value)
 		wantResource := map[string]string{
 			"k8s.cluster.name": "c", "k8s.namespace.name": "n", "k8s.pod.name": samples[i].Identity.Pod,
@@ -147,15 +147,15 @@ func TestProtobufValuesAndMetricGrouping(t *testing.T) {
 			if attributes.number != 1 {
 				continue
 			}
-			kv, _ := readWire(attributes.value)
-			key := text(t, kv, 1)
-			any, _ := readWire(field(t, kv, 2).value)
+			keyValue, _ := readWire(attributes.value)
+			key := text(t, keyValue, 1)
+			any, _ := readWire(field(t, keyValue, 2).value)
 			gotResource[key] = text(t, any, 1)
 		}
 		if !reflect.DeepEqual(gotResource, wantResource) {
 			t.Fatalf("resource=%v want=%v", gotResource, wantResource)
 		}
-		scope := field(t, rm, 2)
+		scope := field(t, resourceMetrics, 2)
 		scopeFields, _ := readWire(scope.value)
 		metrics := []wireField{}
 		for _, candidate := range scopeFields {
@@ -189,8 +189,8 @@ func TestProtobufValuesAndMetricGrouping(t *testing.T) {
 				if candidate.number != attributeNumber {
 					continue
 				}
-				kv, _ := readWire(candidate.value)
-				pointAttributes[text(t, kv, 1)] = text(t, readWireMust(t, mustField(t, kv, 2).value), 1)
+				keyValue, _ := readWire(candidate.value)
+				pointAttributes[text(t, keyValue, 1)] = text(t, readWireMust(t, mustField(t, keyValue, 2).value), 1)
 			}
 			wantPoint := map[string]string{
 				"cluster": "c", "namespace": "n", "pod": samples[i].Identity.Pod,
@@ -252,8 +252,8 @@ func TestMetricPointsKeepSameContainerNamesDistinct(t *testing.T) {
 		t.Fatalf("resources=%d, err=%v", len(root), err)
 	}
 	for i, resourceMetric := range root {
-		rm, _ := readWire(resourceMetric.value)
-		metrics := readWireMust(t, field(t, rm, 2).value)
+		resourceMetrics, _ := readWire(resourceMetric.value)
+		metrics := readWireMust(t, field(t, resourceMetrics, 2).value)
 		metricFields := readWireMust(t, metrics[0].value)
 		gaugeFields := readWireMust(t, field(t, metricFields, 5).value)
 		point := readWireMust(t, field(t, gaugeFields, 1).value)
@@ -262,8 +262,8 @@ func TestMetricPointsKeepSameContainerNamesDistinct(t *testing.T) {
 			if item.number != 7 {
 				continue
 			}
-			kv := readWireMust(t, item.value)
-			got[text(t, kv, 1)] = text(t, readWireMust(t, field(t, kv, 2).value), 1)
+			keyValue := readWireMust(t, item.value)
+			got[text(t, keyValue, 1)] = text(t, readWireMust(t, field(t, keyValue, 2).value), 1)
 		}
 		if got["namespace"] != samples[i].Identity.Namespace || got["pod"] != samples[i].Identity.Pod || got["container"] != "app" {
 			t.Fatalf("point %d attributes=%v", i, got)
@@ -278,8 +278,8 @@ func TestMetricPointsUseEachContainerName(t *testing.T) {
 		{Identity: identity, Container: "istio-proxy"},
 	})
 	root := readWireMust(t, data)
-	rm := readWireMust(t, root[0].value)
-	metrics := readWireMust(t, field(t, rm, 2).value)
+	resourceMetrics := readWireMust(t, root[0].value)
+	metrics := readWireMust(t, field(t, resourceMetrics, 2).value)
 	metric := readWireMust(t, metrics[0].value)
 	gauge := readWireMust(t, field(t, metric, 5).value)
 	points := []wireField{}
@@ -313,8 +313,8 @@ func TestSecurityMetricLabelsDropHostileNodeAndBoundImage(t *testing.T) {
 	data := encodeFirst([]telemetry.MetricSample{{Identity: identity, Container: "app",
 		Node: "../node\x00", Image: strings.Repeat("x", 2_000)}})
 	root := readWireMust(t, data)
-	rm := readWireMust(t, root[0].value)
-	metrics := readWireMust(t, field(t, rm, 2).value)
+	resourceMetrics := readWireMust(t, root[0].value)
+	metrics := readWireMust(t, field(t, resourceMetrics, 2).value)
 	metric := readWireMust(t, metrics[0].value)
 	points := readWireMust(t, field(t, metric, 5).value)
 	point := readWireMust(t, points[0].value)
@@ -348,18 +348,18 @@ func TestSecurityOfferDoesNotUseCentralToken(t *testing.T) {
 		t.Fatal(err)
 	}
 	seen := make(chan string, 1)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		seen <- r.Header.Get("Authorization")
-		w.WriteHeader(http.StatusAccepted)
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		seen <- request.Header.Get("Authorization")
+		writer.WriteHeader(http.StatusAccepted)
 	}))
 	defer server.Close()
-	e, err := New(config.Export{LogsURL: server.URL, AuthPath: path}, slog.Default())
+	exporter, err := New(config.Export{LogsURL: server.URL, AuthPath: path}, slog.Default())
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer e.Close()
+	defer exporter.Close()
 	logRecord := otlp.LogRecord{Body: otlp.Value{StringValue: "central token must not be copied"}}
-	e.OfferLogs(otlp.LogsRequest{ResourceLogs: []otlp.ResourceLogs{{ScopeLogs: []otlp.ScopeLogs{{LogRecords: []otlp.LogRecord{logRecord}}}}}})
+	exporter.OfferLogs(otlp.LogsRequest{ResourceLogs: []otlp.ResourceLogs{{ScopeLogs: []otlp.ScopeLogs{{LogRecords: []otlp.LogRecord{logRecord}}}}}})
 	select {
 	case got := <-seen:
 		if got != "ApiKey destination" || strings.Contains(got, "central") {
@@ -376,45 +376,45 @@ func TestSecurityOfferReturnsWhenDestinationHangs(t *testing.T) {
 		t.Fatal(err)
 	}
 	release := make(chan struct{})
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, request *http.Request) {
 		select {
-		case <-r.Context().Done():
+		case <-request.Context().Done():
 		case <-release:
 		}
 	}))
 	defer server.Close()
 	defer close(release) // before Close, which waits for the handler
-	e, err := New(config.Export{LogsURL: server.URL, AuthPath: path}, slog.Default())
+	exporter, err := New(config.Export{LogsURL: server.URL, AuthPath: path}, slog.Default())
 	if err != nil {
 		t.Fatal(err)
 	}
 	start := time.Now()
 	logRecord := otlp.LogRecord{Body: otlp.Value{StringValue: "x"}}
-	e.OfferLogs(otlp.LogsRequest{ResourceLogs: []otlp.ResourceLogs{{ScopeLogs: []otlp.ScopeLogs{{LogRecords: []otlp.LogRecord{logRecord}}}}}})
+	exporter.OfferLogs(otlp.LogsRequest{ResourceLogs: []otlp.ResourceLogs{{ScopeLogs: []otlp.ScopeLogs{{LogRecords: []otlp.LogRecord{logRecord}}}}}})
 	for i := 0; i < 1100; i++ {
-		e.OfferLogs(otlp.LogsRequest{ResourceLogs: []otlp.ResourceLogs{{ScopeLogs: []otlp.ScopeLogs{{LogRecords: []otlp.LogRecord{{Body: otlp.Value{StringValue: strings.Repeat("x", 8<<10)}}}}}}}})
+		exporter.OfferLogs(otlp.LogsRequest{ResourceLogs: []otlp.ResourceLogs{{ScopeLogs: []otlp.ScopeLogs{{LogRecords: []otlp.LogRecord{{Body: otlp.Value{StringValue: strings.Repeat("x", 8<<10)}}}}}}}})
 	}
 	if time.Since(start) > 5*time.Second { // the destination never answers
 		t.Fatal("Offer blocked")
 	}
-	e.mu.Lock()
-	total, dropped := e.totalBytes(), e.queues[0].dropped
-	e.mu.Unlock()
+	exporter.mu.Lock()
+	total, dropped := exporter.totalBytes(), exporter.queues[0].dropped
+	exporter.mu.Unlock()
 	if total > maxQueueBytes || dropped == 0 {
 		t.Fatalf("queued %d bytes, dropped %d", total, dropped)
 	}
-	e.Close()
+	exporter.Close()
 }
 
 func TestSecurityAddressRules(t *testing.T) {
-	d := netguard.Dialer(false)
+	dialer := netguard.Dialer(false)
 	for _, address := range []string{"127.0.0.1:443", "[::1]:443", "10.1.2.3:443", "[fc00::1]:443", "100.64.1.2:443"} {
-		if err := d.Control("tcp", address, nil); err != nil {
+		if err := dialer.Control("tcp", address, nil); err != nil {
 			t.Errorf("%s: %v", address, err)
 		}
 	}
 	for _, address := range []string{"0.0.0.0:443", "[fe80::1]:443", "[::ffff:169.254.169.254]:443", "[::ffff:8.8.8.8]:443", "[::]:443", "[ff02::1]:443", "224.0.0.1:443", "169.254.169.254:80", "198.51.100.4:443"} {
-		if err := d.Control("tcp", address, nil); err == nil {
+		if err := dialer.Control("tcp", address, nil); err == nil {
 			t.Errorf("accepted %s", address)
 		}
 	}
@@ -452,20 +452,20 @@ func TestInvalidIDsAreNotEncoded(t *testing.T) {
 }
 
 func TestSecurityRedirectAndProxyAreDisabled(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Location", "http://127.0.0.1/other")
-		w.WriteHeader(http.StatusFound)
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		writer.Header().Set("Location", "http://127.0.0.1/other")
+		writer.WriteHeader(http.StatusFound)
 	}))
 	defer server.Close()
-	e, err := New(config.Export{LogsURL: server.URL, AuthPath: ""}, slog.Default())
+	exporter, err := New(config.Export{LogsURL: server.URL, AuthPath: ""}, slog.Default())
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer e.Close()
-	if ok, reason := e.client.send(t.Context(), server.URL, "", "", []byte("x")); ok || reason != "status 302" {
+	defer exporter.Close()
+	if ok, reason := exporter.client.send(t.Context(), server.URL, "", "", []byte("x")); ok || reason != "status 302" {
 		t.Fatalf("redirect: %v %s", ok, reason)
 	}
-	for _, httpClient := range e.client.clients {
+	for _, httpClient := range exporter.client.clients {
 		if httpClient.Transport.(*http.Transport).Proxy != nil {
 			t.Fatal("proxy configured")
 		}
@@ -479,22 +479,22 @@ func TestExportRetriesAndEncodesMetrics(t *testing.T) {
 	}
 	var requests atomic.Int32
 	third := make(chan struct{})
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
 		current := requests.Add(1)
 		if current < 3 {
-			w.WriteHeader(http.StatusServiceUnavailable)
+			writer.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
 		close(third)
-		w.WriteHeader(http.StatusAccepted)
+		writer.WriteHeader(http.StatusAccepted)
 	}))
 	defer server.Close()
-	e, err := New(config.Export{MetricsURL: server.URL, AuthPath: path}, slog.Default())
+	exporter, err := New(config.Export{MetricsURL: server.URL, AuthPath: path}, slog.Default())
 	if err != nil {
 		t.Fatal(err)
 	}
-	e.OfferMetrics([]telemetry.MetricSample{{Timestamp: time.Unix(1, 2), Identity: telemetry.PodIdentity{Cluster: "c", Namespace: "n", Workload: "w", Pod: "p"}, Container: "x", MemoryBytes: 2, MemoryLimitBytes: new(int64), CPUMillicores: 3.5, CPULimitMillicores: new(float64), Restarts: 1}})
-	defer e.Close()
+	exporter.OfferMetrics([]telemetry.MetricSample{{Timestamp: time.Unix(1, 2), Identity: telemetry.PodIdentity{Cluster: "c", Namespace: "n", Workload: "w", Pod: "p"}, Container: "x", MemoryBytes: 2, MemoryLimitBytes: new(int64), CPUMillicores: 3.5, CPULimitMillicores: new(float64), Restarts: 1}})
+	defer exporter.Close()
 	select {
 	case <-third:
 	case <-time.After(2 * time.Second):
@@ -505,22 +505,22 @@ func TestExportRetriesAndEncodesMetrics(t *testing.T) {
 func TestExportRetriesWithHTTPRetryAfter(t *testing.T) {
 	var requests atomic.Int32
 	done := make(chan struct{})
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
 		if requests.Add(1) == 1 {
-			w.Header().Set("Retry-After", "0")
-			w.WriteHeader(http.StatusTooManyRequests)
+			writer.Header().Set("Retry-After", "0")
+			writer.WriteHeader(http.StatusTooManyRequests)
 			return
 		}
 		close(done)
-		w.WriteHeader(http.StatusAccepted)
+		writer.WriteHeader(http.StatusAccepted)
 	}))
 	defer server.Close()
-	e, err := New(config.Export{LogsURL: server.URL}, slog.Default())
+	exporter, err := New(config.Export{LogsURL: server.URL}, slog.Default())
 	if err != nil {
 		t.Fatal(err)
 	}
-	e.OfferLogs(otlp.LogsRequest{ResourceLogs: []otlp.ResourceLogs{{}}})
-	defer e.Close()
+	exporter.OfferLogs(otlp.LogsRequest{ResourceLogs: []otlp.ResourceLogs{{}}})
+	defer exporter.Close()
 	select {
 	case <-done:
 	case <-time.After(2 * time.Second):
@@ -550,18 +550,18 @@ func TestExportClientBoundsAndRetryAfter(t *testing.T) {
 }
 
 func TestExportTraceOfferAndDropAccounting(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusAccepted) }))
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) { writer.WriteHeader(http.StatusAccepted) }))
 	defer server.Close()
-	e, err := New(config.Export{TracesURL: server.URL}, slog.Default())
+	exporter, err := New(config.Export{TracesURL: server.URL}, slog.Default())
 	if err != nil {
 		t.Fatal(err)
 	}
-	e.OfferTraces(otlp.TracesRequest{ResourceSpans: []otlp.ResourceSpans{{ScopeSpans: []otlp.ScopeSpans{{Spans: []otlp.Span{{TraceID: "00112233445566778899aabbccddeeff", SpanID: "0011223344556677"}}}}}}})
-	e.Close()
-	if len(e.queues[1].items) != 0 {
+	exporter.OfferTraces(otlp.TracesRequest{ResourceSpans: []otlp.ResourceSpans{{ScopeSpans: []otlp.ScopeSpans{{Spans: []otlp.Span{{TraceID: "00112233445566778899aabbccddeeff", SpanID: "0011223344556677"}}}}}}})
+	exporter.Close()
+	if len(exporter.queues[1].items) != 0 {
 		t.Fatal("trace queue not drained")
 	}
-	e.dropAll(1, "test")
+	exporter.dropAll(1, "test")
 }
 
 func TestExportCredentialRotation(t *testing.T) {
@@ -570,16 +570,16 @@ func TestExportCredentialRotation(t *testing.T) {
 		t.Fatal(err)
 	}
 	headers := make(chan string, 2)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		headers <- r.Header.Get("Authorization")
-		w.WriteHeader(http.StatusAccepted)
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		headers <- request.Header.Get("Authorization")
+		writer.WriteHeader(http.StatusAccepted)
 	}))
 	defer server.Close()
-	e, err := New(config.Export{LogsURL: server.URL, AuthPath: path}, slog.Default())
+	exporter, err := New(config.Export{LogsURL: server.URL, AuthPath: path}, slog.Default())
 	if err != nil {
 		t.Fatal(err)
 	}
-	e.OfferLogs(otlp.LogsRequest{ResourceLogs: []otlp.ResourceLogs{{
+	exporter.OfferLogs(otlp.LogsRequest{ResourceLogs: []otlp.ResourceLogs{{
 		ScopeLogs: []otlp.ScopeLogs{{
 			LogRecords: []otlp.LogRecord{{Body: otlp.Value{StringValue: "one"}}},
 		}},
@@ -596,7 +596,7 @@ func TestExportCredentialRotation(t *testing.T) {
 	if err := os.WriteFile(path, []byte("Bearer two"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	e.OfferLogs(otlp.LogsRequest{ResourceLogs: []otlp.ResourceLogs{{
+	exporter.OfferLogs(otlp.LogsRequest{ResourceLogs: []otlp.ResourceLogs{{
 		ScopeLogs: []otlp.ScopeLogs{{
 			LogRecords: []otlp.LogRecord{{Body: otlp.Value{StringValue: "two"}}},
 		}},
@@ -609,7 +609,7 @@ func TestExportCredentialRotation(t *testing.T) {
 	if got != "Bearer two" {
 		t.Fatal(got)
 	}
-	e.Close()
+	exporter.Close()
 }
 
 func TestExportWithoutAuthenticationOmitsHeaders(t *testing.T) {
@@ -620,9 +620,9 @@ func TestExportWithoutAuthenticationOmitsHeaders(t *testing.T) {
 	check := func(t *testing.T, settings config.Export, wantAuth, wantTenant bool) {
 		t.Helper()
 		headers := make(chan requestHeaders, 3)
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			auth, authPresent := r.Header["Authorization"]
-			tenant, tenantPresent := r.Header["X-Scope-Orgid"]
+		server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+			auth, authPresent := request.Header["Authorization"]
+			tenant, tenantPresent := request.Header["X-Scope-Orgid"]
 			if authPresent {
 				headers <- requestHeaders{authorization: auth}
 			} else if tenantPresent {
@@ -631,20 +631,20 @@ func TestExportWithoutAuthenticationOmitsHeaders(t *testing.T) {
 				headers <- requestHeaders{}
 			}
 			if wantAuth != authPresent || wantTenant != tenantPresent {
-				t.Errorf("headers=%v auth=%v tenant=%v", r.Header, authPresent, tenantPresent)
+				t.Errorf("headers=%v auth=%v tenant=%v", request.Header, authPresent, tenantPresent)
 			}
-			w.WriteHeader(http.StatusAccepted)
+			writer.WriteHeader(http.StatusAccepted)
 		}))
 		defer server.Close()
 		settings.LogsURL, settings.TracesURL, settings.MetricsURL = server.URL+"/logs", server.URL+"/traces", server.URL+"/metrics"
-		e, err := New(settings, slog.Default())
+		exporter, err := New(settings, slog.Default())
 		if err != nil {
 			t.Fatal(err)
 		}
-		e.OfferLogs(otlp.LogsRequest{ResourceLogs: []otlp.ResourceLogs{{ScopeLogs: []otlp.ScopeLogs{{LogRecords: []otlp.LogRecord{{Body: otlp.Value{StringValue: "log"}}}}}}}})
-		e.OfferTraces(otlp.TracesRequest{ResourceSpans: []otlp.ResourceSpans{{ScopeSpans: []otlp.ScopeSpans{{Spans: []otlp.Span{{TraceID: "00112233445566778899aabbccddeeff", SpanID: "0011223344556677"}}}}}}})
-		e.OfferMetrics([]telemetry.MetricSample{{Identity: telemetry.PodIdentity{Cluster: "c", Namespace: "n", Workload: "w", Pod: "p"}, Container: "a"}})
-		defer e.Close()
+		exporter.OfferLogs(otlp.LogsRequest{ResourceLogs: []otlp.ResourceLogs{{ScopeLogs: []otlp.ScopeLogs{{LogRecords: []otlp.LogRecord{{Body: otlp.Value{StringValue: "log"}}}}}}}})
+		exporter.OfferTraces(otlp.TracesRequest{ResourceSpans: []otlp.ResourceSpans{{ScopeSpans: []otlp.ScopeSpans{{Spans: []otlp.Span{{TraceID: "00112233445566778899aabbccddeeff", SpanID: "0011223344556677"}}}}}}})
+		exporter.OfferMetrics([]telemetry.MetricSample{{Identity: telemetry.PodIdentity{Cluster: "c", Namespace: "n", Workload: "w", Pod: "p"}, Container: "a"}})
+		defer exporter.Close()
 		for range 3 {
 			select {
 			case <-headers:
@@ -660,25 +660,25 @@ func TestExportWithoutAuthenticationOmitsHeaders(t *testing.T) {
 func TestExport401IsNotRetriedAndLogsStatus(t *testing.T) {
 	var requests atomic.Int32
 	seen := make(chan struct{}, 1)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
 		requests.Add(1)
-		w.WriteHeader(http.StatusUnauthorized)
+		writer.WriteHeader(http.StatusUnauthorized)
 		seen <- struct{}{}
 	}))
 	defer server.Close()
 	var logs bytes.Buffer
-	e, err := New(config.Export{LogsURL: server.URL}, slog.New(slog.NewTextHandler(&logs, nil)))
+	exporter, err := New(config.Export{LogsURL: server.URL}, slog.New(slog.NewTextHandler(&logs, nil)))
 	if err != nil {
 		t.Fatal(err)
 	}
-	e.OfferLogs(otlp.LogsRequest{ResourceLogs: []otlp.ResourceLogs{{ScopeLogs: []otlp.ScopeLogs{{LogRecords: []otlp.LogRecord{{Body: otlp.Value{StringValue: "x"}}}}}}}})
+	exporter.OfferLogs(otlp.LogsRequest{ResourceLogs: []otlp.ResourceLogs{{ScopeLogs: []otlp.ScopeLogs{{LogRecords: []otlp.LogRecord{{Body: otlp.Value{StringValue: "x"}}}}}}}})
 	select {
 	case <-seen:
 	case <-time.After(time.Second):
 		t.Fatal("request was not sent")
 	}
-	e.Close()
-	e.report(0)
+	exporter.Close()
+	exporter.report(0)
 	if requests.Load() != 1 || !strings.Contains(logs.String(), "status 401") {
 		t.Fatalf("requests=%d logs=%q", requests.Load(), logs.String())
 	}

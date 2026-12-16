@@ -45,8 +45,8 @@ type PodIdentity struct {
 }
 
 // Valid reports whether every part is an accepted name.
-func (i PodIdentity) Valid() bool {
-	return ValidName(i.Cluster) && ValidName(i.Namespace) && ValidName(i.Workload) && ValidName(i.Pod)
+func (identity PodIdentity) Valid() bool {
+	return ValidName(identity.Cluster) && ValidName(identity.Namespace) && ValidName(identity.Workload) && ValidName(identity.Pod)
 }
 
 // MetricSample is one container's usage. A nil limit means "no limit configured".

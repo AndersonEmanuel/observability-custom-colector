@@ -138,8 +138,8 @@ func (client *Client) Read(cycleContext context.Context) (Snapshot, error) {
 	}
 	denied = append(denied, moreDenied...)
 	if len(moreDenied) > 0 { // without its owners a pod would be reported as a service of its own
-		pods = slices.DeleteFunc(pods, func(p Pod) bool {
-			return slices.Contains(moreDenied, p.Metadata.Namespace)
+		pods = slices.DeleteFunc(pods, func(pod Pod) bool {
+			return slices.Contains(moreDenied, pod.Metadata.Namespace)
 		})
 	}
 	readable := without(client.namespaces, denied)
@@ -234,8 +234,8 @@ func list[T any](
 ) (items []T, denied []string, err error) {
 	for _, namespace := range namespaces {
 		keep := func(item *T) {
-			m := meta(item)
-			if !telemetry.ValidName(m.Name) || m.Namespace != namespace || len(items) >= client.maxItems {
+			metadata := meta(item)
+			if !telemetry.ValidName(metadata.Name) || metadata.Namespace != namespace || len(items) >= client.maxItems {
 				client.skipped++
 				return
 			}

@@ -31,23 +31,23 @@ const (
 
 // --- a protobuf writer for the tests
 
-func tag(id, wire uint64) []byte { return binary.AppendUvarint(nil, id<<3|wire) }
+func tag(number, wire uint64) []byte { return binary.AppendUvarint(nil, number<<3|wire) }
 
-func bytesField(id uint64, parts ...[]byte) []byte {
+func bytesField(number uint64, parts ...[]byte) []byte {
 	body := bytes.Join(parts, nil)
-	return append(binary.AppendUvarint(tag(id, wireBytes), uint64(len(body))), body...)
+	return append(binary.AppendUvarint(tag(number, wireBytes), uint64(len(body))), body...)
 }
 
-func text(id uint64, value string) []byte { return bytesField(id, []byte(value)) }
+func text(number uint64, value string) []byte { return bytesField(number, []byte(value)) }
 
-func varint(id, value uint64) []byte { return binary.AppendUvarint(tag(id, wireVarint), value) }
+func varint(number, value uint64) []byte { return binary.AppendUvarint(tag(number, wireVarint), value) }
 
-func fixed64(id, value uint64) []byte {
-	return binary.LittleEndian.AppendUint64(tag(id, wireFixed64), value)
+func fixed64(number, value uint64) []byte {
+	return binary.LittleEndian.AppendUint64(tag(number, wireFixed64), value)
 }
 
-func attribute(id uint64, key string, value []byte) []byte {
-	return bytesField(id, text(1, key), bytesField(2, value))
+func attribute(number uint64, key string, value []byte) []byte {
+	return bytesField(number, text(1, key), bytesField(2, value))
 }
 
 func rawHex(t *testing.T, value string) []byte {
@@ -101,11 +101,11 @@ type fakeTransport struct {
 	bodies []string
 }
 
-func (f *fakeTransport) Close() {}
+func (transport *fakeTransport) Close() {}
 
-func (f *fakeTransport) Send(_ context.Context, body []byte) (delivery.Result, string) {
-	f.bodies = append(f.bodies, string(body))
-	return f.result, f.reason
+func (transport *fakeTransport) Send(_ context.Context, body []byte) (delivery.Result, string) {
+	transport.bodies = append(transport.bodies, string(body))
+	return transport.result, transport.reason
 }
 
 func newTestServer(t *testing.T) (*Server, *fakeTransport) {
@@ -170,19 +170,19 @@ func TestBothEncodingsGiveTheSameSpansWithTheSendersIdentity(t *testing.T) {
 		`{"key":"exception.type","value":{"stringValue":"IOError"}},{"key":"http.request.method","value":{"stringValue":"GET"}},` +
 		`{"key":"http.response.status_code","value":{"stringValue":"500"}},{"key":"ratio","value":{"stringValue":"0.5"}},` +
 		`{"key":"retry","value":{"stringValue":"true"}}],"status":{"code":2,"message":"boom"}}]}]}]}`
-	for _, c := range []call{
+	for _, testCall := range []call{
 		{media: "application/x-protobuf", body: protobufRequest(t)},
 		{media: "application/x-protobuf", encoding: "gzip", body: zip(t, protobufRequest(t))},
 		{media: "application/json; charset=utf-8", body: []byte(jsonRequest)},
 		{body: []byte(jsonRequest), from: "[::ffff:10.0.0.1]:5000"},
 	} {
 		server, transport := newTestServer(t)
-		answer := send(server, c)
-		if answer.Code != http.StatusOK || !strings.HasPrefix(c.media+"application/json", answer.Header().Get("Content-Type")) {
-			t.Fatalf("%s: %d %q", c.media, answer.Code, answer.Header())
+		answer := send(server, testCall)
+		if answer.Code != http.StatusOK || !strings.HasPrefix(testCall.media+"application/json", answer.Header().Get("Content-Type")) {
+			t.Fatalf("%s: %d %q", testCall.media, answer.Code, answer.Header())
 		}
 		if len(transport.bodies) != 1 || transport.bodies[0] != want {
-			t.Errorf("%s: got %q\nwant %s", c.media, transport.bodies, want)
+			t.Errorf("%s: got %q\nwant %s", testCall.media, transport.bodies, want)
 		}
 	}
 }
@@ -241,7 +241,7 @@ func TestSecuritySenderCannotSetCollectorIdentity(t *testing.T) {
 
 func TestSecurityOnlyPodsOfTheChosenNamespacesCanSend(t *testing.T) {
 	server, transport := newTestServer(t)
-	for _, c := range []struct {
+	for _, testCase := range []struct {
 		call call
 		want int
 	}{
@@ -254,9 +254,9 @@ func TestSecurityOnlyPodsOfTheChosenNamespacesCanSend(t *testing.T) {
 		{call{encoding: "br"}, 415},
 		{call{encoding: "gzip"}, 400},
 	} {
-		c.call.body = []byte(jsonRequest)
-		if got := send(server, c.call); got.Code != c.want {
-			t.Errorf("%+v: got %d, want %d", c.call.from+c.call.path+c.call.media, got.Code, c.want)
+		testCase.call.body = []byte(jsonRequest)
+		if got := send(server, testCase.call); got.Code != testCase.want {
+			t.Errorf("%+v: got %d, want %d", testCase.call.from+testCase.call.path+testCase.call.media, got.Code, testCase.want)
 		}
 	}
 	if len(transport.bodies) != 0 {
@@ -269,7 +269,7 @@ func TestSecurityHostileBodies(t *testing.T) {
 	valid := protobufRequest(t)
 	many := bytes.Repeat(bytesField(2, bytesField(1, rawHex(t, traceID)), bytesField(2, rawHex(t, spanID)),
 		fixed64(7, 1), fixed64(8, 2)), maxSpans+1)
-	for name, c := range map[string]struct {
+	for name, testCase := range map[string]struct {
 		call call
 		want int
 	}{
@@ -284,8 +284,8 @@ func TestSecurityHostileBodies(t *testing.T) {
 		"deep json":  {call{body: []byte(strings.Repeat(`{"resourceSpans":[`, 100_000))}, 400},
 		"bad time":   {call{body: []byte(`{"resourceSpans":[{"scopeSpans":[{"spans":[{"startTimeUnixNano":"-1"}]}]}]}`)}, 400},
 	} {
-		if got := send(server, c.call); got.Code != c.want {
-			t.Errorf("%s: got %d, want %d", name, got.Code, c.want)
+		if got := send(server, testCase.call); got.Code != testCase.want {
+			t.Errorf("%s: got %d, want %d", name, got.Code, testCase.want)
 		}
 	}
 	// Invalid spans are counted and left out; the request itself is fine.
@@ -333,12 +333,12 @@ func TestSecurityAttributesAreCleaned(t *testing.T) {
 	if len(got) != 8 {
 		t.Errorf("%d attributes: %v", len(got), got)
 	}
-	for _, c := range [][3]string{
+	for _, testCase := range [][3]string{
 		{"SET user:1 hunter2", "redis", "SET"}, {"SELECT $$hunter2$$, 1", "postgresql", "SELECT ?"},
 		{"WHERE id = $1 AND x = 'open hunter2", "", "WHERE id = $? AND x = ?"}, {"x = 1.5e3", "", "x = ?"},
 	} {
-		if got := withoutLiterals(c[0], c[1]); got != c[2] {
-			t.Errorf("%q: got %q, want %q", c[0], got, c[2])
+		if got := withoutLiterals(testCase[0], testCase[1]); got != testCase[2] {
+			t.Errorf("%q: got %q, want %q", testCase[0], got, testCase[2])
 		}
 	}
 }
@@ -367,10 +367,10 @@ func TestSecurityDestinationGetsCleanedTraceAfterCentral503(t *testing.T) {
 	transport.result = delivery.Retry
 	transport.reason = "timeout"
 	body := make(chan []byte, 1)
-	destination := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		value, _ := io.ReadAll(r.Body)
+	destination := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		value, _ := io.ReadAll(request.Body)
 		body <- value
-		w.WriteHeader(http.StatusAccepted)
+		writer.WriteHeader(http.StatusAccepted)
 	}))
 	defer destination.Close()
 	exporter, err := export.New(config.Export{TracesURL: destination.URL}, slog.Default())
@@ -401,10 +401,10 @@ func TestSecurityStandaloneExportGetsCleanedTrace(t *testing.T) {
 	server, _ := newTestServer(t)
 	server.transport = delivery.Noop{}
 	body := make(chan []byte, 1)
-	destination := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		value, _ := io.ReadAll(r.Body)
+	destination := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		value, _ := io.ReadAll(request.Body)
 		body <- value
-		w.WriteHeader(http.StatusAccepted)
+		writer.WriteHeader(http.StatusAccepted)
 	}))
 	defer destination.Close()
 	exporter, err := export.New(config.Export{TracesURL: destination.URL}, slog.Default())
@@ -429,10 +429,10 @@ func TestSecurityStandaloneExportGetsCleanedTrace(t *testing.T) {
 func TestRunServesAndStops(t *testing.T) {
 	server, transport := newTestServer(t)
 	server.pods.Set([]inventory.Pod{{Namespace: "shop", Name: "p", Workload: "p", Addresses: []netip.Addr{netip.MustParseAddr("127.0.0.1")}}})
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	shutdownContext, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	done := make(chan struct{})
-	go func() { server.Run(ctx); close(done) }()
+	go func() { server.Run(shutdownContext); close(done) }()
 	_, port, _ := strings.Cut(strings.TrimPrefix(server.Address(), "[::]"), ":")
 	answer, err := http.Post("http://127.0.0.1:"+port+otlp.TracesPath, "application/json", strings.NewReader(jsonRequest))
 	if err != nil {

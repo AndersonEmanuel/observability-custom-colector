@@ -38,26 +38,26 @@ type envelope struct {
 // Build encodes the cycle as batches. It returns at least one: an empty batch still tells the
 // central instance that the cluster is reporting. The lists share MaxBatchBytes: a third each, or a
 // quarter when there are resources.
-func (b *Builder) Build(
+func (builder *Builder) Build(
 	samples []MetricSample, pods []PodStatus, events []Event, resources []ResourceStatus,
 ) ([][]byte, error) {
 	budget := MaxBatchBytes / 3
 	if len(resources) > 0 {
 		budget = MaxBatchBytes / 4
 	}
-	sampleParts, err := pack(samples, b.maxItems, budget)
+	sampleParts, err := pack(samples, builder.maxItems, budget)
 	if err != nil {
 		return nil, err
 	}
-	podParts, err := pack(pods, b.maxItems, budget)
+	podParts, err := pack(pods, builder.maxItems, budget)
 	if err != nil {
 		return nil, err
 	}
-	eventParts, err := pack(events, b.maxItems, budget)
+	eventParts, err := pack(events, builder.maxItems, budget)
 	if err != nil {
 		return nil, err
 	}
-	resourceParts, err := pack(resources, b.maxItems, budget)
+	resourceParts, err := pack(resources, builder.maxItems, budget)
 	if err != nil {
 		return nil, err
 	}
@@ -67,9 +67,9 @@ func (b *Builder) Build(
 		body, err := encode(envelope{
 			Version:          1,
 			BatchID:          newUUID(),
-			Sequence:         b.sequence,
-			CollectorVersion: b.version,
-			Cluster:          b.cluster,
+			Sequence:         builder.sequence,
+			CollectorVersion: builder.version,
+			Cluster:          builder.cluster,
 			Samples:          at(sampleParts, index),
 			Pods:             at(podParts, index),
 			Events:           at(eventParts, index),
@@ -78,7 +78,7 @@ func (b *Builder) Build(
 		if err != nil {
 			return nil, err
 		}
-		b.sequence++
+		builder.sequence++
 		batches = append(batches, body)
 	}
 	return batches, nil
@@ -135,9 +135,9 @@ func encodeTo(buffer *bytes.Buffer, value any) error {
 
 // newUUID returns a random (version 4) UUID. crypto/rand.Read never fails: it aborts the process.
 func newUUID() string {
-	var id [16]byte
-	_, _ = rand.Read(id[:])
-	id[6] = id[6]&0x0f | 0x40
-	id[8] = id[8]&0x3f | 0x80
-	return fmt.Sprintf("%x-%x-%x-%x-%x", id[:4], id[4:6], id[6:8], id[8:10], id[10:])
+	var identifier [16]byte
+	_, _ = rand.Read(identifier[:])
+	identifier[6] = identifier[6]&0x0f | 0x40
+	identifier[8] = identifier[8]&0x3f | 0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", identifier[:4], identifier[4:6], identifier[6:8], identifier[8:10], identifier[10:])
 }

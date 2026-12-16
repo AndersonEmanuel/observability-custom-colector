@@ -63,25 +63,25 @@ func New(settings config.Export, log *slog.Logger) (*Exporter, error) {
 	if err != nil {
 		return nil, err
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	e := &Exporter{urls: [3]string{settings.LogsURL, settings.TracesURL, settings.MetricsURL}, authPath: settings.AuthPath, tenant: settings.Tenant, client: httpClient, log: log, cancel: cancel}
-	for signal, endpoint := range e.urls {
+	shutdownContext, cancel := context.WithCancel(context.Background())
+	exporter := &Exporter{urls: [3]string{settings.LogsURL, settings.TracesURL, settings.MetricsURL}, authPath: settings.AuthPath, tenant: settings.Tenant, client: httpClient, log: log, cancel: cancel}
+	for signal, endpoint := range exporter.urls {
 		if endpoint == "" {
 			continue
 		}
-		e.notify[signal] = make(chan struct{}, 1)
-		e.wg.Add(1)
-		go e.worker(ctx, signal)
+		exporter.notify[signal] = make(chan struct{}, 1)
+		exporter.wg.Add(1)
+		go exporter.worker(shutdownContext, signal)
 	}
-	return e, nil
+	return exporter, nil
 }
 
 // Close stops accepting work, drains queued requests for up to five seconds, then cancels.
-func (e *Exporter) Close() {
-	e.closeOnce.Do(func() {
-		e.mu.Lock()
-		e.closing = true
-		for _, notify := range e.notify {
+func (exporter *Exporter) Close() {
+	exporter.closeOnce.Do(func() {
+		exporter.mu.Lock()
+		exporter.closing = true
+		for _, notify := range exporter.notify {
 			if notify != nil {
 				select {
 				case notify <- struct{}{}:
@@ -89,167 +89,167 @@ func (e *Exporter) Close() {
 				}
 			}
 		}
-		e.mu.Unlock()
+		exporter.mu.Unlock()
 		done := make(chan struct{})
-		go func() { e.wg.Wait(); close(done) }()
+		go func() { exporter.wg.Wait(); close(done) }()
 		select {
 		case <-done:
 		case <-time.After(5 * time.Second):
-			e.cancel()
+			exporter.cancel()
 			<-done
 		}
-		e.client.close()
+		exporter.client.close()
 	})
 }
 
 // OfferLogs queues logs without blocking and without returning an error.
-func (e *Exporter) OfferLogs(value otlp.LogsRequest) {
-	e.offer(0, func() []byte { return encodeLogs(value) }, countLogs(value))
+func (exporter *Exporter) OfferLogs(value otlp.LogsRequest) {
+	exporter.offer(0, func() []byte { return encodeLogs(value) }, countLogs(value))
 }
 
 // OfferTraces queues traces without blocking and without returning an error.
-func (e *Exporter) OfferTraces(value otlp.TracesRequest) {
-	e.offer(1, func() []byte { return encodeTraces(value) }, countTraces(value))
+func (exporter *Exporter) OfferTraces(value otlp.TracesRequest) {
+	exporter.offer(1, func() []byte { return encodeTraces(value) }, countTraces(value))
 }
 
 // OfferMetrics queues metrics without blocking and without returning an error.
-func (e *Exporter) OfferMetrics(value []telemetry.MetricSample) {
-	e.mu.Lock()
-	if e.urls[2] == "" {
-		e.mu.Unlock()
+func (exporter *Exporter) OfferMetrics(value []telemetry.MetricSample) {
+	exporter.mu.Lock()
+	if exporter.urls[2] == "" {
+		exporter.mu.Unlock()
 		return
 	}
 	// Counted here and not when the request is encoded: a dropped request loses no CPU time.
-	cpu := e.cpu.update(value)
-	e.mu.Unlock()
-	e.offer(2, func() []byte { return encodeMetrics(value, cpu) }, len(value))
+	cpu := exporter.cpu.update(value)
+	exporter.mu.Unlock()
+	exporter.offer(2, func() []byte { return encodeMetrics(value, cpu) }, len(value))
 }
 
-func (e *Exporter) offer(signal int, encode func() []byte, count int) {
-	e.mu.Lock()
-	if e.urls[signal] == "" {
-		e.mu.Unlock()
+func (exporter *Exporter) offer(signal int, encode func() []byte, count int) {
+	exporter.mu.Lock()
+	if exporter.urls[signal] == "" {
+		exporter.mu.Unlock()
 		return
 	}
-	if e.closing {
-		e.queues[signal].dropped += count
-		e.mu.Unlock()
-		e.log.Warn("collector export dropped", "signal", signalName(signal), "reason", "closed")
+	if exporter.closing {
+		exporter.queues[signal].dropped += count
+		exporter.mu.Unlock()
+		exporter.log.Warn("collector export dropped", "signal", signalName(signal), "reason", "closed")
 		return
 	}
-	e.mu.Unlock()
+	exporter.mu.Unlock()
 	body := encode()
 	if len(body) == 0 {
 		return
 	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.closing {
-		e.queues[signal].dropped += count
-		e.queues[signal].reason = "closed"
-		e.log.Warn("collector export dropped", "signal", signalName(signal), "reason", "closed")
+	exporter.mu.Lock()
+	defer exporter.mu.Unlock()
+	if exporter.closing {
+		exporter.queues[signal].dropped += count
+		exporter.queues[signal].reason = "closed"
+		exporter.log.Warn("collector export dropped", "signal", signalName(signal), "reason", "closed")
 		return
 	}
-	for e.totalBytes()+len(body) > maxQueueBytes && len(e.queues[signal].items) > 0 {
-		old := e.queues[signal].items[0]
-		e.queues[signal].items[0] = item{}
-		e.queues[signal].items = e.queues[signal].items[1:]
-		e.queues[signal].bytes -= len(old.body)
-		e.queues[signal].dropped += old.count
-		e.queues[signal].reason = "queue full"
+	for exporter.totalBytes()+len(body) > maxQueueBytes && len(exporter.queues[signal].items) > 0 {
+		old := exporter.queues[signal].items[0]
+		exporter.queues[signal].items[0] = item{}
+		exporter.queues[signal].items = exporter.queues[signal].items[1:]
+		exporter.queues[signal].bytes -= len(old.body)
+		exporter.queues[signal].dropped += old.count
+		exporter.queues[signal].reason = "queue full"
 	}
-	if e.totalBytes()+len(body) > maxQueueBytes {
-		e.queues[signal].dropped += count
-		e.queues[signal].reason = "queue full"
+	if exporter.totalBytes()+len(body) > maxQueueBytes {
+		exporter.queues[signal].dropped += count
+		exporter.queues[signal].reason = "queue full"
 		return
 	}
-	e.queues[signal].items = append(e.queues[signal].items, item{body, count})
-	e.queues[signal].bytes += len(body)
+	exporter.queues[signal].items = append(exporter.queues[signal].items, item{body, count})
+	exporter.queues[signal].bytes += len(body)
 	select {
-	case e.notify[signal] <- struct{}{}:
+	case exporter.notify[signal] <- struct{}{}:
 	default:
 	}
 }
 
-func (e *Exporter) totalBytes() int {
-	total := e.inflight
-	for _, q := range e.queues {
-		total += q.bytes
+func (exporter *Exporter) totalBytes() int {
+	total := exporter.inflight
+	for _, queue := range exporter.queues {
+		total += queue.bytes
 	}
 	return total
 }
 
-func (e *Exporter) worker(ctx context.Context, signal int) {
-	defer e.wg.Done()
+func (exporter *Exporter) worker(workerContext context.Context, signal int) {
+	defer exporter.wg.Done()
 	ticker := time.NewTicker(time.Minute)
 	defer ticker.Stop()
 	for {
 		select {
-		case <-e.notify[signal]:
+		case <-exporter.notify[signal]:
 			for {
-				if !e.deliverOne(ctx, signal) {
+				if !exporter.deliverOne(workerContext, signal) {
 					break
 				}
 			}
 		case <-ticker.C:
-			e.report(signal)
-		case <-ctx.Done():
-			e.dropAll(signal, "canceled")
-			e.report(signal)
+			exporter.report(signal)
+		case <-workerContext.Done():
+			exporter.dropAll(signal, "canceled")
+			exporter.report(signal)
 			return
 		}
-		e.mu.Lock()
-		closing, empty := e.closing, len(e.queues[signal].items) == 0
-		e.mu.Unlock()
+		exporter.mu.Lock()
+		closing, empty := exporter.closing, len(exporter.queues[signal].items) == 0
+		exporter.mu.Unlock()
 		if closing && empty {
-			e.report(signal)
+			exporter.report(signal)
 			return
 		}
 	}
 }
 
-func (e *Exporter) deliverOne(ctx context.Context, signal int) bool {
-	e.mu.Lock()
-	if len(e.queues[signal].items) == 0 {
-		e.mu.Unlock()
+func (exporter *Exporter) deliverOne(requestContext context.Context, signal int) bool {
+	exporter.mu.Lock()
+	if len(exporter.queues[signal].items) == 0 {
+		exporter.mu.Unlock()
 		return false
 	}
-	current := e.queues[signal].items[0]
-	e.queues[signal].items[0] = item{}
-	e.queues[signal].items = e.queues[signal].items[1:]
-	e.queues[signal].bytes -= len(current.body)
-	e.inflight += len(current.body)
-	e.mu.Unlock()
-	ok, reason := e.client.send(ctx, e.urls[signal], e.authPath, e.tenant, current.body)
-	e.mu.Lock()
-	e.inflight -= len(current.body)
+	current := exporter.queues[signal].items[0]
+	exporter.queues[signal].items[0] = item{}
+	exporter.queues[signal].items = exporter.queues[signal].items[1:]
+	exporter.queues[signal].bytes -= len(current.body)
+	exporter.inflight += len(current.body)
+	exporter.mu.Unlock()
+	ok, reason := exporter.client.send(requestContext, exporter.urls[signal], exporter.authPath, exporter.tenant, current.body)
+	exporter.mu.Lock()
+	exporter.inflight -= len(current.body)
 	if ok {
-		e.queues[signal].sent += current.count
+		exporter.queues[signal].sent += current.count
 	} else {
-		e.queues[signal].dropped += current.count
-		e.queues[signal].reason = reason
+		exporter.queues[signal].dropped += current.count
+		exporter.queues[signal].reason = reason
 	}
-	e.mu.Unlock()
+	exporter.mu.Unlock()
 	return true
 }
 
-func (e *Exporter) dropAll(signal int, reason string) {
-	e.mu.Lock()
-	for _, current := range e.queues[signal].items {
-		e.queues[signal].dropped += current.count
+func (exporter *Exporter) dropAll(signal int, reason string) {
+	exporter.mu.Lock()
+	for _, current := range exporter.queues[signal].items {
+		exporter.queues[signal].dropped += current.count
 	}
-	e.queues[signal].items = nil
-	e.queues[signal].bytes = 0
-	e.queues[signal].reason = reason
-	e.mu.Unlock()
+	exporter.queues[signal].items = nil
+	exporter.queues[signal].bytes = 0
+	exporter.queues[signal].reason = reason
+	exporter.mu.Unlock()
 }
-func (e *Exporter) report(signal int) {
-	e.mu.Lock()
-	sent, dropped, reason := e.queues[signal].sent, e.queues[signal].dropped, e.queues[signal].reason
-	e.queues[signal].sent, e.queues[signal].dropped, e.queues[signal].reason = 0, 0, ""
-	e.mu.Unlock()
+func (exporter *Exporter) report(signal int) {
+	exporter.mu.Lock()
+	sent, dropped, reason := exporter.queues[signal].sent, exporter.queues[signal].dropped, exporter.queues[signal].reason
+	exporter.queues[signal].sent, exporter.queues[signal].dropped, exporter.queues[signal].reason = 0, 0, ""
+	exporter.mu.Unlock()
 	if sent > 0 || dropped > 0 {
-		e.log.Info("collector export", "signal", signalName(signal), "sent", sent, "dropped", dropped, "reason", reason)
+		exporter.log.Info("collector export", "signal", signalName(signal), "sent", sent, "dropped", dropped, "reason", reason)
 	}
 }
 func signalName(signal int) string {

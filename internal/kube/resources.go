@@ -34,9 +34,9 @@ type StateCondition struct {
 type present bool
 
 // UnmarshalJSON implements json.Unmarshaler.
-func (p *present) UnmarshalJSON(raw []byte) error {
+func (presentValue *present) UnmarshalJSON(raw []byte) error {
 	compact := bytes.Join(bytes.Fields(raw), nil)
-	*p = present(!slices.Contains([]string{"null", "{}", "[]", `""`, "false"}, string(compact)))
+	*presentValue = present(!slices.Contains([]string{"null", "{}", "[]", `""`, "false"}, string(compact)))
 	return nil
 }
 
@@ -94,9 +94,9 @@ type Ingress struct {
 }
 
 // Backends are the Services the ingress names, each once. Backends of another kind are left out.
-func (i Ingress) Backends() []string {
-	names := []string{i.Spec.DefaultBackend.Service.Name}
-	for _, rule := range i.Spec.Rules {
+func (ingress Ingress) Backends() []string {
+	names := []string{ingress.Spec.DefaultBackend.Service.Name}
+	for _, rule := range ingress.Spec.Rules {
 		for _, path := range rule.HTTP.Paths {
 			names = append(names, path.Backend.Service.Name)
 		}
@@ -128,9 +128,9 @@ type Route struct {
 }
 
 // Backends are the Services the route names, each once.
-func (r Route) Backends() []string {
+func (route Route) Backends() []string {
 	var names []string
-	for _, backend := range append([]routeBackend{r.Spec.To}, r.Spec.AlternateBackends...) {
+	for _, backend := range append([]routeBackend{route.Spec.To}, route.Spec.AlternateBackends...) {
 		if backend.Kind == "" || backend.Kind == "Service" {
 			names = append(names, backend.Name)
 		}
@@ -152,8 +152,8 @@ type Service struct {
 }
 
 // NeedsEndpoints is false for a Service that Kubernetes does not connect to pods by itself.
-func (s Service) NeedsEndpoints() bool {
-	return bool(s.Spec.Selector) && s.Spec.Type != "ExternalName"
+func (service Service) NeedsEndpoints() bool {
+	return bool(service.Spec.Selector) && service.Spec.Type != "ExternalName"
 }
 
 // Workload is a Deployment, StatefulSet, DaemonSet or OpenShift DeploymentConfig.
@@ -172,14 +172,14 @@ type Workload struct {
 }
 
 // Replicas returns how many pods are wanted and available.
-func (w Workload) Replicas() (desired, available int64) {
-	if w.Kind == "daemonsets" {
-		return w.Status.DesiredNumberScheduled, w.Status.NumberAvailable
+func (workload Workload) Replicas() (desired, available int64) {
+	if workload.Kind == "daemonsets" {
+		return workload.Status.DesiredNumberScheduled, workload.Status.NumberAvailable
 	}
-	if w.Spec.Replicas == nil {
-		return 1, w.Status.AvailableReplicas
+	if workload.Spec.Replicas == nil {
+		return 1, workload.Status.AvailableReplicas
 	}
-	return *w.Spec.Replicas, w.Status.AvailableReplicas
+	return *workload.Spec.Replicas, workload.Status.AvailableReplicas
 }
 
 // Autoscaler is a HorizontalPodAutoscaler.
@@ -247,8 +247,8 @@ type Build struct {
 }
 
 // config is the BuildConfig that made the build, or empty.
-func (b Build) config() string {
-	for _, owner := range b.OwnerReferences {
+func (build Build) config() string {
+	for _, owner := range build.OwnerReferences {
 		if owner.Kind == "BuildConfig" && telemetry.ValidName(owner.Name) {
 			return owner.Name
 		}
@@ -257,11 +257,11 @@ func (b Build) config() string {
 }
 
 // after puts the builds of one BuildConfig in order. The name decides between equal times.
-func (b Build) after(other Build) bool {
-	if order := b.Status.FinishedAt.Compare(other.Status.FinishedAt); order != 0 {
+func (build Build) after(other Build) bool {
+	if order := build.Status.FinishedAt.Compare(other.Status.FinishedAt); order != 0 {
 		return order > 0
 	}
-	return b.Name > other.Name
+	return build.Name > other.Name
 }
 
 // ImageStream is an OpenShift ImageStream.
@@ -353,99 +353,99 @@ type Resources struct {
 }
 
 // ReadResources lists the given kinds, named as in the Kubernetes API, in every namespace. What
-// cannot be read is left out and named in Failures. It fails only when ctx is done. Like Read, it
+// cannot be read is left out and named in Failures. It fails only when cycleContext is done. Like Read, it
 // is not safe for concurrent use: give it a Client of its own.
-func (c *Client) ReadResources(ctx context.Context, kinds []string) (*Resources, error) {
-	r := &resourceReader{ctx: ctx, client: c, state: &Resources{
+func (client *Client) ReadResources(cycleContext context.Context, kinds []string) (*Resources, error) {
+	resourceReader := &resourceReader{cycleContext: cycleContext, client: client, state: &Resources{
 		Services: map[ObjectKey]Service{}, ReadyEndpoints: map[ObjectKey]int{}, VolumeUsage: map[ObjectKey]VolumeUsage{},
 		LastBuilds: map[ObjectKey]Build{},
 		ServicesIn: map[string]bool{}, EndpointsIn: map[string]bool{},
 		ReportServices: slices.Contains(kinds, "services"),
 	}}
-	c.skipped = 0
+	client.skipped = 0
 	for _, kind := range kinds {
-		r.read(kind)
+		resourceReader.read(kind)
 	}
-	if c.volumeUsage != nil {
-		c.volumeUsage.read(ctx, r.state)
+	if client.volumeUsage != nil {
+		client.volumeUsage.read(cycleContext, resourceReader.state)
 	}
-	if r.state.ReportServices || slices.Contains(kinds, "ingresses") || slices.Contains(kinds, "routes") {
-		r.readServices()
+	if resourceReader.state.ReportServices || slices.Contains(kinds, "ingresses") || slices.Contains(kinds, "routes") {
+		resourceReader.readServices()
 	}
-	if err := ctx.Err(); err != nil {
+	if err := cycleContext.Err(); err != nil {
 		return nil, err
 	}
-	r.state.Skipped = c.skipped
-	return r.state, nil
+	resourceReader.state.Skipped = client.skipped
+	return resourceReader.state, nil
 }
 
 type resourceReader struct {
-	ctx    context.Context
-	client *Client
-	state  *Resources
-	items  int // of every kind together
+	cycleContext context.Context
+	client       *Client
+	state        *Resources
+	items        int // of every kind together
 }
 
-func (r *resourceReader) read(kind string) {
-	state := r.state
+func (resourceReader *resourceReader) read(kind string) {
+	state := resourceReader.state
 	switch kind {
 	case "persistentvolumeclaims":
-		each(r, "/api/v1", kind, func(o *Claim) { state.Claims = append(state.Claims, *o) })
+		each(resourceReader, "/api/v1", kind, func(claim *Claim) { state.Claims = append(state.Claims, *claim) })
 	case "ingresses":
-		each(r, "/apis/networking.k8s.io/v1", kind, func(o *Ingress) { state.Ingresses = append(state.Ingresses, *o) })
+		each(resourceReader, "/apis/networking.k8s.io/v1", kind, func(ingress *Ingress) { state.Ingresses = append(state.Ingresses, *ingress) })
 	case "routes":
-		each(r, "/apis/route.openshift.io/v1", kind, func(o *Route) { state.Routes = append(state.Routes, *o) })
+		each(resourceReader, "/apis/route.openshift.io/v1", kind, func(route *Route) { state.Routes = append(state.Routes, *route) })
 	case "deployments", "statefulsets", "daemonsets":
-		each(r, "/apis/apps/v1", kind, func(o *Workload) {
-			o.Kind = kind
-			state.Workloads = append(state.Workloads, *o)
+		each(resourceReader, "/apis/apps/v1", kind, func(workload *Workload) {
+			workload.Kind = kind
+			state.Workloads = append(state.Workloads, *workload)
 		})
 	case "horizontalpodautoscalers":
-		each(r, "/apis/autoscaling/v2", kind, func(o *Autoscaler) { state.Autoscalers = append(state.Autoscalers, *o) })
+		each(resourceReader, "/apis/autoscaling/v2", kind, func(autoscaler *Autoscaler) { state.Autoscalers = append(state.Autoscalers, *autoscaler) })
 	case "cronjobs":
-		each(r, "/apis/batch/v1", kind, func(o *CronJob) { state.CronJobs = append(state.CronJobs, *o) })
+		each(resourceReader, "/apis/batch/v1", kind, func(job *CronJob) { state.CronJobs = append(state.CronJobs, *job) })
 	case "resourcequotas":
-		each(r, "/api/v1", kind, func(o *Quota) { state.Quotas = append(state.Quotas, *o) })
+		each(resourceReader, "/api/v1", kind, func(quota *Quota) { state.Quotas = append(state.Quotas, *quota) })
 	case "deploymentconfigs":
-		each(r, "/apis/apps.openshift.io/v1", kind, func(o *Workload) {
-			o.Kind = kind
-			state.Workloads = append(state.Workloads, *o)
+		each(resourceReader, "/apis/apps.openshift.io/v1", kind, func(workload *Workload) {
+			workload.Kind = kind
+			state.Workloads = append(state.Workloads, *workload)
 		})
 	case "jobs":
-		each(r, "/apis/batch/v1", kind, func(o *Job) {
+		each(resourceReader, "/apis/batch/v1", kind, func(job *Job) {
 			// The state of the CronJob already tells about its jobs.
-			if !slices.ContainsFunc(o.OwnerReferences, func(owner Owner) bool { return owner.Kind == "CronJob" }) {
-				state.Jobs = append(state.Jobs, *o)
+			if !slices.ContainsFunc(job.OwnerReferences, func(owner Owner) bool { return owner.Kind == "CronJob" }) {
+				state.Jobs = append(state.Jobs, *job)
 			}
 		})
 	case "poddisruptionbudgets":
-		each(r, "/apis/policy/v1", kind, func(o *DisruptionBudget) { state.Budgets = append(state.Budgets, *o) })
+		each(resourceReader, "/apis/policy/v1", kind, func(budget *DisruptionBudget) { state.Budgets = append(state.Budgets, *budget) })
 	case "builds":
-		each(r, "/apis/build.openshift.io/v1", kind, func(o *Build) {
-			key := ObjectKey{o.Namespace, o.config()}
+		each(resourceReader, "/apis/build.openshift.io/v1", kind, func(build *Build) {
+			key := ObjectKey{build.Namespace, build.config()}
 			last, known := state.LastBuilds[key]
-			if key.Name != "" && !o.Status.FinishedAt.IsZero() && (!known || o.after(last)) {
-				state.LastBuilds[key] = *o
+			if key.Name != "" && !build.Status.FinishedAt.IsZero() && (!known || build.after(last)) {
+				state.LastBuilds[key] = *build
 			}
 		})
 	case "imagestreams":
-		each(r, "/apis/image.openshift.io/v1", kind, func(o *ImageStream) { state.ImageStreams = append(state.ImageStreams, *o) })
+		each(resourceReader, "/apis/image.openshift.io/v1", kind, func(stream *ImageStream) { state.ImageStreams = append(state.ImageStreams, *stream) })
 	case "certificates":
-		each(r, "/apis/cert-manager.io/v1", kind, func(o *Certificate) { state.Certificates = append(state.Certificates, *o) })
+		each(resourceReader, "/apis/cert-manager.io/v1", kind, func(certificate *Certificate) { state.Certificates = append(state.Certificates, *certificate) })
 	case "httproutes":
-		each(r, "/apis/gateway.networking.k8s.io/v1", kind, func(o *HTTPRoute) { state.HTTPRoutes = append(state.HTTPRoutes, *o) })
+		each(resourceReader, "/apis/gateway.networking.k8s.io/v1", kind, func(route *HTTPRoute) { state.HTTPRoutes = append(state.HTTPRoutes, *route) })
 	}
 }
 
-func (r *resourceReader) readServices() {
-	state := r.state
-	state.ServicesIn = each(r, "/api/v1", "services", func(o *Service) {
-		state.Services[ObjectKey{o.Namespace, o.Name}] = *o
+func (resourceReader *resourceReader) readServices() {
+	state := resourceReader.state
+	state.ServicesIn = each(resourceReader, "/api/v1", "services", func(service *Service) {
+		state.Services[ObjectKey{service.Namespace, service.Name}] = *service
 	})
-	state.EndpointsIn = each(r, "/apis/discovery.k8s.io/v1", "endpointslices", func(o *endpointSlice) {
-		for _, endpoint := range o.Endpoints {
+	state.EndpointsIn = each(resourceReader, "/apis/discovery.k8s.io/v1", "endpointslices", func(endpointSlice *endpointSlice) {
+		for _, endpoint := range endpointSlice.Endpoints {
 			if endpoint.Conditions.Ready == nil || *endpoint.Conditions.Ready {
-				state.ReadyEndpoints[ObjectKey{o.Metadata.Namespace, o.Metadata.Labels.Service}]++
+				state.ReadyEndpoints[ObjectKey{endpointSlice.Metadata.Namespace, endpointSlice.Metadata.Labels.Service}]++
 			}
 		}
 	})
@@ -455,9 +455,11 @@ type identified interface {
 	identity() (namespace, name string)
 }
 
-func (m *ResourceMeta) identity() (namespace, name string) { return m.Namespace, m.Name }
-func (e *endpointSlice) identity() (namespace, name string) {
-	return e.Metadata.Namespace, e.Metadata.Name
+func (resourceMeta *ResourceMeta) identity() (namespace, name string) {
+	return resourceMeta.Namespace, resourceMeta.Name
+}
+func (endpointSlice *endpointSlice) identity() (namespace, name string) {
+	return endpointSlice.Metadata.Namespace, endpointSlice.Metadata.Name
 }
 
 // each calls keep for every valid object of one kind, up to the item cap, and returns the
@@ -465,30 +467,30 @@ func (e *endpointSlice) identity() (namespace, name string) {
 func each[T any, P interface {
 	*T
 	identified
-}](r *resourceReader, base, kind string, keep func(P)) map[string]bool {
+}](resourceReader *resourceReader, base, kind string, keep func(P)) map[string]bool {
 	complete := map[string]bool{}
-	for _, namespace := range r.client.namespaces {
-		if r.ctx.Err() != nil {
+	for _, namespace := range resourceReader.client.namespaces {
+		if resourceReader.cycleContext.Err() != nil {
 			return complete
 		}
-		skipped := r.client.skipped
+		skipped := resourceReader.client.skipped
 		path := base + "/namespaces/" + url.PathEscape(namespace) + "/" + kind
-		err := listNamespace(r.ctx, r.client, kind, path, func(object *T) {
+		err := listNamespace(resourceReader.cycleContext, resourceReader.client, kind, path, func(object *T) {
 			in, name := P(object).identity()
-			if !telemetry.ValidName(name) || in != namespace || r.items >= r.client.maxItems {
-				r.client.skipped++
+			if !telemetry.ValidName(name) || in != namespace || resourceReader.items >= resourceReader.client.maxItems {
+				resourceReader.client.skipped++
 				return
 			}
-			r.items++
+			resourceReader.items++
 			keep(object)
 		})
 		if failure, ok := errors.AsType[*Error](err); ok {
 			if failure.Reason != "http_404" { // 404: the cluster does not have this API
-				r.state.Failures = append(r.state.Failures, ReadFailure{kind, namespace, failure.Reason})
+				resourceReader.state.Failures = append(resourceReader.state.Failures, ReadFailure{kind, namespace, failure.Reason})
 			}
 			continue
 		}
-		complete[namespace] = err == nil && skipped == r.client.skipped
+		complete[namespace] = err == nil && skipped == resourceReader.client.skipped
 	}
 	return complete
 }

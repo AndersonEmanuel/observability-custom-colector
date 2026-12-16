@@ -24,10 +24,10 @@ const (
 
 // field is one protobuf field: number holds a varint or fixed value, bytes a nested one.
 type field struct {
-	id     uint64
-	wire   uint64
-	number uint64
-	bytes  []byte
+	fieldNumber uint64
+	wire        uint64
+	number      uint64
+	bytes       []byte
 }
 
 // eachField calls visit for every field of one message.
@@ -38,7 +38,7 @@ func eachField(data []byte, visit func(field) error) error {
 			return errProtobuf
 		}
 		data = data[size:]
-		item := field{id: tag >> 3, wire: tag & 7}
+		item := field{fieldNumber: tag >> 3, wire: tag & 7}
 		switch item.wire {
 		case wireVarint:
 			item.number, size = binary.Uvarint(data)
@@ -83,17 +83,17 @@ func submessage(item field, visit func(field) error) error {
 
 func decodeProtobuf(data []byte, out *collected) error {
 	return eachField(data, func(item field) error {
-		if item.id != 1 {
+		if item.fieldNumber != 1 {
 			return nil
 		}
 		// The resource can come after its spans, so it is read in a pass of its own.
 		resource := map[string]string{}
 		err := submessage(item, func(part field) error {
-			if part.id != 1 {
+			if part.fieldNumber != 1 {
 				return nil
 			}
 			return submessage(part, func(attribute field) error {
-				if attribute.id != 1 {
+				if attribute.fieldNumber != 1 {
 					return nil
 				}
 				return addAttribute(attribute, resource)
@@ -104,11 +104,11 @@ func decodeProtobuf(data []byte, out *collected) error {
 		}
 		group := out.group(resource)
 		return submessage(item, func(part field) error {
-			if part.id != 2 {
+			if part.fieldNumber != 2 {
 				return nil
 			}
 			return submessage(part, func(scope field) error {
-				if scope.id != 2 {
+				if scope.fieldNumber != 2 {
 					return nil
 				}
 				raw, err := protobufSpan(scope)
@@ -124,7 +124,7 @@ func decodeProtobuf(data []byte, out *collected) error {
 func protobufSpan(item field) (rawSpan, error) {
 	span := rawSpan{attributes: map[string]string{}}
 	err := submessage(item, func(part field) error {
-		switch part.id {
+		switch part.fieldNumber {
 		case 1:
 			span.traceID = hex.EncodeToString(part.bytes[:min(len(part.bytes), 17)])
 		case 2:
@@ -145,7 +145,7 @@ func protobufSpan(item field) (rawSpan, error) {
 			return protobufEvent(part, &span)
 		case 15:
 			return submessage(part, func(status field) error {
-				switch status.id {
+				switch status.fieldNumber {
 				case 2:
 					span.statusMessage = string(status.bytes)
 				case 3:
@@ -164,7 +164,7 @@ func protobufEvent(item field, span *rawSpan) error {
 	attributes := map[string]string{}
 	name := ""
 	err := submessage(item, func(part field) error {
-		switch part.id {
+		switch part.fieldNumber {
 		case 2:
 			name = string(part.bytes)
 		case 3:
@@ -180,12 +180,12 @@ func protobufEvent(item field, span *rawSpan) error {
 func addAttribute(item field, attributes map[string]string) error {
 	key, value, known := "", "", false
 	err := submessage(item, func(part field) error {
-		switch part.id {
+		switch part.fieldNumber {
 		case 1:
 			key = string(part.bytes)
 		case 2:
 			return submessage(part, func(content field) error {
-				switch content.id {
+				switch content.fieldNumber {
 				case 1:
 					value, known = string(content.bytes), true
 				case 2:

@@ -77,7 +77,7 @@ type Report struct {
 	MetricsAvailable, MetricsEnabled                       bool
 }
 
-// Run collects every interval until ctx is done. A failed cycle is retried at the next interval.
+// Run collects every interval until cycleContext is done. A failed cycle is retried at the next interval.
 func (loop *Loop) Run(cycleContext context.Context, interval time.Duration) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()

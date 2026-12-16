@@ -11,12 +11,12 @@ import (
 // flexible is a 64-bit integer that OTLP JSON writes as a string and some senders as a number.
 type flexible uint64
 
-func (f *flexible) UnmarshalJSON(raw []byte) error {
+func (flexibleValue *flexible) UnmarshalJSON(raw []byte) error {
 	value, err := strconv.ParseUint(strings.Trim(string(raw), `"`), 10, 64)
 	if err != nil {
 		return errJSON
 	}
-	*f = flexible(value)
+	*flexibleValue = flexible(value)
 	return nil
 }
 

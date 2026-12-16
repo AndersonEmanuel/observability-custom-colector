@@ -35,8 +35,8 @@ func TestSecurityParseQuantityRefusesMalformedValues(t *testing.T) {
 }
 
 func TestWorkload(t *testing.T) {
-	owned := func(name, kind, owner, uid string) Metadata {
-		return Metadata{Name: name, OwnerReferences: []Owner{{Kind: kind, Name: owner, UID: uid}}}
+	owned := func(name, kind, owner, uniqueIdentifier string) Metadata {
+		return Metadata{Name: name, OwnerReferences: []Owner{{Kind: kind, Name: owner, UID: uniqueIdentifier}}}
 	}
 	owners := Controllers{
 		"rs":   owned("pay-7d9", "Deployment", "pay", "dep"),
@@ -77,14 +77,14 @@ func newTestClient(t *testing.T, maxItems int, handler http.HandlerFunc) (*Clien
 	server := httptest.NewTLSServer(handler)
 	t.Cleanup(server.Close)
 	dir := t.TempDir()
-	token, ca := filepath.Join(dir, "token"), filepath.Join(dir, "ca.crt")
+	token, certificateAuthority := filepath.Join(dir, "token"), filepath.Join(dir, "ca.crt")
 	certificate := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw})
-	for path, content := range map[string][]byte{token: []byte("first\n"), ca: certificate} {
+	for path, content := range map[string][]byte{token: []byte("first\n"), certificateAuthority: certificate} {
 		if err := os.WriteFile(path, content, 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
-	client, err := NewClient(server.URL, token, ca, []string{"shop", "pay"}, maxItems)
+	client, err := NewClient(server.URL, token, certificateAuthority, []string{"shop", "pay"}, maxItems)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -101,20 +101,20 @@ func readPods(t *testing.T, client *Client) ([]Pod, int, error) {
 
 // answerByPath answers 403 for the paths that hold one of the fragments, and one object elsewhere.
 func answerByPath(forbidden ...string) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
+	return func(writer http.ResponseWriter, request *http.Request) {
 		for _, fragment := range forbidden {
-			if strings.Contains(r.URL.Path, fragment) {
-				http.Error(w, "SENTINEL", http.StatusForbidden)
+			if strings.Contains(request.URL.Path, fragment) {
+				http.Error(writer, "SENTINEL", http.StatusForbidden)
 				return
 			}
 		}
-		_, _ = fmt.Fprintf(w, `{"items":[{"metadata":{"name":"one","namespace":%q}}]}`, strings.Split(
-			strings.SplitN(r.URL.Path, "/namespaces/", 2)[1], "/")[0])
+		_, _ = fmt.Fprintf(writer, `{"items":[{"metadata":{"name":"one","namespace":%q}}]}`, strings.Split(
+			strings.SplitN(request.URL.Path, "/namespaces/", 2)[1], "/")[0])
 	}
 }
 
 func TestReadSkipsTheNamespacesWithoutPermission(t *testing.T) {
-	for _, c := range []struct {
+	for _, testCase := range []struct {
 		forbidden        []string
 		pods, metrics    int
 		events, skippedN int
@@ -126,25 +126,25 @@ func TestReadSkipsTheNamespacesWithoutPermission(t *testing.T) {
 		{[]string{"metrics.k8s.io/v1beta1/namespaces/shop/"}, 2, 1, 2, 0},
 		{[]string{"/shop/events"}, 2, 2, 1, 0},
 	} {
-		client, _ := newTestClient(t, 10, answerByPath(c.forbidden...))
+		client, _ := newTestClient(t, 10, answerByPath(testCase.forbidden...))
 		state, err := client.Read(t.Context())
 		if err != nil {
-			t.Fatalf("%v: %v", c.forbidden, err)
+			t.Fatalf("%v: %v", testCase.forbidden, err)
 		}
-		if len(state.Pods) != c.pods || len(state.MetricsIn) != c.metrics || len(state.Events) != c.events ||
-			len(state.Forbidden) != c.skippedN {
-			t.Errorf("%v: got %+v", c.forbidden, state)
+		if len(state.Pods) != testCase.pods || len(state.MetricsIn) != testCase.metrics || len(state.Events) != testCase.events ||
+			len(state.Forbidden) != testCase.skippedN {
+			t.Errorf("%v: got %+v", testCase.forbidden, state)
 		}
 	}
 }
 
 func TestMetricsCanBeDisabledWithoutRequestingMetricsServer(t *testing.T) {
 	metricsRequests := 0
-	client, _ := newTestClient(t, 10, func(w http.ResponseWriter, r *http.Request) {
-		if strings.Contains(r.URL.Path, "metrics.k8s.io") {
+	client, _ := newTestClient(t, 10, func(writer http.ResponseWriter, request *http.Request) {
+		if strings.Contains(request.URL.Path, "metrics.k8s.io") {
 			metricsRequests++
 		}
-		_, _ = w.Write([]byte(`{"items":[]}`))
+		_, _ = writer.Write([]byte(`{"items":[]}`))
 	})
 	client.AllowMetrics(false)
 	if _, err := client.Read(t.Context()); err != nil {
@@ -173,9 +173,9 @@ func TestReadFailsWithoutAnyPermission(t *testing.T) {
 
 func TestLogsAreReadOnlyWhereAllowed(t *testing.T) {
 	var asked string
-	client, _ := newTestClient(t, 10, func(w http.ResponseWriter, r *http.Request) {
-		asked = r.URL.String()
-		_, _ = w.Write([]byte("line"))
+	client, _ := newTestClient(t, 10, func(writer http.ResponseWriter, request *http.Request) {
+		asked = request.URL.String()
+		_, _ = writer.Write([]byte("line"))
 	})
 	request := LogRequest{
 		Namespace: "shop", Pod: "pay-1", Container: "app", Previous: true, MaxBytes: 10,
@@ -203,14 +203,14 @@ func TestLogsAreReadOnlyWhereAllowed(t *testing.T) {
 
 func TestListReadsEveryPageOfTheAllowedNamespacesOnly(t *testing.T) {
 	var requests []string
-	client, _ := newTestClient(t, 100, func(w http.ResponseWriter, r *http.Request) {
-		requests = append(requests, r.Method+" "+r.URL.Path+" "+r.URL.Query().Get("continue"))
-		namespace := strings.Split(r.URL.Path, "/")[4]
+	client, _ := newTestClient(t, 100, func(writer http.ResponseWriter, request *http.Request) {
+		requests = append(requests, request.Method+" "+request.URL.Path+" "+request.URL.Query().Get("continue"))
+		namespace := strings.Split(request.URL.Path, "/")[4]
 		next, name := "", "two"
-		if r.URL.Query().Get("continue") == "" {
+		if request.URL.Query().Get("continue") == "" {
 			next, name = "page&2", "one"
 		}
-		_, _ = fmt.Fprintf(w, `{"kind":"PodList","items":[{"metadata":{"name":%q,"namespace":%q}}],"metadata":{"continue":%q}}`,
+		_, _ = fmt.Fprintf(writer, `{"kind":"PodList","items":[{"metadata":{"name":%q,"namespace":%q}}],"metadata":{"continue":%q}}`,
 			name, namespace, next)
 	})
 	pods, _, err := readPods(t, client)
@@ -225,12 +225,12 @@ func TestListReadsEveryPageOfTheAllowedNamespacesOnly(t *testing.T) {
 }
 
 func TestSecurityHostileObjectsAreSkippedOneByOne(t *testing.T) {
-	client, _ := newTestClient(t, 2, func(w http.ResponseWriter, r *http.Request) {
-		if strings.Contains(r.URL.Path, "/pay/") {
-			_, _ = w.Write([]byte(`{"items":null}`))
+	client, _ := newTestClient(t, 2, func(writer http.ResponseWriter, request *http.Request) {
+		if strings.Contains(request.URL.Path, "/pay/") {
+			_, _ = writer.Write([]byte(`{"items":null}`))
 			return
 		}
-		_, _ = w.Write([]byte(`{"items":[
+		_, _ = writer.Write([]byte(`{"items":[
 			{"metadata":{"name":"../etc","namespace":"shop"}},
 			{"metadata":{"name":"elsewhere","namespace":"kube-system"}},
 			{"metadata":{"name":7,"namespace":"shop"}},
@@ -249,12 +249,14 @@ func TestSecurityHostileObjectsAreSkippedOneByOne(t *testing.T) {
 
 func TestSecurityFailuresNeverCarryClusterText(t *testing.T) {
 	answers := map[string]http.HandlerFunc{
-		"http_401": func(w http.ResponseWriter, _ *http.Request) { http.Error(w, "SENTINEL", http.StatusUnauthorized) },
-		"http_302": func(w http.ResponseWriter, r *http.Request) { // never followed with the token
-			http.Redirect(w, r, "https://SENTINEL.example/", http.StatusFound)
+		"http_401": func(writer http.ResponseWriter, _ *http.Request) {
+			http.Error(writer, "SENTINEL", http.StatusUnauthorized)
 		},
-		"invalid_response": func(w http.ResponseWriter, _ *http.Request) {
-			_, _ = w.Write([]byte(`{"items":[{"metadata":{"name":"SENTINEL","namespace":"shop"}}`)) // cut
+		"http_302": func(writer http.ResponseWriter, request *http.Request) { // never followed with the token
+			http.Redirect(writer, request, "https://SENTINEL.example/", http.StatusFound)
+		},
+		"invalid_response": func(writer http.ResponseWriter, _ *http.Request) {
+			_, _ = writer.Write([]byte(`{"items":[{"metadata":{"name":"SENTINEL","namespace":"shop"}}`)) // cut
 		},
 	}
 	for want, handler := range answers {
@@ -265,7 +267,7 @@ func TestSecurityFailuresNeverCarryClusterText(t *testing.T) {
 		}
 	}
 	for _, body := range []string{"[]", `"x"`, "", "{\"items\":{}}", "\x00"} {
-		client, _ := newTestClient(t, 10, func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(body)) })
+		client, _ := newTestClient(t, 10, func(writer http.ResponseWriter, _ *http.Request) { _, _ = writer.Write([]byte(body)) })
 		if _, _, err := readPods(t, client); err == nil {
 			t.Errorf("%q was accepted as a list", body)
 		}
@@ -282,9 +284,9 @@ func TestAnUntrustedCertificateIsRefused(t *testing.T) {
 
 func TestARotatedTokenIsUsedWithoutARestart(t *testing.T) {
 	var tokens []string
-	client, token := newTestClient(t, 10, func(w http.ResponseWriter, r *http.Request) {
-		tokens = append(tokens, r.Header.Get("Authorization"))
-		_, _ = w.Write([]byte(`{"items":[]}`))
+	client, token := newTestClient(t, 10, func(writer http.ResponseWriter, request *http.Request) {
+		tokens = append(tokens, request.Header.Get("Authorization"))
+		_, _ = writer.Write([]byte(`{"items":[]}`))
 	})
 	client.namespaces = []string{"shop"}
 	if _, _, err := readPods(t, client); err != nil {
@@ -302,12 +304,12 @@ func TestARotatedTokenIsUsedWithoutARestart(t *testing.T) {
 }
 
 func TestMetrics(t *testing.T) {
-	client, _ := newTestClient(t, 10, func(w http.ResponseWriter, r *http.Request) {
+	client, _ := newTestClient(t, 10, func(writer http.ResponseWriter, request *http.Request) {
 		namespace, memory := "shop", "32Mi"
-		if strings.Contains(r.URL.Path, "/pay/") {
+		if strings.Contains(request.URL.Path, "/pay/") {
 			namespace, memory = "pay", "64Mi"
 		}
-		_, _ = fmt.Fprintf(w, `{"items":[{"metadata":{"name":"db-0","namespace":%q},"containers":[
+		_, _ = fmt.Fprintf(writer, `{"items":[{"metadata":{"name":"db-0","namespace":%q},"containers":[
 			{"name":"c","usage":{"memory":%q,"cpu":"5m"}},{"name":"bad","usage":{"memory":"nan","cpu":"1"}}]}]}`,
 			namespace, memory)
 	})
@@ -324,12 +326,12 @@ func TestMetrics(t *testing.T) {
 
 func TestMetricsServerMissingIsNotAnError(t *testing.T) {
 	for _, status := range []int{404, 405, 500, 503} {
-		client, _ := newTestClient(t, 10, func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(status) })
+		client, _ := newTestClient(t, 10, func(writer http.ResponseWriter, _ *http.Request) { writer.WriteHeader(status) })
 		if _, answered, err := client.metrics(t.Context(), client.namespaces); len(answered) > 0 || err != nil {
 			t.Errorf("%d: %v, %v", status, answered, err)
 		}
 	}
-	client, _ := newTestClient(t, 10, func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(401) })
+	client, _ := newTestClient(t, 10, func(writer http.ResponseWriter, _ *http.Request) { writer.WriteHeader(401) })
 	if _, _, err := client.metrics(t.Context(), client.namespaces); err == nil {
 		t.Error("401 was hidden as a missing metrics-server")
 	}

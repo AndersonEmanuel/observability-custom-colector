@@ -43,11 +43,11 @@ func newEvents(
 		}
 		identity := identityOf(cluster, pods[index], owners)
 		moment := eventText(event)
-		uid := event.Metadata.UID
-		if uid == "" {
-			uid = event.Metadata.Namespace + "/" + event.Metadata.Name
+		uniqueIdentifier := event.Metadata.UID
+		if uniqueIdentifier == "" {
+			uniqueIdentifier = event.Metadata.Namespace + "/" + event.Metadata.Name
 		}
-		if !identity.Valid() || !seen.add(uid, strconv.FormatInt(event.Count, 10)+"|"+moment) {
+		if !identity.Valid() || !seen.add(uniqueIdentifier, strconv.FormatInt(event.Count, 10)+"|"+moment) {
 			continue
 		}
 		result = append(result, telemetry.Event{
@@ -86,27 +86,27 @@ type seenEvents struct {
 	items map[string]*list.Element
 }
 
-type seenEvent struct{ uid, version string }
+type seenEvent struct{ uniqueIdentifier, version string }
 
 func newSeenEvents(limit int) *seenEvents {
 	return &seenEvents{limit: limit, order: list.New(), items: map[string]*list.Element{}}
 }
 
 // add reports whether this version of the event is new, and remembers it.
-func (s *seenEvents) add(uid, version string) bool {
-	if element, ok := s.items[uid]; ok {
+func (seenEvents *seenEvents) add(uniqueIdentifier, version string) bool {
+	if element, ok := seenEvents.items[uniqueIdentifier]; ok {
 		known := element.Value.(*seenEvent)
-		s.order.MoveToBack(element)
+		seenEvents.order.MoveToBack(element)
 		if known.version == version {
 			return false
 		}
 		known.version = version
 		return true
 	}
-	s.items[uid] = s.order.PushBack(&seenEvent{uid, version})
-	if s.order.Len() > s.limit {
-		oldest := s.order.Remove(s.order.Front()).(*seenEvent)
-		delete(s.items, oldest.uid)
+	seenEvents.items[uniqueIdentifier] = seenEvents.order.PushBack(&seenEvent{uniqueIdentifier, version})
+	if seenEvents.order.Len() > seenEvents.limit {
+		oldest := seenEvents.order.Remove(seenEvents.order.Front()).(*seenEvent)
+		delete(seenEvents.items, oldest.uniqueIdentifier)
 	}
 	return true
 }

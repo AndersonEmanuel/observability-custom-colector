@@ -19,8 +19,8 @@ func readUsage(t *testing.T, handler http.HandlerFunc) *Resources {
 	t.Cleanup(server.Close)
 	dir := t.TempDir()
 	tokenPath, caPath := filepath.Join(dir, "token"), filepath.Join(dir, "ca")
-	ca := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw})
-	for path, content := range map[string][]byte{tokenPath: []byte("secret-token\n"), caPath: ca} {
+	certificate := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw})
+	for path, content := range map[string][]byte{tokenPath: []byte("secret-token\n"), caPath: certificate} {
 		if err := os.WriteFile(path, content, 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -46,13 +46,13 @@ func vector(samples ...string) string {
 }
 
 func TestVolumeUsageOfListedClaims(t *testing.T) {
-	state := readUsage(t, func(w http.ResponseWriter, r *http.Request) {
-		query := r.URL.Query()
-		if r.URL.Path != "/api/v1/query" || query.Get("namespace") != "shop" ||
-			!strings.Contains(query.Get("query"), `namespace="shop"`) || r.Header.Get("Authorization") != "Bearer secret-token" {
-			t.Errorf("asked %s", r.URL)
+	state := readUsage(t, func(writer http.ResponseWriter, request *http.Request) {
+		query := request.URL.Query()
+		if request.URL.Path != "/api/v1/query" || query.Get("namespace") != "shop" ||
+			!strings.Contains(query.Get("query"), `namespace="shop"`) || request.Header.Get("Authorization") != "Bearer secret-token" {
+			t.Errorf("asked %s", request.URL)
 		}
-		_, _ = fmt.Fprint(w, vector(
+		_, _ = fmt.Fprint(writer, vector(
 			sample("used_bytes", "data", "8.5e9"), sample("capacity_bytes", "data", "1e10"),
 			sample("inodes_used", "data", "1"), sample("inodes", "data", "4"),
 			sample("used_bytes", "other", "1"), sample("capacity_bytes", "other", "1"),
@@ -65,32 +65,34 @@ func TestVolumeUsageOfListedClaims(t *testing.T) {
 }
 
 func TestSecurityHostileVolumeNumbersAreIgnored(t *testing.T) {
-	for _, c := range []struct{ used, capacity string }{
+	for _, testCase := range []struct{ used, capacity string }{
 		{"NaN", "10"}, {"+Inf", "10"}, {"-1", "10"}, {"1", "0"}, {"1", "NaN"}, {"1", "-10"}, {"text", "10"}, {"", "10"},
 	} {
-		state := readUsage(t, func(w http.ResponseWriter, _ *http.Request) {
-			_, _ = fmt.Fprint(w, vector(sample("used_bytes", "data", c.used), sample("capacity_bytes", "data", c.capacity)))
+		state := readUsage(t, func(writer http.ResponseWriter, _ *http.Request) {
+			_, _ = fmt.Fprint(writer, vector(sample("used_bytes", "data", testCase.used), sample("capacity_bytes", "data", testCase.capacity)))
 		})
 		if len(state.VolumeUsage) != 0 || len(state.Failures) != 0 {
-			t.Errorf("%s of %s gave %+v, %v", c.used, c.capacity, state.VolumeUsage, state.Failures)
+			t.Errorf("%s of %s gave %+v, %v", testCase.used, testCase.capacity, state.VolumeUsage, state.Failures)
 		}
 	}
 }
 
 func TestSecurityAVolumeAnswerFailsWithAFixedReason(t *testing.T) {
 	for want, handler := range map[string]http.HandlerFunc{
-		"http_403": func(w http.ResponseWriter, _ *http.Request) { http.Error(w, "SENTINEL", http.StatusForbidden) },
-		"http_302": func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path == "/stolen" {
+		"http_403": func(writer http.ResponseWriter, _ *http.Request) {
+			http.Error(writer, "SENTINEL", http.StatusForbidden)
+		},
+		"http_302": func(writer http.ResponseWriter, request *http.Request) {
+			if request.URL.Path == "/stolen" {
 				t.Error("the redirect was followed with the token")
 			}
-			http.Redirect(w, r, "/stolen", http.StatusFound)
+			http.Redirect(writer, request, "/stolen", http.StatusFound)
 		},
-		"answer_too_large": func(w http.ResponseWriter, _ *http.Request) {
-			_, _ = fmt.Fprint(w, vector(sample("inodes", strings.Repeat("x", maxUsageBytes), "1")))
+		"answer_too_large": func(writer http.ResponseWriter, _ *http.Request) {
+			_, _ = fmt.Fprint(writer, vector(sample("inodes", strings.Repeat("x", maxUsageBytes), "1")))
 		},
-		"invalid_answer": func(w http.ResponseWriter, _ *http.Request) {
-			_, _ = fmt.Fprint(w, `{"status":"error","error":"SENTINEL"}`)
+		"invalid_answer": func(writer http.ResponseWriter, _ *http.Request) {
+			_, _ = fmt.Fprint(writer, `{"status":"error","error":"SENTINEL"}`)
 		},
 	} {
 		state := readUsage(t, handler)

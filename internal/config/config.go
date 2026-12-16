@@ -119,84 +119,84 @@ func Load() (Settings, error) {
 
 type lookup func(string) (string, bool)
 
-// load reads the settings with env; names are all the variables of the environment.
-func load(env lookup, names []string) (Settings, error) {
-	var s Settings
+// load reads the settings with environment; names are all the variables of the environment.
+func load(environment lookup, names []string) (Settings, error) {
+	var settings Settings
 	var err error
-	if err = refuseLegacy(env); err != nil {
+	if err = refuseLegacy(environment); err != nil {
 		return Settings{}, err
 	}
-	if s.Cluster, err = env.required("COLLECTOR_CLUSTER_NAME"); err != nil {
+	if settings.Cluster, err = environment.required("COLLECTOR_CLUSTER_NAME"); err != nil {
 		return Settings{}, err
 	}
-	if !telemetry.ValidName(s.Cluster) {
+	if !telemetry.ValidName(settings.Cluster) {
 		return Settings{}, errors.New("COLLECTOR_CLUSTER_NAME must be a valid Kubernetes name")
 	}
-	if s.Namespaces, err = env.namespaces("COLLECTOR_KUBERNETES_NAMESPACES"); err != nil {
+	if settings.Namespaces, err = environment.namespaces("COLLECTOR_KUBERNETES_NAMESPACES"); err != nil {
 		return Settings{}, err
 	}
-	if len(s.Namespaces) == 0 {
+	if len(settings.Namespaces) == 0 {
 		return Settings{}, errors.New("COLLECTOR_KUBERNETES_NAMESPACES needs at least one namespace")
 	}
-	kubeURL := env.text("COLLECTOR_KUBERNETES_URL", defaultKubeAPIURL)
-	if s.KubeAPIURL, err = baseURL("COLLECTOR_KUBERNETES_URL", kubeURL); err != nil {
+	kubeURL := environment.text("COLLECTOR_KUBERNETES_URL", defaultKubeAPIURL)
+	if settings.KubeAPIURL, err = baseURL("COLLECTOR_KUBERNETES_URL", kubeURL); err != nil {
 		return Settings{}, err
 	}
-	s.KubeTokenPath = env.text("COLLECTOR_KUBERNETES_TOKEN_FILE", defaultKubeTokenPath)
-	s.KubeCAPath = env.text("COLLECTOR_KUBERNETES_CA_FILE", defaultKubeCAPath)
-	if s.MetricsEnabled, err = env.switchValue("COLLECTOR_METRICS_ENABLED", true); err != nil {
+	settings.KubeTokenPath = environment.text("COLLECTOR_KUBERNETES_TOKEN_FILE", defaultKubeTokenPath)
+	settings.KubeCAPath = environment.text("COLLECTOR_KUBERNETES_CA_FILE", defaultKubeCAPath)
+	if settings.MetricsEnabled, err = environment.switchValue("COLLECTOR_METRICS_ENABLED", true); err != nil {
 		return Settings{}, err
 	}
-	_, centralURLPresent := env("COLLECTOR_CENTRAL_URL")
+	_, centralURLPresent := environment("COLLECTOR_CENTRAL_URL")
 	centralConfigured := centralURLPresent ||
-		env.text("COLLECTOR_KAFKA_BOOTSTRAP_SERVERS", "") != ""
+		environment.text("COLLECTOR_KAFKA_BOOTSTRAP_SERVERS", "") != ""
 	if !centralConfigured {
-		if err = refuseStandalone(env); err != nil {
+		if err = refuseStandalone(environment); err != nil {
 			return Settings{}, err
 		}
 	}
-	if err = env.integers(&s); err != nil {
+	if err = environment.integers(&settings); err != nil {
 		return Settings{}, err
 	}
-	if s.REST, err = env.rest(); err != nil {
+	if settings.REST, err = environment.rest(); err != nil {
 		return Settings{}, err
 	}
-	if s.Kafka, err = env.kafka(); err != nil {
+	if settings.Kafka, err = environment.kafka(); err != nil {
 		return Settings{}, err
 	}
 	switch {
-	case s.REST != nil && s.Kafka != nil:
+	case settings.REST != nil && settings.Kafka != nil:
 		return Settings{}, errors.New("set either COLLECTOR_CENTRAL_URL (REST) or " +
 			"COLLECTOR_KAFKA_BOOTSTRAP_SERVERS (Kafka), not both")
 	}
-	if err = env.signals(&s); err != nil {
+	if err = environment.signals(&settings); err != nil {
 		return Settings{}, err
 	}
-	if err = env.export(&s); err != nil {
+	if err = environment.export(&settings); err != nil {
 		return Settings{}, err
 	}
-	if s.REST == nil && s.Kafka == nil && s.Export == nil {
+	if settings.REST == nil && settings.Kafka == nil && settings.Export == nil {
 		return Settings{}, errors.New("set REST, Kafka or an export URL: COLLECTOR_CENTRAL_URL, " +
 			"COLLECTOR_KAFKA_BOOTSTRAP_SERVERS, COLLECTOR_LOGS_EXPORT_URL, " +
 			"COLLECTOR_TRACES_EXPORT_URL or COLLECTOR_METRICS_EXPORT_URL")
 	}
-	if s.Resources, err = env.resources(); err != nil {
+	if settings.Resources, err = environment.resources(); err != nil {
 		return Settings{}, err
 	}
-	if s.REST == nil && s.Kafka == nil && s.Resources != nil {
+	if settings.REST == nil && settings.Kafka == nil && settings.Resources != nil {
 		return Settings{}, errors.New("COLLECTOR_RESOURCES_ENABLED is refused without a central instance: " +
 			"resource state is not exported")
 	}
-	s.UnknownNames = unknownNames(names)
-	return s, nil
+	settings.UnknownNames = unknownNames(names)
+	return settings, nil
 }
 
-func refuseStandalone(env lookup) error {
+func refuseStandalone(environment lookup) error {
 	for _, name := range []string{
 		"COLLECTOR_CENTRAL_OTLP_URL", "COLLECTOR_CENTRAL_OTLP_TOKEN_FILE", "COLLECTOR_CENTRAL_TOKEN_FILE",
 		"COLLECTOR_DELIVERY_BATCH_SIZE", "COLLECTOR_DELIVERY_MAX_AGE",
 	} {
-		if _, ok := env(name); ok {
+		if _, ok := environment(name); ok {
 			return fmt.Errorf("%s is refused without a central instance", name)
 		}
 	}
@@ -232,10 +232,10 @@ var legacyNames = []struct{ old, new string }{
 	{"COLLECTOR_KAFKA_CA_PATH", "COLLECTOR_KAFKA_CA_FILE"},
 }
 
-func refuseLegacy(env lookup) error {
+func refuseLegacy(environment lookup) error {
 	var refused []string
 	for _, item := range legacyNames {
-		if _, ok := env(item.old); ok {
+		if _, ok := environment(item.old); ok {
 			refused = append(refused, fmt.Sprintf("%s -> %s", item.old, item.new))
 		}
 	}
@@ -280,16 +280,16 @@ func unknownNames(names []string) []string {
 	}
 	return result
 }
-func (env lookup) resources() (*Resources, error) {
-	enabled, err := env.switchValue("COLLECTOR_RESOURCES_ENABLED", false)
+func (environment lookup) resources() (*Resources, error) {
+	enabled, err := environment.switchValue("COLLECTOR_RESOURCES_ENABLED", false)
 	if err != nil {
 		return nil, err
 	}
 	if !enabled {
-		return nil, env.refuseWithout("COLLECTOR_RESOURCES_ENABLED", "COLLECTOR_RESOURCES_KINDS",
+		return nil, environment.refuseWithout("COLLECTOR_RESOURCES_ENABLED", "COLLECTOR_RESOURCES_KINDS",
 			"COLLECTOR_RESOURCES_INTERVAL", "COLLECTOR_RESOURCES_VOLUME_USAGE_URL", "COLLECTOR_RESOURCES_VOLUME_USAGE_CA_FILE")
 	}
-	raw := env.text("COLLECTOR_RESOURCES_KINDS", "all")
+	raw := environment.text("COLLECTOR_RESOURCES_KINDS", "all")
 	allowed := []string{"persistentvolumeclaims", "ingresses", "routes", "services", "deployments", "statefulsets",
 		"daemonsets", "horizontalpodautoscalers", "cronjobs", "resourcequotas", "jobs", "poddisruptionbudgets", "deploymentconfigs", "builds", "imagestreams", "certificates", "httproutes"}
 	seen := map[string]bool{}
@@ -312,38 +312,38 @@ func (env lookup) resources() (*Resources, error) {
 	if len(kinds) == 0 {
 		return nil, errors.New("COLLECTOR_RESOURCES_KINDS must name at least one kind")
 	}
-	interval, err := env.duration("COLLECTOR_RESOURCES_INTERVAL", 5*time.Minute, time.Minute, time.Hour)
+	interval, err := environment.duration("COLLECTOR_RESOURCES_INTERVAL", 5*time.Minute, time.Minute, time.Hour)
 	if err != nil {
 		return nil, err
 	}
 	resources := &Resources{Kinds: kinds, Interval: interval}
-	return resources, env.volumeUsage(resources)
+	return resources, environment.volumeUsage(resources)
 }
 
 // volumeUsage reads where to ask how full the claims are.
-func (env lookup) volumeUsage(r *Resources) error {
+func (environment lookup) volumeUsage(resources *Resources) error {
 	const urlName, caName = "COLLECTOR_RESOURCES_VOLUME_USAGE_URL", "COLLECTOR_RESOURCES_VOLUME_USAGE_CA_FILE"
-	raw := env.text(urlName, "")
+	raw := environment.text(urlName, "")
 	if raw == "" {
-		if _, ok := env(caName); ok {
+		if _, ok := environment(caName); ok {
 			return errors.New(caName + " has no effect without " + urlName)
 		}
 		return nil
 	}
-	if !slices.Contains(r.Kinds, "persistentvolumeclaims") {
+	if !slices.Contains(resources.Kinds, "persistentvolumeclaims") {
 		return errors.New(urlName + " has no effect without persistentvolumeclaims in COLLECTOR_RESOURCES_KINDS")
 	}
 	var err error
-	if r.VolumeUsageURL, err = baseURL(urlName, raw); err != nil {
+	if resources.VolumeUsageURL, err = baseURL(urlName, raw); err != nil {
 		return err
 	}
-	if !strings.HasPrefix(r.VolumeUsageURL, "https://") {
+	if !strings.HasPrefix(resources.VolumeUsageURL, "https://") {
 		return errors.New(urlName + " must be https: the request carries the service account token")
 	}
-	r.VolumeUsageCAPath = env.text(caName, defaultServiceCAPath)
+	resources.VolumeUsageCAPath = environment.text(caName, defaultServiceCAPath)
 	return nil
 }
-func (env lookup) export(s *Settings) error {
+func (environment lookup) export(settings *Settings) error {
 	var result Export
 	configured := false
 	for _, signal := range []struct {
@@ -351,14 +351,14 @@ func (env lookup) export(s *Settings) error {
 		enabled     bool
 		target      *string
 	}{
-		{"COLLECTOR_LOGS_EXPORT_URL", "COLLECTOR_LOGS_ENABLED", s.Logs != nil, &result.LogsURL},
-		{"COLLECTOR_TRACES_EXPORT_URL", "COLLECTOR_TRACES_ENABLED", s.Traces != nil, &result.TracesURL},
-		{"COLLECTOR_METRICS_EXPORT_URL", "COLLECTOR_METRICS_ENABLED", s.MetricsEnabled, &result.MetricsURL},
+		{"COLLECTOR_LOGS_EXPORT_URL", "COLLECTOR_LOGS_ENABLED", settings.Logs != nil, &result.LogsURL},
+		{"COLLECTOR_TRACES_EXPORT_URL", "COLLECTOR_TRACES_ENABLED", settings.Traces != nil, &result.TracesURL},
+		{"COLLECTOR_METRICS_EXPORT_URL", "COLLECTOR_METRICS_ENABLED", settings.MetricsEnabled, &result.MetricsURL},
 	} {
-		if _, present := env(signal.name); present && !signal.enabled {
+		if _, present := environment(signal.name); present && !signal.enabled {
 			return fmt.Errorf("%s has no effect without %s", signal.name, signal.needs)
 		}
-		raw := env.text(signal.name, "")
+		raw := environment.text(signal.name, "")
 		if raw == "" {
 			continue
 		}
@@ -372,9 +372,9 @@ func (env lookup) export(s *Settings) error {
 		"COLLECTOR_EXPORT_AUTHORIZATION_FILE": &result.AuthPath, "COLLECTOR_EXPORT_CA_FILE": &result.CAPath,
 		"COLLECTOR_EXPORT_TENANT": &result.Tenant,
 	} {
-		*target = env.text(name, "")
+		*target = environment.text(name, "")
 	}
-	allow, err := env.switchValue("COLLECTOR_EXPORT_ALLOW_EXTERNAL", false)
+	allow, err := environment.switchValue("COLLECTOR_EXPORT_ALLOW_EXTERNAL", false)
 	if err != nil {
 		return err
 	}
@@ -387,55 +387,55 @@ func (env lookup) export(s *Settings) error {
 		}
 		return nil
 	}
-	if len(result.Tenant) > 256 || strings.ContainsFunc(result.Tenant, func(r rune) bool { return r < 0x20 || r > 0x7e }) {
+	if len(result.Tenant) > 256 || strings.ContainsFunc(result.Tenant, func(runeValue rune) bool { return runeValue < 0x20 || runeValue > 0x7e }) {
 		return errors.New("COLLECTOR_EXPORT_TENANT must be at most 256 printable ASCII characters")
 	}
-	s.Export = &result
+	settings.Export = &result
 	return nil
 }
 
 // refuseWithout is an error when one of names is set although the switch of its group is off.
-func (env lookup) refuseWithout(enabled string, names ...string) error {
+func (environment lookup) refuseWithout(enabled string, names ...string) error {
 	for _, name := range names {
-		if _, ok := env(name); ok {
+		if _, ok := environment(name); ok {
 			return fmt.Errorf("%s has no effect without %s=true", name, enabled)
 		}
 	}
 	return nil
 }
 
-func (env lookup) logs(monitored []string) (*Logs, error) {
-	enabled, err := env.switchValue("COLLECTOR_LOGS_ENABLED", false)
+func (environment lookup) logs(monitored []string) (*Logs, error) {
+	enabled, err := environment.switchValue("COLLECTOR_LOGS_ENABLED", false)
 	if err != nil {
 		return nil, err
 	}
 	if !enabled {
-		return nil, env.refuseWithout("COLLECTOR_LOGS_ENABLED", "COLLECTOR_LOGS_NAMESPACES", "COLLECTOR_LOGS_MAX_SIZE")
+		return nil, environment.refuseWithout("COLLECTOR_LOGS_ENABLED", "COLLECTOR_LOGS_NAMESPACES", "COLLECTOR_LOGS_MAX_SIZE")
 	}
-	namespaces, err := env.subset("COLLECTOR_LOGS_NAMESPACES", monitored)
+	namespaces, err := environment.subset("COLLECTOR_LOGS_NAMESPACES", monitored)
 	if err != nil {
 		return nil, err
 	}
-	size, err := env.size("COLLECTOR_LOGS_MAX_SIZE", 4<<20, 256<<10, 64<<20)
+	size, err := environment.size("COLLECTOR_LOGS_MAX_SIZE", 4<<20, 256<<10, 64<<20)
 	if err != nil {
 		return nil, err
 	}
 	return &Logs{Namespaces: namespaces, MaxCycleBytes: size}, nil
 }
 
-func (env lookup) traces(monitored []string) (*Traces, error) {
-	enabled, err := env.switchValue("COLLECTOR_TRACES_ENABLED", false)
+func (environment lookup) traces(monitored []string) (*Traces, error) {
+	enabled, err := environment.switchValue("COLLECTOR_TRACES_ENABLED", false)
 	if err != nil {
 		return nil, err
 	}
 	if !enabled {
-		return nil, env.refuseWithout("COLLECTOR_TRACES_ENABLED", "COLLECTOR_TRACES_NAMESPACES", "COLLECTOR_TRACES_PORT")
+		return nil, environment.refuseWithout("COLLECTOR_TRACES_ENABLED", "COLLECTOR_TRACES_NAMESPACES", "COLLECTOR_TRACES_PORT")
 	}
-	namespaces, err := env.subset("COLLECTOR_TRACES_NAMESPACES", monitored)
+	namespaces, err := environment.subset("COLLECTOR_TRACES_NAMESPACES", monitored)
 	if err != nil {
 		return nil, err
 	}
-	port, err := env.integer("COLLECTOR_TRACES_PORT", 4318, 1024, math.MaxUint16)
+	port, err := environment.integer("COLLECTOR_TRACES_PORT", 4318, 1024, math.MaxUint16)
 	if err != nil {
 		return nil, err
 	}
@@ -443,37 +443,37 @@ func (env lookup) traces(monitored []string) (*Traces, error) {
 }
 
 // signals reads the optional logs and traces, and the receiver they share.
-func (env lookup) signals(s *Settings) error {
+func (environment lookup) signals(settings *Settings) error {
 	var err error
-	if s.Logs, err = env.logs(s.Namespaces); err != nil {
+	if settings.Logs, err = environment.logs(settings.Namespaces); err != nil {
 		return err
 	}
-	if s.Traces, err = env.traces(s.Namespaces); err != nil {
+	if settings.Traces, err = environment.traces(settings.Namespaces); err != nil {
 		return err
 	}
-	rawURL := env.text("COLLECTOR_CENTRAL_OTLP_URL", "")
-	if s.REST == nil && s.Kafka == nil {
-		if s.Logs != nil && env.text("COLLECTOR_LOGS_EXPORT_URL", "") == "" {
+	rawURL := environment.text("COLLECTOR_CENTRAL_OTLP_URL", "")
+	if settings.REST == nil && settings.Kafka == nil {
+		if settings.Logs != nil && environment.text("COLLECTOR_LOGS_EXPORT_URL", "") == "" {
 			return errors.New("COLLECTOR_LOGS_ENABLED needs COLLECTOR_LOGS_EXPORT_URL without a central instance")
 		}
-		if s.Traces != nil && env.text("COLLECTOR_TRACES_EXPORT_URL", "") == "" {
+		if settings.Traces != nil && environment.text("COLLECTOR_TRACES_EXPORT_URL", "") == "" {
 			return errors.New("COLLECTOR_TRACES_ENABLED needs COLLECTOR_TRACES_EXPORT_URL without a central instance")
 		}
-		if s.MetricsEnabled && env.text("COLLECTOR_METRICS_EXPORT_URL", "") == "" {
-			if env.text("COLLECTOR_METRICS_ENABLED", "") != "" {
+		if settings.MetricsEnabled && environment.text("COLLECTOR_METRICS_EXPORT_URL", "") == "" {
+			if environment.text("COLLECTOR_METRICS_ENABLED", "") != "" {
 				return errors.New("COLLECTOR_METRICS_ENABLED needs COLLECTOR_METRICS_EXPORT_URL without a central instance")
 			}
-			s.MetricsEnabled = false // on only by default, and there is nowhere to send them
+			settings.MetricsEnabled = false // on only by default, and there is nowhere to send them
 		}
 		return nil
 	}
 	switch {
-	case s.Logs == nil && s.Traces == nil:
-		if _, ok := env("COLLECTOR_CENTRAL_OTLP_URL"); ok {
+	case settings.Logs == nil && settings.Traces == nil:
+		if _, ok := environment("COLLECTOR_CENTRAL_OTLP_URL"); ok {
 			return errors.New("COLLECTOR_CENTRAL_OTLP_URL has no effect without COLLECTOR_LOGS_ENABLED or " +
 				"COLLECTOR_TRACES_ENABLED")
 		}
-		if _, ok := env("COLLECTOR_CENTRAL_OTLP_TOKEN_FILE"); ok {
+		if _, ok := environment("COLLECTOR_CENTRAL_OTLP_TOKEN_FILE"); ok {
 			return errors.New("COLLECTOR_CENTRAL_OTLP_TOKEN_FILE has no effect without COLLECTOR_LOGS_ENABLED or " +
 				"COLLECTOR_TRACES_ENABLED")
 		}
@@ -485,23 +485,23 @@ func (env lookup) signals(s *Settings) error {
 	if err != nil {
 		return err
 	}
-	token := env.text("COLLECTOR_CENTRAL_OTLP_TOKEN_FILE", "")
-	if token == "" && s.REST != nil {
-		token = s.REST.TokenPath // the cluster has one token
+	token := environment.text("COLLECTOR_CENTRAL_OTLP_TOKEN_FILE", "")
+	if token == "" && settings.REST != nil {
+		token = settings.REST.TokenPath // the cluster has one token
 	}
 	if token == "" {
 		return errors.New("COLLECTOR_CENTRAL_OTLP_TOKEN_FILE is required with COLLECTOR_CENTRAL_OTLP_URL")
 	}
-	s.OTLP = &OTLP{URL: receiver, TokenPath: token}
+	settings.OTLP = &OTLP{URL: receiver, TokenPath: token}
 	return nil
 }
 
 // subset reads a list that may only name monitored namespaces. Without the variable it is all of them.
-func (env lookup) subset(name string, monitored []string) ([]string, error) {
-	if _, ok := env(name); !ok {
+func (environment lookup) subset(name string, monitored []string) ([]string, error) {
+	if _, ok := environment(name); !ok {
 		return monitored, nil
 	}
-	items, err := env.namespaces(name)
+	items, err := environment.namespaces(name)
 	if err != nil {
 		return nil, err
 	}
@@ -515,15 +515,15 @@ func (env lookup) subset(name string, monitored []string) ([]string, error) {
 	}
 	return items, nil
 }
-func (env lookup) text(name, fallback string) string {
-	if value, ok := env(name); ok && strings.TrimSpace(value) != "" {
+func (environment lookup) text(name, fallback string) string {
+	if value, ok := environment(name); ok && strings.TrimSpace(value) != "" {
 		return strings.TrimSpace(value)
 	}
 	return fallback
 }
 
-func (env lookup) switchValue(name string, fallback bool) (bool, error) {
-	raw, ok := env(name)
+func (environment lookup) switchValue(name string, fallback bool) (bool, error) {
+	raw, ok := environment(name)
 	if !ok {
 		return fallback, nil
 	}
@@ -536,16 +536,16 @@ func (env lookup) switchValue(name string, fallback bool) (bool, error) {
 	return false, fmt.Errorf("%s must be true or false", name)
 }
 
-func (env lookup) required(name string) (string, error) {
-	value := env.text(name, "")
+func (environment lookup) required(name string) (string, error) {
+	value := environment.text(name, "")
 	if value == "" {
 		return "", fmt.Errorf("%s is required", name)
 	}
 	return value, nil
 }
 
-func (env lookup) integer(name string, fallback, low, high int) (int, error) {
-	raw, ok := env(name)
+func (environment lookup) integer(name string, fallback, low, high int) (int, error) {
+	raw, ok := environment(name)
 	if !ok {
 		return fallback, nil
 	}
@@ -557,8 +557,8 @@ func (env lookup) integer(name string, fallback, low, high int) (int, error) {
 }
 
 // duration reads a whole number with a unit: 30s, 5m or 1h.
-func (env lookup) duration(name string, fallback, low, high time.Duration) (time.Duration, error) {
-	value, ok, err := env.quantity(name, map[string]int64{
+func (environment lookup) duration(name string, fallback, low, high time.Duration) (time.Duration, error) {
+	value, ok, err := environment.quantity(name, map[string]int64{
 		"s": int64(time.Second), "m": int64(time.Minute), "h": int64(time.Hour),
 	}, int64(low), int64(high))
 	if err != nil {
@@ -571,8 +571,8 @@ func (env lookup) duration(name string, fallback, low, high time.Duration) (time
 }
 
 // size reads a whole number with a unit: 512KB or 4MB, where 1 KB is 1,024 bytes.
-func (env lookup) size(name string, fallback, low, high int) (int, error) {
-	value, ok, err := env.quantity(name, map[string]int64{"KB": 1 << 10, "MB": 1 << 20}, int64(low), int64(high))
+func (environment lookup) size(name string, fallback, low, high int) (int, error) {
+	value, ok, err := environment.quantity(name, map[string]int64{"KB": 1 << 10, "MB": 1 << 20}, int64(low), int64(high))
 	if err != nil {
 		return 0, fmt.Errorf("%s must be a size from %dKB to %dMB, for example 4MB", name, low>>10, high>>20)
 	}
@@ -585,8 +585,8 @@ func (env lookup) size(name string, fallback, low, high int) (int, error) {
 var errQuantity = errors.New("not a number with a unit, or out of bounds")
 
 // quantity reads digits followed by one of units. ok is false when the variable is not set.
-func (env lookup) quantity(name string, units map[string]int64, low, high int64) (value int64, ok bool, err error) {
-	raw, ok := env(name)
+func (environment lookup) quantity(name string, units map[string]int64, low, high int64) (value int64, ok bool, err error) {
+	raw, ok := environment(name)
 	if !ok {
 		return 0, false, nil
 	}
@@ -599,29 +599,29 @@ func (env lookup) quantity(name string, units map[string]int64, low, high int64)
 	}
 	return int64(number) * unit, true, nil
 }
-func (env lookup) integers(s *Settings) error {
-	interval, err := env.duration("COLLECTOR_METRICS_INTERVAL", time.Minute, 15*time.Second, 5*time.Minute)
+func (environment lookup) integers(settings *Settings) error {
+	interval, err := environment.duration("COLLECTOR_METRICS_INTERVAL", time.Minute, 15*time.Second, 5*time.Minute)
 	if err != nil {
 		return err
 	}
-	buffer, err := env.duration("COLLECTOR_DELIVERY_MAX_AGE", 15*time.Minute, time.Minute, 24*time.Hour)
+	buffer, err := environment.duration("COLLECTOR_DELIVERY_MAX_AGE", 15*time.Minute, time.Minute, 24*time.Hour)
 	if err != nil {
 		return err
 	}
-	s.SamplingInterval = interval
-	s.BufferFor = buffer
-	if s.MaxCacheItems, err = env.integer("COLLECTOR_METRICS_MAX_OBJECTS", 10_000, 1, 100_000); err != nil {
+	settings.SamplingInterval = interval
+	settings.BufferFor = buffer
+	if settings.MaxCacheItems, err = environment.integer("COLLECTOR_METRICS_MAX_OBJECTS", 10_000, 1, 100_000); err != nil {
 		return err
 	}
-	s.MaxBatchItems, err = env.integer("COLLECTOR_DELIVERY_BATCH_SIZE", 1_000, 1, 10_000)
+	settings.MaxBatchItems, err = environment.integer("COLLECTOR_DELIVERY_BATCH_SIZE", 1_000, 1, 10_000)
 	return err
 }
 
 // namespaces reads a comma-separated list. An empty one never means "every namespace".
-func (env lookup) namespaces(name string) ([]string, error) {
+func (environment lookup) namespaces(name string) ([]string, error) {
 	var result []string
 	seen := map[string]bool{}
-	for item := range strings.SplitSeq(env.text(name, ""), ",") {
+	for item := range strings.SplitSeq(environment.text(name, ""), ",") {
 		item = strings.TrimSpace(item)
 		if item == "" || seen[item] {
 			continue
@@ -638,9 +638,9 @@ func (env lookup) namespaces(name string) ([]string, error) {
 	return result, nil
 }
 
-func (env lookup) rest() (*REST, error) {
-	rawURL := env.text("COLLECTOR_CENTRAL_URL", "")
-	tokenPath := env.text("COLLECTOR_CENTRAL_TOKEN_FILE", "")
+func (environment lookup) rest() (*REST, error) {
+	rawURL := environment.text("COLLECTOR_CENTRAL_URL", "")
+	tokenPath := environment.text("COLLECTOR_CENTRAL_TOKEN_FILE", "")
 	switch {
 	case rawURL == "" && tokenPath == "":
 		return nil, nil
@@ -656,48 +656,48 @@ func (env lookup) rest() (*REST, error) {
 	return &REST{URL: central, TokenPath: tokenPath}, nil
 }
 
-func (env lookup) kafka() (*Kafka, error) {
+func (environment lookup) kafka() (*Kafka, error) {
 	const serversName = "COLLECTOR_KAFKA_BOOTSTRAP_SERVERS"
-	servers := env.text(serversName, "")
+	servers := environment.text(serversName, "")
 	if servers == "" {
 		return nil, nil
 	}
 	if len(servers) > 2048 {
 		return nil, errors.New(serversName + " is too long")
 	}
-	k := &Kafka{CAPath: env.text("COLLECTOR_KAFKA_CA_FILE", "")}
+	kafka := &Kafka{CAPath: environment.text("COLLECTOR_KAFKA_CA_FILE", "")}
 	for server := range strings.SplitSeq(servers, ",") {
 		host, port, err := net.SplitHostPort(strings.TrimSpace(server))
 		number, portErr := strconv.Atoi(port)
 		if err != nil || host == "" || portErr != nil || number < 1 || number > math.MaxUint16 {
 			return nil, errors.New(serversName + " must be a comma-separated list of host:port")
 		}
-		k.Brokers = append(k.Brokers, net.JoinHostPort(host, port))
+		kafka.Brokers = append(kafka.Brokers, net.JoinHostPort(host, port))
 	}
-	k.Mechanism = env.text("COLLECTOR_KAFKA_SASL_MECHANISM", "SCRAM-SHA-512")
-	if k.Mechanism != "SCRAM-SHA-256" && k.Mechanism != "SCRAM-SHA-512" {
+	kafka.Mechanism = environment.text("COLLECTOR_KAFKA_SASL_MECHANISM", "SCRAM-SHA-512")
+	if kafka.Mechanism != "SCRAM-SHA-256" && kafka.Mechanism != "SCRAM-SHA-512" {
 		return nil, errors.New("COLLECTOR_KAFKA_SASL_MECHANISM must be SCRAM-SHA-256 or SCRAM-SHA-512")
 	}
 	var err error
-	if k.Username, err = env.required("COLLECTOR_KAFKA_USERNAME"); err != nil {
+	if kafka.Username, err = environment.required("COLLECTOR_KAFKA_USERNAME"); err != nil {
 		return nil, err
 	}
-	if len(k.Username) > 256 {
+	if len(kafka.Username) > 256 {
 		return nil, errors.New("COLLECTOR_KAFKA_USERNAME is too long")
 	}
-	allowPlaintext, err := env.switchValue("COLLECTOR_KAFKA_ALLOW_PLAINTEXT", false)
+	allowPlaintext, err := environment.switchValue("COLLECTOR_KAFKA_ALLOW_PLAINTEXT", false)
 	if err != nil {
 		return nil, err
 	}
-	k.AllowPlaintext = allowPlaintext
-	if k.AllowPlaintext && k.CAPath != "" {
+	kafka.AllowPlaintext = allowPlaintext
+	if kafka.AllowPlaintext && kafka.CAPath != "" {
 		return nil, errors.New("COLLECTOR_KAFKA_CA_FILE has no effect with COLLECTOR_KAFKA_ALLOW_PLAINTEXT=true")
 	}
-	k.PasswordPath, err = env.required("COLLECTOR_KAFKA_PASSWORD_FILE")
+	kafka.PasswordPath, err = environment.required("COLLECTOR_KAFKA_PASSWORD_FILE")
 	if err != nil {
 		return nil, err
 	}
-	return k, nil
+	return kafka, nil
 }
 
 // baseURL accepts scheme, host and path only: credentials in a URL would reach logs and proxies.
@@ -730,7 +730,7 @@ func ReadSecret(path string) (string, error) {
 	if secret == "" {
 		return "", errors.New("credential file is empty")
 	}
-	if strings.ContainsFunc(secret, func(r rune) bool { return r < 0x20 || r == 0x7f }) {
+	if strings.ContainsFunc(secret, func(runeValue rune) bool { return runeValue < 0x20 || runeValue == 0x7f }) {
 		return "", errors.New("credential file holds more than one line or a control character")
 	}
 	return secret, nil

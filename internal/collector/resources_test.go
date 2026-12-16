@@ -62,7 +62,7 @@ func expect(t *testing.T, label string, got telemetry.ResourceStatus, state stri
 }
 
 func TestClaimStates(t *testing.T) {
-	for _, c := range []struct {
+	for _, testCase := range []struct {
 		label, raw, state string
 		reasons           []string
 	}{
@@ -74,13 +74,13 @@ func TestClaimStates(t *testing.T) {
 		{"resized", `{` + oldMeta + `,"status":{"phase":"Bound","conditions":[{"type":"Resizing","status":"False"}]}}`, "healthy", nil},
 	} {
 		state := emptyState()
-		state.Claims = []kube.Claim{parse[kube.Claim](t, c.raw)}
-		expect(t, c.label, evaluateOne(t, state), c.state, c.reasons...)
+		state.Claims = []kube.Claim{parse[kube.Claim](t, testCase.raw)}
+		expect(t, testCase.label, evaluateOne(t, state), testCase.state, testCase.reasons...)
 	}
 }
 
 func TestWorkloadStates(t *testing.T) {
-	for _, c := range []struct {
+	for _, testCase := range []struct {
 		label, kind, raw, state string
 		reasons                 []string
 	}{
@@ -94,15 +94,15 @@ func TestWorkloadStates(t *testing.T) {
 		{"daemon set", "daemonsets", `{"status":{"desiredNumberScheduled":3,"numberAvailable":2}}`, "degraded", []string{"replicas_unavailable"}},
 	} {
 		state := emptyState()
-		workload := parse[kube.Workload](t, c.raw)
-		workload.Kind = c.kind
+		workload := parse[kube.Workload](t, testCase.raw)
+		workload.Kind = testCase.kind
 		state.Workloads = []kube.Workload{workload}
-		expect(t, c.label, evaluateOne(t, state), c.state, c.reasons...)
+		expect(t, testCase.label, evaluateOne(t, state), testCase.state, testCase.reasons...)
 	}
 }
 
 func TestAutoscalerStates(t *testing.T) {
-	for _, c := range []struct {
+	for _, testCase := range []struct {
 		label, raw, state string
 		reasons           []string
 	}{
@@ -114,15 +114,15 @@ func TestAutoscalerStates(t *testing.T) {
 		{"turned off", `{"spec":{"maxReplicas":5},"status":{"conditions":[{"type":"ScalingActive","status":"False","reason":"ScalingDisabled"}]}}`, "healthy", nil},
 	} {
 		state := emptyState()
-		state.Autoscalers = []kube.Autoscaler{parse[kube.Autoscaler](t, c.raw)}
-		expect(t, c.label, evaluateOne(t, state), c.state, c.reasons...)
+		state.Autoscalers = []kube.Autoscaler{parse[kube.Autoscaler](t, testCase.raw)}
+		expect(t, testCase.label, evaluateOne(t, state), testCase.state, testCase.reasons...)
 	}
 }
 
 func TestCronJobStates(t *testing.T) {
 	at := func(ago time.Duration) string { return now.Add(-ago).Format(time.RFC3339) }
 	failed := fmt.Sprintf(`"lastScheduleTime":%q,"lastSuccessfulTime":%q`, at(time.Hour), at(25*time.Hour))
-	for _, c := range []struct {
+	for _, testCase := range []struct {
 		label, raw, state string
 		reasons           []string
 	}{
@@ -135,13 +135,13 @@ func TestCronJobStates(t *testing.T) {
 		{"just started", fmt.Sprintf(`{"status":{"lastScheduleTime":%q,"lastSuccessfulTime":%q}}`, at(time.Second), at(time.Hour)), "healthy", nil},
 	} {
 		state := emptyState()
-		state.CronJobs = []kube.CronJob{parse[kube.CronJob](t, c.raw)}
-		expect(t, c.label, evaluateOne(t, state), c.state, c.reasons...)
+		state.CronJobs = []kube.CronJob{parse[kube.CronJob](t, testCase.raw)}
+		expect(t, testCase.label, evaluateOne(t, state), testCase.state, testCase.reasons...)
 	}
 }
 
 func TestQuotaStates(t *testing.T) {
-	for _, c := range []struct {
+	for _, testCase := range []struct {
 		hard, used, state, usage string
 		reasons                  []string
 	}{
@@ -154,17 +154,17 @@ func TestQuotaStates(t *testing.T) {
 		{`"pods":"many"`, `"pods":"1"`, "healthy", "", nil},
 	} {
 		state := emptyState()
-		state.Quotas = []kube.Quota{parse[kube.Quota](t, `{"status":{"hard":{`+c.hard+`},"used":{`+c.used+`}}}`)}
+		state.Quotas = []kube.Quota{parse[kube.Quota](t, `{"status":{"hard":{`+testCase.hard+`},"used":{`+testCase.used+`}}}`)}
 		got := evaluateOne(t, state)
-		expect(t, c.hard+" "+c.used, got, c.state, c.reasons...)
-		if got.Details["highest_usage"] != c.usage {
-			t.Errorf("highest usage %q, want %q", got.Details["highest_usage"], c.usage)
+		expect(t, testCase.hard+" "+testCase.used, got, testCase.state, testCase.reasons...)
+		if got.Details["highest_usage"] != testCase.usage {
+			t.Errorf("highest usage %q, want %q", got.Details["highest_usage"], testCase.usage)
 		}
 	}
 }
 
 func TestVolumeUsageStates(t *testing.T) {
-	for _, c := range []struct {
+	for _, testCase := range []struct {
 		space, inodes float64
 		state         string
 		reasons       []string
@@ -178,8 +178,8 @@ func TestVolumeUsageStates(t *testing.T) {
 	} {
 		state := emptyState()
 		state.Claims = []kube.Claim{parse[kube.Claim](t, `{`+oldMeta+`,"status":{"phase":"Bound"}}`)}
-		state.VolumeUsage = map[kube.ObjectKey]kube.VolumeUsage{{Namespace: "shop", Name: "x"}: {Space: c.space, Inodes: c.inodes}}
-		expect(t, fmt.Sprint(c.space, c.inodes), evaluateOne(t, state), c.state, c.reasons...)
+		state.VolumeUsage = map[kube.ObjectKey]kube.VolumeUsage{{Namespace: "shop", Name: "x"}: {Space: testCase.space, Inodes: testCase.inodes}}
+		expect(t, fmt.Sprint(testCase.space, testCase.inodes), evaluateOne(t, state), testCase.state, testCase.reasons...)
 	}
 	state := emptyState()
 	state.Claims = []kube.Claim{parse[kube.Claim](t, `{`+oldMeta+`,"status":{"phase":"Bound"}}`)}
@@ -191,24 +191,24 @@ func TestVolumeUsageStates(t *testing.T) {
 }
 
 func TestJobBudgetAndBuildStates(t *testing.T) {
-	for _, c := range []struct{ raw, state, reason string }{
+	for _, testCase := range []struct{ raw, state, reason string }{
 		{`{"conditions":[{"type":"Failed","status":"True"}]}`, "degraded", "job_failed"},
 		{`{"conditions":[{"type":"Failed","status":"False"}]}`, "healthy", ""},
 		{`{"conditions":[{"type":"Complete","status":"True"}],"completionTime":"2026-01-01T00:00:00Z"}`, "healthy", ""},
 		{`{}`, "healthy", ""},
 	} {
 		state := emptyState()
-		state.Jobs = []kube.Job{parse[kube.Job](t, `{`+oldMeta+`,"status":`+c.raw+`}`)}
-		expectOne(t, c.raw, state, c.state, c.reason)
+		state.Jobs = []kube.Job{parse[kube.Job](t, `{`+oldMeta+`,"status":`+testCase.raw+`}`)}
+		expectOne(t, testCase.raw, state, testCase.state, testCase.reason)
 	}
-	for _, c := range []struct{ raw, state, reason string }{
+	for _, testCase := range []struct{ raw, state, reason string }{
 		{`{"currentHealthy":1,"desiredHealthy":2}`, "degraded", "below_minimum_healthy"},
 		{`{"currentHealthy":2,"desiredHealthy":2,"disruptionsAllowed":0}`, "healthy", ""},
 		{`{}`, "healthy", ""},
 	} {
 		state := emptyState()
-		state.Budgets = []kube.DisruptionBudget{parse[kube.DisruptionBudget](t, `{`+oldMeta+`,"status":`+c.raw+`}`)}
-		expectOne(t, c.raw, state, c.state, c.reason)
+		state.Budgets = []kube.DisruptionBudget{parse[kube.DisruptionBudget](t, `{`+oldMeta+`,"status":`+testCase.raw+`}`)}
+		expectOne(t, testCase.raw, state, testCase.state, testCase.reason)
 	}
 	for phase, reason := range map[string]string{"Failed": "build_failed", "Error": "build_failed", "Complete": "", "Cancelled": ""} {
 		state := emptyState()
@@ -221,7 +221,7 @@ func TestJobBudgetAndBuildStates(t *testing.T) {
 }
 
 func TestDeploymentConfigStatesAreThoseOfADeployment(t *testing.T) {
-	for _, c := range []struct{ raw, state, reason string }{
+	for _, testCase := range []struct{ raw, state, reason string }{
 		{`"spec":{"replicas":2},"status":{"availableReplicas":2}`, "healthy", ""},
 		{`"spec":{"replicas":2},"status":{"availableReplicas":1}`, "degraded", "replicas_unavailable"},
 		{`"spec":{"replicas":2}`, "critical", "replicas_unavailable"},
@@ -230,10 +230,10 @@ func TestDeploymentConfigStatesAreThoseOfADeployment(t *testing.T) {
 			"degraded", "rollout_stuck"},
 	} {
 		state := emptyState()
-		workload := parse[kube.Workload](t, `{`+oldMeta+`,`+c.raw+`}`)
+		workload := parse[kube.Workload](t, `{`+oldMeta+`,`+testCase.raw+`}`)
 		workload.Kind = "deploymentconfigs"
 		state.Workloads = []kube.Workload{workload}
-		expectOne(t, c.raw, state, c.state, c.reason)
+		expectOne(t, testCase.raw, state, testCase.state, testCase.reason)
 	}
 }
 
@@ -255,7 +255,7 @@ func TestCertificateStates(t *testing.T) {
 	at := func(field string, offset time.Duration) string {
 		return `{"` + field + `":"` + now.Add(offset).Format(time.RFC3339) + `"}`
 	}
-	for _, c := range []struct{ label, meta, status, state, reason string }{
+	for _, testCase := range []struct{ label, meta, status, state, reason string }{
 		{"expires now", oldMeta, at("notAfter", 0), "critical", "certificate_expired"},
 		{"expires soon", oldMeta, at("notAfter", time.Second), "healthy", ""},
 		{"not ready", oldMeta, notReady, "critical", "certificate_not_ready"},
@@ -265,8 +265,8 @@ func TestCertificateStates(t *testing.T) {
 		{"nothing known", oldMeta, `{}`, "healthy", ""},
 	} {
 		state := emptyState()
-		state.Certificates = []kube.Certificate{parse[kube.Certificate](t, `{`+c.meta+`,"status":`+c.status+`}`)}
-		expectOne(t, c.label, state, c.state, c.reason)
+		state.Certificates = []kube.Certificate{parse[kube.Certificate](t, `{`+testCase.meta+`,"status":`+testCase.status+`}`)}
+		expectOne(t, testCase.label, state, testCase.state, testCase.reason)
 	}
 	state := emptyState()
 	state.Certificates = []kube.Certificate{parse[kube.Certificate](t, `{`+oldMeta+`}`)}
@@ -278,7 +278,7 @@ func TestCertificateStates(t *testing.T) {
 func TestHTTPRouteStates(t *testing.T) {
 	const yes = `{"conditions":[{"type":"Accepted","status":"True"},{"type":"ResolvedRefs","status":"True"}]}`
 	const no = `{"conditions":[{"type":"Accepted","status":"False"}]}`
-	for _, c := range []struct{ parents, state, reason string }{
+	for _, testCase := range []struct{ parents, state, reason string }{
 		{yes, "healthy", ""},
 		{no, "critical", "route_not_admitted"},
 		{no + `,` + yes, "healthy", ""},
@@ -288,8 +288,8 @@ func TestHTTPRouteStates(t *testing.T) {
 			"critical", "references_unresolved"},
 	} {
 		state := emptyState()
-		state.HTTPRoutes = []kube.HTTPRoute{parse[kube.HTTPRoute](t, `{`+oldMeta+`,"status":{"parents":[`+c.parents+`]}}`)}
-		expectOne(t, c.parents, state, c.state, c.reason)
+		state.HTTPRoutes = []kube.HTTPRoute{parse[kube.HTTPRoute](t, `{`+oldMeta+`,"status":{"parents":[`+testCase.parents+`]}}`)}
+		expectOne(t, testCase.parents, state, testCase.state, testCase.reason)
 	}
 }
 
@@ -303,7 +303,7 @@ func expectOne(t *testing.T, label string, state *kube.Resources, want, reason s
 	expect(t, label, evaluateOne(t, state), want, reasons...)
 }
 func TestServiceStates(t *testing.T) {
-	for _, c := range []struct {
+	for _, testCase := range []struct {
 		label, raw, state string
 		ready             int
 		readable          bool
@@ -319,12 +319,12 @@ func TestServiceStates(t *testing.T) {
 		state := emptyState()
 		state.ReportServices = true
 		key := kube.ObjectKey{Namespace: "shop", Name: "x"}
-		state.Services[key] = parse[kube.Service](t, c.raw)
-		state.ReadyEndpoints[key] = c.ready
+		state.Services[key] = parse[kube.Service](t, testCase.raw)
+		state.ReadyEndpoints[key] = testCase.ready
 		// The same name in another namespace must not help.
 		state.ReadyEndpoints[kube.ObjectKey{Namespace: "pay", Name: "x"}] = 5
-		state.EndpointsIn["shop"] = c.readable
-		expect(t, c.label, evaluateOne(t, state), c.state, c.reasons...)
+		state.EndpointsIn["shop"] = testCase.readable
+		expect(t, testCase.label, evaluateOne(t, state), testCase.state, testCase.reasons...)
 	}
 }
 
@@ -352,7 +352,7 @@ func TestIngressStates(t *testing.T) {
 		}
 		return `"spec":{"rules":[{"host":"shop.example","http":{"paths":[` + strings.Join(paths, ",") + `]}}]}`
 	}
-	for _, c := range []struct {
+	for _, testCase := range []struct {
 		label, raw, state string
 		reasons           []string
 	}{
@@ -366,8 +366,8 @@ func TestIngressStates(t *testing.T) {
 		{"storage backend", `{` + oldMeta + `,"spec":{"defaultBackend":{"resource":{"kind":"Bucket","name":"b"}}},` + address + `}`, "healthy", nil},
 	} {
 		state := routed(t)
-		state.Ingresses = []kube.Ingress{parse[kube.Ingress](t, c.raw)}
-		expect(t, c.label, evaluateOne(t, state), c.state, c.reasons...)
+		state.Ingresses = []kube.Ingress{parse[kube.Ingress](t, testCase.raw)}
+		expect(t, testCase.label, evaluateOne(t, state), testCase.state, testCase.reasons...)
 	}
 
 	// Without the facts nothing is invented, and another reason that is worse stays.
@@ -390,7 +390,7 @@ func TestRouteStates(t *testing.T) {
 		return `"status":{"ingress":[` + strings.Join(routers, ",") + `]}`
 	}
 	const to = `"spec":{"host":"shop.example","to":{"kind":"Service","name":"alive"},"tls":{"termination":"edge"}}`
-	for _, c := range []struct {
+	for _, testCase := range []struct {
 		label, raw, state string
 		reasons           []string
 	}{
@@ -401,8 +401,8 @@ func TestRouteStates(t *testing.T) {
 		{"alternate backend", `{` + oldMeta + `,"spec":{"to":{"name":"alive"},"alternateBackends":[{"kind":"Service","name":"gone"}]}}`, "critical", []string{"backend_missing"}},
 	} {
 		state := routed(t)
-		state.Routes = []kube.Route{parse[kube.Route](t, c.raw)}
-		expect(t, c.label, evaluateOne(t, state), c.state, c.reasons...)
+		state.Routes = []kube.Route{parse[kube.Route](t, testCase.raw)}
+		expect(t, testCase.label, evaluateOne(t, state), testCase.state, testCase.reasons...)
 	}
 }
 
@@ -478,23 +478,23 @@ func TestResourceBatchContract(t *testing.T) {
 
 func TestSecurityDetailsAreCleanAndShort(t *testing.T) {
 	long := strings.Repeat("é", 200)
-	v := &verdict{state: stateHealthy, details: map[string]string{}}
-	v.set("phase", "a\nb\x1b[31m\u202e password=hunter2")
-	v.set("class", long)
-	v.names("hosts", []string{long, long, long, "d", "e", "f", "g"})
-	v.names("backends", []string{"a", "b", "c", "d", "e", "f", "g"})
-	for name, value := range v.details {
+	verdictValue := &verdict{state: stateHealthy, details: map[string]string{}}
+	verdictValue.set("phase", "a\nb\x1b[31m\u202e password=hunter2")
+	verdictValue.set("class", long)
+	verdictValue.names("hosts", []string{long, long, long, "d", "e", "f", "g"})
+	verdictValue.names("backends", []string{"a", "b", "c", "d", "e", "f", "g"})
+	for name, value := range verdictValue.details {
 		if len(value) > telemetry.MaxResourceDetail || strings.ContainsAny(value, "\n\x1b\u202e") || !json.Valid([]byte(`"`+value+`"`)) {
 			t.Errorf("%s is %q", name, value)
 		}
 	}
-	if strings.Contains(v.details["phase"], "hunter2") {
+	if strings.Contains(verdictValue.details["phase"], "hunter2") {
 		t.Error("a password was kept")
 	}
-	if got := v.details["backends"]; got != "a, b, c, d, e (+2)" {
+	if got := verdictValue.details["backends"]; got != "a, b, c, d, e (+2)" {
 		t.Errorf("backends %q", got)
 	}
-	if got := v.details["hosts"]; !strings.HasSuffix(got, " (+6)") {
+	if got := verdictValue.details["hosts"]; !strings.HasSuffix(got, " (+6)") {
 		t.Errorf("hosts %q", got)
 	}
 }
@@ -504,12 +504,12 @@ type fakeResources struct {
 	reads chan func(context.Context) (*kube.Resources, error)
 }
 
-func (f fakeResources) ReadResources(ctx context.Context, _ []string) (*kube.Resources, error) {
+func (reader fakeResources) ReadResources(requestContext context.Context, _ []string) (*kube.Resources, error) {
 	select {
-	case read := <-f.reads:
-		return read(ctx)
-	case <-ctx.Done():
-		return nil, ctx.Err()
+	case read := <-reader.reads:
+		return read(requestContext)
+	case <-requestContext.Done():
+		return nil, requestContext.Err()
 	case <-time.After(5 * time.Second):
 		return nil, context.DeadlineExceeded
 	}
@@ -519,20 +519,20 @@ func TestAHangingReadDelaysNeitherTheCyclesNorTheShutdown(t *testing.T) {
 	loop, transport, _ := newTestLoop(t, &fakeReader{})
 	hanging := make(chan struct{})
 	reader := fakeResources{reads: make(chan func(context.Context) (*kube.Resources, error), 1)}
-	reader.reads <- func(ctx context.Context) (*kube.Resources, error) {
+	reader.reads <- func(requestContext context.Context) (*kube.Resources, error) {
 		close(hanging)
 		select {
-		case <-ctx.Done():
+		case <-requestContext.Done():
 		case <-time.After(5 * time.Second):
 			return nil, context.DeadlineExceeded
 		}
-		return nil, ctx.Err()
+		return nil, requestContext.Err()
 	}
 	loop.resources = NewResourceWatch("prod-a", nil, reader, slog.New(slog.DiscardHandler))
-	ctx, cancel := context.WithCancel(t.Context())
+	shutdownContext, cancel := context.WithCancel(t.Context())
 	done := make(chan struct{})
 	go func() {
-		loop.resources.Run(ctx, time.Hour)
+		loop.resources.Run(shutdownContext, time.Hour)
 		close(done)
 	}()
 	select {
@@ -592,28 +592,28 @@ func TestSecurityNothingForbiddenLeavesTheCluster(t *testing.T) {
 	const deployment = `{"metadata":{"name":"x","namespace":"shop"},"spec":{"template":{"spec":{"containers":[
 		{"name":"a","env":[{"name":"P","value":"SENTINEL-env"}]}]}}}}`
 	const extended = `{"metadata":{"name":"x","namespace":"shop","annotations":{"a":"SENTINEL-annotation"},"labels":{"l":"SENTINEL-label"},"ownerReferences":[{"kind":"BuildConfig","name":"x"}]},"spec":{"secretName":"SENTINEL-secret","source":{"git":{"uri":"SENTINEL-source"}},"strategy":{"type":"SENTINEL-strategy"},"template":{"spec":{"containers":[{"env":[{"value":"SENTINEL-env"}]}]}},"backendRefs":[{"name":"SENTINEL-backend"}]},"status":{"phase":"Failed","completionTimestamp":"2026-01-02T00:00:00Z","logSnippet":"SENTINEL-log","conditions":[{"type":"Failed","status":"True","message":"SENTINEL-message","reason":"SENTINEL-reason"}],"tags":[{"tag":"latest","from":{"name":"SENTINEL-image"}}]}}`
-	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		switch {
-		case strings.HasSuffix(r.URL.Path, "/routes"):
-			_, _ = fmt.Fprintf(w, `{"items":[%s]}`, object)
-		case strings.HasSuffix(r.URL.Path, "/deployments"):
-			_, _ = fmt.Fprintf(w, `{"items":[%s]}`, deployment)
-		case strings.HasSuffix(r.URL.Path, "/cronjobs"):
-			http.Error(w, "SENTINEL-error", http.StatusForbidden)
-		case strings.HasSuffix(r.URL.Path, "/jobs"), strings.HasSuffix(r.URL.Path, "/poddisruptionbudgets"), strings.HasSuffix(r.URL.Path, "/deploymentconfigs"), strings.HasSuffix(r.URL.Path, "/builds"), strings.HasSuffix(r.URL.Path, "/imagestreams"), strings.HasSuffix(r.URL.Path, "/certificates"), strings.HasSuffix(r.URL.Path, "/httproutes"):
-			_, _ = fmt.Fprintf(w, `{"items":[%s]}`, extended)
+		case strings.HasSuffix(request.URL.Path, "/routes"):
+			_, _ = fmt.Fprintf(writer, `{"items":[%s]}`, object)
+		case strings.HasSuffix(request.URL.Path, "/deployments"):
+			_, _ = fmt.Fprintf(writer, `{"items":[%s]}`, deployment)
+		case strings.HasSuffix(request.URL.Path, "/cronjobs"):
+			http.Error(writer, "SENTINEL-error", http.StatusForbidden)
+		case strings.HasSuffix(request.URL.Path, "/jobs"), strings.HasSuffix(request.URL.Path, "/poddisruptionbudgets"), strings.HasSuffix(request.URL.Path, "/deploymentconfigs"), strings.HasSuffix(request.URL.Path, "/builds"), strings.HasSuffix(request.URL.Path, "/imagestreams"), strings.HasSuffix(request.URL.Path, "/certificates"), strings.HasSuffix(request.URL.Path, "/httproutes"):
+			_, _ = fmt.Fprintf(writer, `{"items":[%s]}`, extended)
 		default:
-			_, _ = fmt.Fprint(w, `{"items":[]}`)
+			_, _ = fmt.Fprint(writer, `{"items":[]}`)
 		}
 	}))
 	defer server.Close()
 	dir := t.TempDir()
-	token, ca := filepath.Join(dir, "token"), filepath.Join(dir, "ca")
+	token, certificateAuthority := filepath.Join(dir, "token"), filepath.Join(dir, "ca")
 	certificate := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw})
-	if err := errors.Join(os.WriteFile(token, []byte("SENTINEL-token"), 0o600), os.WriteFile(ca, certificate, 0o600)); err != nil {
+	if err := errors.Join(os.WriteFile(token, []byte("SENTINEL-token"), 0o600), os.WriteFile(certificateAuthority, certificate, 0o600)); err != nil {
 		t.Fatal(err)
 	}
-	client, err := kube.NewClient(server.URL, token, ca, []string{"shop"}, 100)
+	client, err := kube.NewClient(server.URL, token, certificateAuthority, []string{"shop"}, 100)
 	if err != nil {
 		t.Fatal(err)
 	}
