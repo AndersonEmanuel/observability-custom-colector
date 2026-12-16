@@ -74,14 +74,20 @@ type OTLP struct {
 
 // Logs reads container logs in these namespaces.
 type Logs struct {
-	Namespaces    []string
-	MaxCycleBytes int
+	Namespaces        []string
+	MaxCycleBytes     int
+	ExcludeContainers []string
+	ExcludePods       []string
+	MinLevel          string
 }
 
 // Traces receives OTLP from the pods of these namespaces.
 type Traces struct {
-	Namespaces []string
-	Port       int
+	Namespaces      []string
+	Port            int
+	GRPCPort        int
+	TokenPath       string
+	SamplingPercent uint16
 }
 
 // Export is the optional best-effort OTLP/HTTP protobuf fan-out.
@@ -177,8 +183,12 @@ func load(environment lookup, names []string) (Settings, error) {
 	if err = environment.signals(&settings); err != nil {
 		return Settings{}, err
 	}
-	if settings.Traces != nil && settings.Traces.Port == settings.HealthPort {
+	if settings.Traces != nil && (settings.Traces.Port == settings.HealthPort ||
+		(settings.Traces.GRPCPort != 0 && settings.Traces.GRPCPort == settings.HealthPort)) {
 		return Settings{}, errors.New("COLLECTOR_HEALTH_PORT must differ from COLLECTOR_TRACES_PORT")
+	}
+	if settings.Traces != nil && settings.Traces.GRPCPort != 0 && settings.Traces.GRPCPort == settings.Traces.Port {
+		return Settings{}, errors.New("COLLECTOR_TRACES_GRPC_PORT must differ from COLLECTOR_TRACES_PORT")
 	}
 	if err = environment.export(&settings); err != nil {
 		return Settings{}, err
@@ -267,8 +277,10 @@ var knownNames = func() map[string]bool {
 		"COLLECTOR_METRICS_ENABLED",
 		"COLLECTOR_SELF_METRICS_ENABLED",
 		"COLLECTOR_DELIVERY_MAX_AGE", "COLLECTOR_LOGS_ENABLED", "COLLECTOR_LOGS_NAMESPACES",
-		"COLLECTOR_LOGS_MAX_SIZE", "COLLECTOR_TRACES_ENABLED", "COLLECTOR_TRACES_NAMESPACES",
-		"COLLECTOR_TRACES_PORT", "COLLECTOR_RESOURCES_ENABLED", "COLLECTOR_RESOURCES_KINDS",
+		"COLLECTOR_LOGS_MAX_SIZE", "COLLECTOR_LOGS_EXCLUDE_CONTAINERS", "COLLECTOR_LOGS_EXCLUDE_PODS",
+		"COLLECTOR_LOGS_MIN_LEVEL", "COLLECTOR_TRACES_ENABLED", "COLLECTOR_TRACES_NAMESPACES",
+		"COLLECTOR_TRACES_PORT", "COLLECTOR_TRACES_GRPC_PORT", "COLLECTOR_TRACES_TOKEN_FILE",
+		"COLLECTOR_TRACES_SAMPLING_PERCENT", "COLLECTOR_RESOURCES_ENABLED", "COLLECTOR_RESOURCES_KINDS",
 		"COLLECTOR_RESOURCES_INTERVAL", "COLLECTOR_RESOURCES_VOLUME_USAGE_URL",
 		"COLLECTOR_RESOURCES_VOLUME_USAGE_CA_FILE", "COLLECTOR_LOGS_EXPORT_URL", "COLLECTOR_TRACES_EXPORT_URL",
 		"COLLECTOR_METRICS_EXPORT_URL", "COLLECTOR_EXPORT_AUTHORIZATION_FILE", "COLLECTOR_EXPORT_CA_FILE",
@@ -428,7 +440,8 @@ func (environment lookup) logs(monitored []string) (*Logs, error) {
 		return nil, err
 	}
 	if !enabled {
-		return nil, environment.refuseWithout("COLLECTOR_LOGS_ENABLED", "COLLECTOR_LOGS_NAMESPACES", "COLLECTOR_LOGS_MAX_SIZE")
+		return nil, environment.refuseWithout("COLLECTOR_LOGS_ENABLED", "COLLECTOR_LOGS_NAMESPACES", "COLLECTOR_LOGS_MAX_SIZE",
+			"COLLECTOR_LOGS_EXCLUDE_CONTAINERS", "COLLECTOR_LOGS_EXCLUDE_PODS", "COLLECTOR_LOGS_MIN_LEVEL")
 	}
 	namespaces, err := environment.subset("COLLECTOR_LOGS_NAMESPACES", monitored)
 	if err != nil {
@@ -438,7 +451,19 @@ func (environment lookup) logs(monitored []string) (*Logs, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Logs{Namespaces: namespaces, MaxCycleBytes: size}, nil
+	containers, err := environment.logFilters("COLLECTOR_LOGS_EXCLUDE_CONTAINERS")
+	if err != nil {
+		return nil, err
+	}
+	pods, err := environment.logFilters("COLLECTOR_LOGS_EXCLUDE_PODS")
+	if err != nil {
+		return nil, err
+	}
+	level := strings.ToLower(environment.text("COLLECTOR_LOGS_MIN_LEVEL", ""))
+	if level != "" && !slices.Contains([]string{"trace", "debug", "info", "warn", "error", "fatal"}, level) {
+		return nil, errors.New("COLLECTOR_LOGS_MIN_LEVEL must be trace, debug, info, warn, error or fatal")
+	}
+	return &Logs{Namespaces: namespaces, MaxCycleBytes: size, ExcludeContainers: containers, ExcludePods: pods, MinLevel: level}, nil
 }
 
 func (environment lookup) traces(monitored []string) (*Traces, error) {
@@ -447,7 +472,8 @@ func (environment lookup) traces(monitored []string) (*Traces, error) {
 		return nil, err
 	}
 	if !enabled {
-		return nil, environment.refuseWithout("COLLECTOR_TRACES_ENABLED", "COLLECTOR_TRACES_NAMESPACES", "COLLECTOR_TRACES_PORT")
+		return nil, environment.refuseWithout("COLLECTOR_TRACES_ENABLED", "COLLECTOR_TRACES_NAMESPACES", "COLLECTOR_TRACES_PORT",
+			"COLLECTOR_TRACES_GRPC_PORT", "COLLECTOR_TRACES_TOKEN_FILE", "COLLECTOR_TRACES_SAMPLING_PERCENT")
 	}
 	namespaces, err := environment.subset("COLLECTOR_TRACES_NAMESPACES", monitored)
 	if err != nil {
@@ -457,7 +483,16 @@ func (environment lookup) traces(monitored []string) (*Traces, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Traces{Namespaces: namespaces, Port: port}, nil
+	grpcPort, err := environment.integerOrOff("COLLECTOR_TRACES_GRPC_PORT", 4317, 1024, math.MaxUint16)
+	if err != nil {
+		return nil, err
+	}
+	percent, err := environment.samplingPercent("COLLECTOR_TRACES_SAMPLING_PERCENT")
+	if err != nil {
+		return nil, err
+	}
+	return &Traces{Namespaces: namespaces, Port: port, GRPCPort: grpcPort,
+		TokenPath: environment.text("COLLECTOR_TRACES_TOKEN_FILE", ""), SamplingPercent: percent}, nil
 }
 
 // signals reads the optional logs and traces, and the receiver they share.
@@ -572,6 +607,68 @@ func (environment lookup) integer(name string, fallback, low, high int) (int, er
 		return 0, fmt.Errorf("%s must be an integer from %d to %d", name, low, high)
 	}
 	return value, nil
+}
+
+func (environment lookup) integerOrOff(name string, fallback, low, high int) (int, error) {
+	if raw, ok := environment(name); ok && strings.TrimSpace(raw) == "0" {
+		return 0, nil
+	}
+	return environment.integer(name, fallback, low, high)
+}
+
+func (environment lookup) samplingPercent(name string) (uint16, error) {
+	raw := environment.text(name, "100")
+	parts := strings.Split(raw, ".")
+	if len(parts) > 2 || raw == "" || strings.HasPrefix(raw, "+") || strings.HasPrefix(raw, "-") {
+		return 0, fmt.Errorf("%s must be from 0 to 100 with at most two decimals", name)
+	}
+	whole, err := strconv.Atoi(parts[0])
+	if err != nil || whole < 0 || whole > 100 {
+		return 0, fmt.Errorf("%s must be from 0 to 100 with at most two decimals", name)
+	}
+	decimals := ""
+	if len(parts) == 2 {
+		decimals = parts[1]
+	}
+	if len(decimals) > 2 || (decimals != "" && strings.Trim(decimals, "0123456789") != "") {
+		return 0, fmt.Errorf("%s must be from 0 to 100 with at most two decimals", name)
+	}
+	for len(decimals) < 2 {
+		decimals += "0"
+	}
+	value, _ := strconv.Atoi(decimals)
+	if whole == 100 && value != 0 {
+		return 0, fmt.Errorf("%s must be from 0 to 100 with at most two decimals", name)
+	}
+	return uint16(whole*100 + value), nil
+}
+
+func (environment lookup) logFilters(name string) ([]string, error) {
+	if _, ok := environment(name); !ok {
+		return nil, nil
+	}
+	var result []string
+	seen := map[string]bool{}
+	for item := range strings.SplitSeq(environment.text(name, ""), ",") {
+		item = strings.TrimSpace(item)
+		if item == "" || seen[item] {
+			continue
+		}
+		nameToValidate := strings.TrimSuffix(item, "*")
+		valid := telemetry.ValidName(nameToValidate)
+		if strings.HasSuffix(item, "*") && nameToValidate != "" {
+			valid = telemetry.ValidName(nameToValidate + "x")
+		}
+		if strings.Contains(item, "*") && !strings.HasSuffix(item, "*") || !valid {
+			return nil, errors.New(name + " must hold Kubernetes names or names ending in *")
+		}
+		seen[item] = true
+		result = append(result, item)
+	}
+	if len(result) > 50 {
+		return nil, errors.New(name + " accepts at most 50 entries")
+	}
+	return result, nil
 }
 
 // duration reads a whole number with a unit: 30s, 5m or 1h.

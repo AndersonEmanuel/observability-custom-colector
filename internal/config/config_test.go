@@ -143,6 +143,48 @@ func TestLoadLogsAndTraces(t *testing.T) {
 	}
 }
 
+func TestLoadTraceAndLogExtensionSettings(t *testing.T) {
+	environment := restEnvironment()
+	maps.Copy(environment, map[string]string{
+		"COLLECTOR_LOGS_ENABLED": "true", "COLLECTOR_TRACES_ENABLED": "true", "COLLECTOR_CENTRAL_OTLP_URL": "https://central",
+		"COLLECTOR_LOGS_EXCLUDE_CONTAINERS": "istio-proxy,debug-*", "COLLECTOR_LOGS_EXCLUDE_PODS": "noisy-*",
+		"COLLECTOR_LOGS_MIN_LEVEL": "warn", "COLLECTOR_TRACES_GRPC_PORT": "4319",
+		"COLLECTOR_TRACES_SAMPLING_PERCENT": "12.34", "COLLECTOR_TRACES_TOKEN_FILE": "/run/secrets/traces",
+	})
+	settings, err := loadMap(environment)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(settings.Logs.ExcludeContainers, []string{"istio-proxy", "debug-*"}) ||
+		!slices.Equal(settings.Logs.ExcludePods, []string{"noisy-*"}) || settings.Logs.MinLevel != "warn" ||
+		settings.Traces.GRPCPort != 4319 || settings.Traces.SamplingPercent != 1234 || settings.Traces.TokenPath == "" {
+		t.Fatalf("settings=%+v %+v", settings.Logs, settings.Traces)
+	}
+	for name, value := range map[string]string{
+		"COLLECTOR_LOGS_MIN_LEVEL": "notice", "COLLECTOR_LOGS_EXCLUDE_PODS": "bad/name", "COLLECTOR_TRACES_GRPC_PORT": "4318",
+		"COLLECTOR_TRACES_SAMPLING_PERCENT": "100.001",
+	} {
+		bad := maps.Clone(environment)
+		bad[name] = value
+		if _, err := loadMap(bad); err == nil || !strings.Contains(err.Error(), name) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
+func FuzzSamplingPercent(f *testing.F) {
+	for _, value := range []string{"0", "12.34", "100"} {
+		f.Add(value)
+	}
+	f.Fuzz(func(t *testing.T, value string) {
+		lookup := lookup(func(name string) (string, bool) { return value, name == "COLLECTOR_TRACES_SAMPLING_PERCENT" })
+		percent, err := lookup.samplingPercent("COLLECTOR_TRACES_SAMPLING_PERCENT")
+		if err == nil && percent > 10000 {
+			t.Fatal("sampling percentage out of bounds")
+		}
+	})
+}
+
 func TestLoadRefusesBothDeliveries(t *testing.T) {
 	environment := restEnvironment()
 	maps.Copy(environment, kafkaEnvironment())

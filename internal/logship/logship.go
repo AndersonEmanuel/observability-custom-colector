@@ -11,6 +11,7 @@ import (
 	"io"
 	"log/slog"
 	"slices"
+	"strings"
 	"time"
 
 	"andersonemanuel/log-sentinel-collector/internal/delivery"
@@ -44,19 +45,22 @@ type position struct {
 
 // Shipper sends the logs of a cluster. It is not safe for concurrent use.
 type Shipper struct {
-	cluster     string
-	namespaces  []string
-	maxBytes    int
-	pods        *inventory.Inventory
-	source      Source
-	transport   delivery.Transport
-	exporter    export.Sink
-	selfMetrics *selfmetrics.Registry
-	log         *slog.Logger
-	now         func() time.Time
-	started     time.Time
-	positions   map[key]position
-	next        int // where the next cycle starts, so that a small budget reaches everyone
+	cluster           string
+	namespaces        []string
+	maxBytes          int
+	pods              *inventory.Inventory
+	source            Source
+	transport         delivery.Transport
+	exporter          export.Sink
+	selfMetrics       *selfmetrics.Registry
+	log               *slog.Logger
+	now               func() time.Time
+	started           time.Time
+	positions         map[key]position
+	next              int // where the next cycle starts, so that a small budget reaches everyone
+	excludeContainers []string
+	excludePods       []string
+	minLevel          string
 }
 
 // SetExporter adds the optional destination without changing central delivery.
@@ -72,10 +76,19 @@ func New(
 	cluster string, namespaces []string, maxCycleBytes int, pods *inventory.Inventory,
 	source Source, transport delivery.Transport, log *slog.Logger,
 ) *Shipper {
+	return NewWithFilters(cluster, namespaces, maxCycleBytes, nil, nil, "", pods, source, transport, log)
+}
+
+// NewWithFilters creates a shipper with bounded name and severity filters.
+func NewWithFilters(
+	cluster string, namespaces []string, maxCycleBytes int, excludeContainers, excludePods []string, minLevel string,
+	pods *inventory.Inventory, source Source, transport delivery.Transport, log *slog.Logger,
+) *Shipper {
 	return &Shipper{
 		cluster: cluster, namespaces: namespaces, maxBytes: maxCycleBytes, pods: pods,
 		source: source, transport: transport, log: log, now: time.Now,
-		positions: map[key]position{},
+		positions:         map[key]position{},
+		excludeContainers: slices.Clone(excludeContainers), excludePods: slices.Clone(excludePods), minLevel: minLevel,
 	}
 }
 
@@ -85,7 +98,8 @@ type Report struct {
 	// Failed containers could not be read, Forbidden ones for lack of permission on pods/log.
 	Failed, Forbidden int
 	// Gaps counts the containers whose oldest lines were given up.
-	Gaps int
+	Gaps     int
+	Filtered int
 	// Postponed means that the cycle ended before every container was read.
 	Postponed bool
 }
@@ -107,7 +121,7 @@ func (shipper *Shipper) Run(cycleContext context.Context, interval time.Duration
 		}
 		shipper.log.Log(cycleContext, level, "container logs", "containers", report.Containers,
 			"records", report.Records, "bytes", report.Bytes, "failed", report.Failed,
-			"forbidden", report.Forbidden, "gaps", report.Gaps, "malformed", report.Malformed,
+			"forbidden", report.Forbidden, "gaps", report.Gaps, "filtered", report.Filtered, "malformed", report.Malformed,
 			"postponed", report.Postponed)
 		select {
 		case <-cycleContext.Done():
@@ -127,7 +141,13 @@ func (shipper *Shipper) targets() []target {
 		if !slices.Contains(shipper.namespaces, pod.Namespace) {
 			continue
 		}
+		if excluded(pod.Name, shipper.excludePods) {
+			continue
+		}
 		for _, container := range pod.Containers {
+			if excluded(container.Name, shipper.excludeContainers) {
+				continue
+			}
 			result = append(result, target{pod, container})
 		}
 	}
@@ -274,7 +294,26 @@ func (shipper *Shipper) readRun(
 		at.last = at.last.Truncate(time.Second).Add(time.Second)
 		report.Gaps++
 	}
+	var filtered int
+	result.records, filtered = filterLevels(result.records, shipper.minLevel)
+	report.Filtered += filtered
+	if shipper.selfMetrics != nil && filtered > 0 {
+		shipper.selfMetrics.Add("log_lines_total", uint64(filtered), selfmetrics.Label{Name: "result", Value: "filtered"})
+	}
 	return result.records, more, nil
+}
+
+func excluded(value string, filters []string) bool {
+	for _, filter := range filters {
+		if strings.HasSuffix(filter, "*") {
+			if strings.HasPrefix(value, strings.TrimSuffix(filter, "*")) {
+				return true
+			}
+		} else if value == filter {
+			return true
+		}
+	}
+	return false
 }
 
 // flush sends the batch. The positions are kept only when the receiver has the lines, or refuses

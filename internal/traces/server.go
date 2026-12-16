@@ -8,6 +8,8 @@ package traces
 import (
 	"compress/gzip"
 	"context"
+	"crypto/subtle"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"io"
@@ -39,17 +41,20 @@ const (
 
 // Server is the trace receiver. It keeps no spans: a request is answered after the central instance.
 type Server struct {
-	cluster     string
-	namespaces  []string
-	pods        *inventory.Inventory
-	transport   delivery.Transport
-	exporter    export.Sink
-	log         *slog.Logger
-	listener    net.Listener
-	slots       chan struct{}
-	open        atomic.Int64
-	serving     atomic.Bool
-	selfMetrics *selfmetrics.Registry
+	cluster         string
+	namespaces      []string
+	pods            *inventory.Inventory
+	transport       delivery.Transport
+	exporter        export.Sink
+	log             *slog.Logger
+	listener        net.Listener
+	slots           chan struct{}
+	open            atomic.Int64
+	serving         atomic.Bool
+	selfMetrics     *selfmetrics.Registry
+	grpcListener    net.Listener
+	token           string
+	samplingPercent uint16
 
 	forwarded, invalid, unknown, notAllowed, malformed, postponed atomic.Int64
 }
@@ -68,13 +73,30 @@ func Listen(
 	port int, cluster string, namespaces []string, pods *inventory.Inventory,
 	transport delivery.Transport, log *slog.Logger,
 ) (*Server, error) {
+	return ListenWithOptions(port, 0, "", 10000, cluster, namespaces, pods, transport, log)
+}
+
+// ListenWithOptions opens the HTTP and optional cleartext HTTP/2 trace receivers.
+func ListenWithOptions(
+	port, grpcPort int, token string, samplingPercent uint16, cluster string, namespaces []string, pods *inventory.Inventory,
+	transport delivery.Transport, log *slog.Logger,
+) (*Server, error) {
 	listener, err := net.Listen("tcp", ":"+strconv.Itoa(port)) // #nosec G102 -- a service port in a pod
 	if err != nil {
 		return nil, errors.New("COLLECTOR_TRACES_PORT cannot be opened")
 	}
+	var grpcListener net.Listener
+	if grpcPort != 0 {
+		grpcListener, err = net.Listen("tcp", ":"+strconv.Itoa(grpcPort)) // #nosec G102 -- configured service port
+		if err != nil {
+			_ = listener.Close()
+			return nil, errors.New("COLLECTOR_TRACES_GRPC_PORT cannot be opened")
+		}
+	}
 	return &Server{
 		cluster: cluster, namespaces: namespaces, pods: pods, transport: transport, log: log,
-		listener: listener, slots: make(chan struct{}, maxConcurrent),
+		listener: listener, grpcListener: grpcListener, slots: make(chan struct{}, maxConcurrent), token: token,
+		samplingPercent: samplingPercent,
 	}, nil
 }
 
@@ -93,13 +115,23 @@ func (server *Server) Run(shutdownContext context.Context) error {
 		ErrorLog:          slog.NewLogLogger(slog.DiscardHandler, slog.LevelError), // it prints addresses
 		ConnState:         server.limitConnections,
 	}
+	grpcServer := &http.Server{Handler: server, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second,
+		WriteTimeout: 30 * time.Second, IdleTimeout: time.Minute, MaxHeaderBytes: 16 << 10,
+		ErrorLog: slog.NewLogLogger(slog.DiscardHandler, slog.LevelError)}
+	protocols := new(http.Protocols)
+	protocols.SetUnencryptedHTTP2(true)
+	grpcServer.Protocols = protocols
 	go server.report(shutdownContext)
 	go func() {
 		<-shutdownContext.Done()
 		closing, cancel := context.WithTimeout(context.WithoutCancel(shutdownContext), 5*time.Second)
 		defer cancel()
 		_ = httpServer.Shutdown(closing)
+		_ = grpcServer.Shutdown(closing)
 	}()
+	if server.grpcListener != nil {
+		go func() { _ = grpcServer.Serve(server.grpcListener) }()
+	}
 	server.serving.Store(true)
 	err := httpServer.Serve(server.listener)
 	server.serving.Store(false)
@@ -142,6 +174,10 @@ func (server *Server) report(shutdownContext context.Context) {
 // ServeHTTP implements the OTLP/HTTP trace export.
 func (server *Server) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 	writer.Header().Set("X-Content-Type-Options", "nosniff")
+	if request.URL.Path == "/opentelemetry.proto.collector.trace.v1.TraceService/Export" {
+		server.serveGRPC(writer, request)
+		return
+	}
 	if request.URL.Path != otlp.TracesPath {
 		writer.WriteHeader(http.StatusNotFound)
 		return
@@ -149,6 +185,10 @@ func (server *Server) ServeHTTP(writer http.ResponseWriter, request *http.Reques
 	if request.Method != http.MethodPost {
 		writer.Header().Set("Allow", http.MethodPost)
 		writer.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	if !server.authorized(request) {
+		writer.WriteHeader(http.StatusUnauthorized)
 		return
 	}
 	pod, known := server.sender(request.RemoteAddr)
@@ -177,6 +217,10 @@ func (server *Server) ServeHTTP(writer http.ResponseWriter, request *http.Reques
 		writer.WriteHeader(status)
 		return
 	}
+	spans, sampledOut := spans.sampled(server.samplingPercent)
+	if server.selfMetrics != nil && sampledOut > 0 {
+		server.selfMetrics.Add("trace_spans_sampled_out_total", uint64(sampledOut))
+	}
 	server.invalid.Add(int64(spans.invalid))
 	if server.selfMetrics != nil {
 		server.selfMetrics.Add("trace_spans_received_total", uint64(spans.spans), selfmetrics.Label{Name: "result", Value: "received"})
@@ -190,6 +234,98 @@ func (server *Server) ServeHTTP(writer http.ResponseWriter, request *http.Reques
 	if media == "application/json" {
 		_, _ = writer.Write([]byte("{}"))
 	} // an empty body is a valid protobuf response
+}
+
+func (server *Server) authorized(request *http.Request) bool {
+	if server.token == "" {
+		return true
+	}
+	wanted := "Bearer " + server.token
+	return subtle.ConstantTimeCompare([]byte(request.Header.Get("Authorization")), []byte(wanted)) == 1
+}
+
+func (server *Server) serveGRPC(writer http.ResponseWriter, request *http.Request) {
+	writer.Header().Set("Content-Type", "application/grpc")
+	writer.Header().Set("Trailer", "grpc-status, grpc-message")
+	grpcCode, grpcMessage := "", ""
+	defer func() {
+		writer.Header().Set("grpc-status", grpcCode)
+		writer.Header().Set("grpc-message", grpcMessage)
+		_, _ = writer.Write(nil)
+	}()
+	setStatus := func(code, message string) {
+		grpcCode, grpcMessage = code, message
+	}
+	if request.Method != http.MethodPost || !server.authorized(request) {
+		setStatus("16", "unauthenticated")
+		writer.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+	pod, known := server.sender(request.RemoteAddr)
+	if !known {
+		setStatus("14", "unavailable")
+		writer.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	if !slices.Contains(server.namespaces, pod.Namespace) {
+		setStatus("7", "permission denied")
+		writer.WriteHeader(http.StatusForbidden)
+		return
+	}
+	select {
+	case server.slots <- struct{}{}:
+		defer func() { <-server.slots }()
+	default:
+		setStatus("14", "unavailable")
+		writer.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	data, err := io.ReadAll(io.LimitReader(request.Body, maxBody+6))
+	if err != nil {
+		setStatus("3", "invalid argument")
+		writer.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	message, frameStatus := decodeGRPCFrame(data)
+	if frameStatus != "" {
+		messages := map[string]string{"12": "unimplemented", "8": "resource exhausted", "3": "invalid argument"}
+		setStatus(frameStatus, messages[frameStatus])
+		writer.WriteHeader(http.StatusOK)
+		return
+	}
+	spans := &collected{}
+	if err := decodeProtobuf(message, spans); err != nil {
+		setStatus("3", "invalid argument")
+		writer.WriteHeader(http.StatusOK)
+		return
+	}
+	spans, sampledOut := spans.sampled(server.samplingPercent)
+	if server.selfMetrics != nil && sampledOut > 0 {
+		server.selfMetrics.Add("trace_spans_sampled_out_total", uint64(sampledOut))
+	}
+	if spans.spans > 0 && !server.forward(request.Context(), writer, pod, spans) {
+		return
+	}
+	setStatus("0", "ok")
+	writer.WriteHeader(http.StatusOK)
+}
+
+// decodeGRPCFrame validates one bounded, uncompressed unary gRPC frame.
+func decodeGRPCFrame(data []byte) ([]byte, string) {
+	if len(data) < 5 {
+		return nil, "3"
+	}
+	if data[0] != 0 {
+		return nil, "12"
+	}
+	length := binary.BigEndian.Uint32(data[1:5])
+	if length > maxBody {
+		return nil, "8"
+	}
+	if uint64(len(data)) != uint64(length)+5 {
+		return nil, "3"
+	}
+	return data[5:], ""
 }
 
 func (server *Server) sender(remote string) (inventory.Pod, bool) {

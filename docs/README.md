@@ -263,6 +263,17 @@ message of a recorded exception. Dropped: headers, cookies, bodies, query string
 tokens, message contents, arrays, links and other events. In database statements the values become
 `?`; for Redis and Memcached only the command is kept.
 
+HTTP traces use `/v1/traces` on `COLLECTOR_TRACES_PORT`. When enabled, cleartext OTLP/gRPC uses
+`COLLECTOR_TRACES_GRPC_PORT` and the unary `TraceService/Export` method. It accepts one uncompressed,
+length-prefixed protobuf message per request and returns fixed gRPC status trailers. A configured
+`COLLECTOR_TRACES_TOKEN_FILE` requires the same bearer token on both endpoints. Sampling uses the
+first eight bytes of the trace ID, so every span in one trace has the same decision, including spans
+received in different requests.
+
+Log filters are applied before forwarding. Excluded container names are never read; excluded pod or
+container entries ending in `*` match prefixes. `COLLECTOR_LOGS_MIN_LEVEL` drops only lines with a
+detected level below the setting; lines without a detected level remain.
+
 Limits: 2 MiB per request after decompression, 2,000 spans, 3 requests at a time and 512
 connections. A busy collector answers 503 with `Retry-After`.
 
@@ -366,6 +377,9 @@ Boot. The property is how the same setting is written there. There is no configu
 | `COLLECTOR_LOGS_EXPORT_URL` | `logs.export-url` | none | HTTP or HTTPS URL | OTLP/HTTP logs endpoint. |
 | `COLLECTOR_LOGS_NAMESPACES` | `logs.namespaces` | all monitored | Non-empty monitored subset | Namespaces whose logs are read. |
 | `COLLECTOR_LOGS_MAX_SIZE` | `logs.max-size` | `4MB` | `256KB` to `64MB` | Log text read in one cycle. |
+| `COLLECTOR_LOGS_EXCLUDE_CONTAINERS` | `logs.exclude-containers` | none | At most 50 names or prefixes ending in `*` | Containers whose logs are not read. |
+| `COLLECTOR_LOGS_EXCLUDE_PODS` | `logs.exclude-pods` | none | At most 50 names or prefixes ending in `*` | Pods whose logs are not read. |
+| `COLLECTOR_LOGS_MIN_LEVEL` | `logs.min-level` | none | `trace`, `debug`, `info`, `warn`, `error`, `fatal` | Drop detected lines below this level; unknown levels are kept. |
 
 ### Traces
 
@@ -375,6 +389,9 @@ Boot. The property is how the same setting is written there. There is no configu
 | `COLLECTOR_TRACES_EXPORT_URL` | `traces.export-url` | none | HTTP or HTTPS URL | OTLP/HTTP traces endpoint. |
 | `COLLECTOR_TRACES_NAMESPACES` | `traces.namespaces` | all monitored | Non-empty monitored subset | Namespaces allowed to send traces. |
 | `COLLECTOR_TRACES_PORT` | `traces.port` | `4318` | `1024` to `65535` | Local OTLP/HTTP trace receiver port. |
+| `COLLECTOR_TRACES_GRPC_PORT` | `traces.grpc-port` | `4317` | `0` or `1024` to `65535`, different from other ports | Local cleartext OTLP/gRPC receiver port; `0` disables it. |
+| `COLLECTOR_TRACES_TOKEN_FILE` | `traces.token-file` | none | File path | Bearer token required by HTTP and gRPC trace requests. |
+| `COLLECTOR_TRACES_SAMPLING_PERCENT` | `traces.sampling-percent` | `100` | `0` to `100`, at most two decimals | Deterministic head sampling percentage by trace ID. |
 
 ### Health
 

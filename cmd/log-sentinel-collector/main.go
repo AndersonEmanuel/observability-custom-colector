@@ -182,7 +182,8 @@ func newSignals(
 		if err != nil {
 			return nil, err
 		}
-		shipper := logship.New(settings.Cluster, settings.Logs.Namespaces, settings.Logs.MaxCycleBytes,
+		shipper := logship.NewWithFilters(settings.Cluster, settings.Logs.Namespaces, settings.Logs.MaxCycleBytes,
+			settings.Logs.ExcludeContainers, settings.Logs.ExcludePods, settings.Logs.MinLevel,
 			pods, reader, transport, log)
 		shipper.SetSelfMetrics(selfMetrics)
 		if exporter != nil {
@@ -199,8 +200,15 @@ func newSignals(
 		if err != nil {
 			return nil, err
 		}
-		server, err := traces.Listen(settings.Traces.Port, settings.Cluster, settings.Traces.Namespaces,
-			pods, transport, log)
+		token := ""
+		if settings.Traces.TokenPath != "" {
+			token, err = config.ReadSecret(settings.Traces.TokenPath)
+			if err != nil {
+				return nil, errors.New("COLLECTOR_TRACES_TOKEN_FILE cannot be read")
+			}
+		}
+		server, err := traces.ListenWithOptions(settings.Traces.Port, settings.Traces.GRPCPort, token,
+			settings.Traces.SamplingPercent, settings.Cluster, settings.Traces.Namespaces, pods, transport, log)
 		if err != nil {
 			return nil, err
 		}

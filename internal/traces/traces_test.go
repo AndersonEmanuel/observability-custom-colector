@@ -10,9 +10,11 @@ import (
 	"io"
 	"log/slog"
 	"math"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -184,6 +186,113 @@ func TestBothEncodingsGiveTheSameSpansWithTheSendersIdentity(t *testing.T) {
 		if len(transport.bodies) != 1 || transport.bodies[0] != want {
 			t.Errorf("%s: got %q\nwant %s", testCall.media, transport.bodies, want)
 		}
+	}
+}
+
+func TestSecurityGRPCRequiresTokenAndAcceptsRealHTTP2Frames(t *testing.T) {
+	portListener, err := net.Listen("tcp", ":0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	grpcPort := portListener.Addr().(*net.TCPAddr).Port
+	_ = portListener.Close()
+	pods := &inventory.Inventory{}
+	pods.Set([]inventory.Pod{{Namespace: "shop", Name: "pay-1", Workload: "pay", Addresses: []netip.Addr{netip.MustParseAddr("127.0.0.1")}}})
+	transport := &fakeTransport{result: delivery.Delivered}
+	server, err := ListenWithOptions(0, grpcPort, "secret", 10000, "prod-a", []string{"shop"}, pods, transport, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	contextValue, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	go func() { _ = server.Run(contextValue) }()
+	defer server.listener.Close()
+	defer server.grpcListener.Close()
+	protocols := new(http.Protocols)
+	protocols.SetUnencryptedHTTP2(true)
+	client := &http.Client{Transport: &http.Transport{Protocols: protocols}}
+	frame := make([]byte, 5)
+	binary.BigEndian.PutUint32(frame[1:], uint32(len(protobufRequest(t))))
+	frame = append(frame, protobufRequest(t)...)
+	var response *http.Response
+	for range 20 {
+		request, requestError := http.NewRequestWithContext(contextValue, http.MethodPost,
+			"http://127.0.0.1:"+strconv.Itoa(grpcPort)+"/opentelemetry.proto.collector.trace.v1.TraceService/Export", bytes.NewReader(frame))
+		if requestError != nil {
+			t.Fatal(requestError)
+		}
+		request.Header.Set("Content-Type", "application/grpc")
+		request.Header.Set("Authorization", "Bearer secret")
+		response, err = client.Do(request)
+		if err == nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.ReadAll(response.Body)
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK || response.Trailer.Get("grpc-status") != "0" || len(transport.bodies) != 1 {
+		t.Fatalf("status=%d trailers=%v bodies=%d", response.StatusCode, response.Trailer, len(transport.bodies))
+	}
+
+	request, err := http.NewRequest(http.MethodPost, "http://127.0.0.1:"+strconv.Itoa(grpcPort)+"/opentelemetry.proto.collector.trace.v1.TraceService/Export", bytes.NewReader(frame))
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Header.Set("Content-Type", "application/grpc")
+	response, err = client.Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.ReadAll(response.Body)
+	defer response.Body.Close()
+	if response.Trailer.Get("grpc-status") != "16" || len(transport.bodies) != 1 {
+		t.Fatalf("missing token status=%d trailers=%v bodies=%d", response.StatusCode, response.Trailer, len(transport.bodies))
+	}
+}
+
+func FuzzDecodeGRPCFrame(f *testing.F) {
+	f.Add([]byte{0, 0, 0, 0, 0})
+	f.Fuzz(func(t *testing.T, data []byte) {
+		message, status := decodeGRPCFrame(data)
+		if status == "" && len(message) > maxBody {
+			t.Fatal("unbounded gRPC frame")
+		}
+	})
+}
+
+func TestGRPCFrameValidationAndSamplingBounds(t *testing.T) {
+	for _, testCase := range []struct {
+		name, status string
+		data         []byte
+	}{
+		{"short", "3", nil},
+		{"compressed", "12", []byte{1, 0, 0, 0, 0}},
+		{"large", "8", []byte{0, 0x00, 0x20, 0x00, 0x01}},
+		{"extra", "3", []byte{0, 0, 0, 0, 0, 1}},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			if _, status := decodeGRPCFrame(testCase.data); status != testCase.status {
+				t.Fatalf("status=%q", status)
+			}
+		})
+	}
+	valid, status := decodeGRPCFrame([]byte{0, 0, 0, 0, 1, 7})
+	if status != "" || len(valid) != 1 {
+		t.Fatalf("valid frame=%x status=%q", valid, status)
+	}
+	collectedSpans := &collected{spans: 2, groups: []*group{{spans: []otlp.Span{
+		{TraceID: traceID}, {TraceID: "ffffffffffffffffffffffffffffffff"},
+	}}}}
+	collectedSpans, sampledOut := collectedSpans.sampled(5000)
+	if sampledOut != 1 || collectedSpans.spans != 1 || len(collectedSpans.groups[0].spans) != 1 {
+		t.Fatalf("sampling=%d %+v", sampledOut, collectedSpans)
+	}
+	if same, sampledOut := collectedSpans.sampled(10000); sampledOut != 0 || same != collectedSpans {
+		t.Fatal("full sampling changed the batch")
 	}
 }
 

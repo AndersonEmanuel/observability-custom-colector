@@ -157,6 +157,28 @@ func TestEachLineIsSentOnceAndOnlyFromTheChosenNamespaces(t *testing.T) {
 	}
 }
 
+func TestSecurityLogFiltersSkipExcludedTargetsAndKeepUnknownLevels(t *testing.T) {
+	source := &fakeSource{current: map[string]string{
+		"pay":     line(1, `level=debug hidden`) + line(2, `level=error kept`) + line(3, "unclassified kept"),
+		"sidecar": line(1, "level=error excluded"),
+	}}
+	pods := &inventory.Inventory{}
+	pods.Set([]inventory.Pod{
+		pod("shop", "pay", 0),
+		{Namespace: "shop", Name: "sidecar", UID: "sidecar", Workload: "sidecar", Containers: []inventory.Container{{Name: "app"}}},
+	})
+	transport := &fakeTransport{result: delivery.Delivered}
+	shipper := NewWithFilters("prod-a", []string{"shop"}, 1<<20, nil, []string{"side*"}, "info", pods, source, transport, slog.New(slog.DiscardHandler))
+	shipper.now = func() time.Time { return start }
+	report := shipper.Cycle(t.Context())
+	if report.Filtered != 1 || len(source.requests) != 1 || source.requests[0].Pod != "pay" {
+		t.Fatalf("filter report=%+v requests=%+v", report, source.requests)
+	}
+	if got := transport.bodies(); len(got) != 2 || strings.Contains(strings.Join(got, " "), "hidden") || !strings.Contains(strings.Join(got, " "), "unclassified kept") {
+		t.Fatalf("filtered logs: %q", got)
+	}
+}
+
 type standaloneLogSink struct{ values []string }
 
 func (sink *standaloneLogSink) OfferLogs(value otlp.LogsRequest) {

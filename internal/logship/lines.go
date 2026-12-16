@@ -98,6 +98,23 @@ func severityNumber(level string) int32 {
 	}
 }
 
+func filterLevels(records []otlp.LogRecord, minimum string) ([]otlp.LogRecord, int) {
+	if minimum == "" {
+		return records, 0
+	}
+	threshold := severityNumber(minimum)
+	kept := records[:0]
+	filtered := 0
+	for _, record := range records {
+		if record.SeverityNumber != 0 && record.SeverityNumber < threshold {
+			filtered++
+			continue
+		}
+		kept = append(kept, record)
+	}
+	return kept, filtered
+}
+
 // continues recognizes the lines that only make sense after the previous one.
 func continues(content []byte) bool {
 	return bytes.HasPrefix(content, []byte(" ")) || bytes.HasPrefix(content, []byte("\t")) ||
