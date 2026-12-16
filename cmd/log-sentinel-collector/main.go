@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -16,6 +17,7 @@ import (
 	"andersonemanuel/log-sentinel-collector/internal/config"
 	"andersonemanuel/log-sentinel-collector/internal/delivery"
 	"andersonemanuel/log-sentinel-collector/internal/export"
+	"andersonemanuel/log-sentinel-collector/internal/health"
 	"andersonemanuel/log-sentinel-collector/internal/inventory"
 	"andersonemanuel/log-sentinel-collector/internal/kube"
 	"andersonemanuel/log-sentinel-collector/internal/logship"
@@ -27,11 +29,17 @@ import (
 // version is reported in every batch as collector_version.
 const version = "0.1.0-go"
 
+var errWorkerStopped = errors.New("collector worker stopped")
+
 func main() {
 	shutdownContext, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	err := run(shutdownContext, slog.New(slog.NewTextHandler(os.Stderr, nil)))
 	stop()
 	if err != nil {
+		if errors.Is(err, errWorkerStopped) {
+			fmt.Fprintln(os.Stderr, "collector stopped")
+			os.Exit(1)
+		}
 		fmt.Fprintln(os.Stderr, "invalid configuration:", err)
 		os.Exit(2)
 	}
@@ -75,7 +83,8 @@ func run(parentContext context.Context, log *slog.Logger) error {
 		log.Warn("COLLECTOR_CENTRAL_URL is not https: the cluster token is sent in clear text")
 	}
 	pods := &inventory.Inventory{}
-	background, err := newSignals(settings, reader, pods, log, exporter)
+	healthState := health.NewState()
+	background, err := newSignals(settings, reader, pods, log, exporter, healthState)
 	if err != nil {
 		return err
 	}
@@ -93,18 +102,15 @@ func run(parentContext context.Context, log *slog.Logger) error {
 				return err
 			}
 		}
-		background = append(background, func(cycleContext context.Context) { resources.Run(cycleContext, settings.Resources.Interval) })
+		background = append(background, func(cycleContext context.Context) error {
+			resources.Run(cycleContext, settings.Resources.Interval)
+			return nil
+		})
 	}
 	log.Info("collector started", "version", version, "namespaces", len(settings.Namespaces),
 		"metrics", settings.MetricsEnabled, "logs", settings.Logs != nil, "traces", settings.Traces != nil,
 		"resources", settings.Resources != nil)
 	cycleContext, stop := context.WithCancel(parentContext)
-	var running sync.WaitGroup
-	for _, work := range background {
-		running.Go(func() { work(cycleContext) })
-	}
-	defer running.Wait()
-	defer stop()
 	loop := collector.NewLoop(
 		settings.Cluster,
 		reader,
@@ -117,24 +123,49 @@ func run(parentContext context.Context, log *slog.Logger) error {
 		resources,
 	)
 	loop.AllowMetrics(settings.MetricsEnabled)
+	loop.SetCycleCompleted(healthState.MarkCycle)
 	if exporter != nil {
 		loop.SetExporter(exporter)
 	}
-	loop.Run(cycleContext, settings.SamplingInterval)
-	return nil
+	healthServer, err := health.Listen(settings.HealthPort, healthState, settings.SamplingInterval, settings.Traces != nil)
+	if err != nil {
+		stop()
+		return err
+	}
+	var running sync.WaitGroup
+	workerErrors := make(chan error, len(background)+2)
+	for _, work := range background {
+		running.Go(func() { workerErrors <- work(cycleContext) })
+	}
+	running.Go(func() { workerErrors <- healthServer.Run(cycleContext) })
+	running.Go(func() { loop.Run(cycleContext, settings.SamplingInterval); workerErrors <- nil })
+	defer running.Wait()
+	defer stop()
+	select {
+	case <-parentContext.Done():
+		return nil
+	case workerError := <-workerErrors:
+		if workerError != nil {
+			log.Error("collector worker stopped")
+			stop()
+			return errWorkerStopped
+		}
+		return nil
+	}
 }
 
 // newSignals prepares the optional logs and traces. They share the pods of the main loop.
 func newSignals(
 	settings config.Settings, reader *kube.Client, pods *inventory.Inventory, log *slog.Logger, exporter *export.Exporter,
-) ([]func(context.Context), error) {
+	healthState *health.State,
+) ([]func(context.Context) error, error) {
 	if settings.OTLP == nil && settings.Logs == nil && settings.Traces == nil {
 		return nil, nil
 	}
 	if settings.OTLP != nil && strings.HasPrefix(settings.OTLP.URL, "http://") {
 		log.Warn("COLLECTOR_CENTRAL_OTLP_URL is not https: logs, traces and the cluster token are sent in clear text")
 	}
-	var work []func(context.Context)
+	var work []func(context.Context) error
 	if settings.Logs != nil {
 		reader.AllowLogs(settings.Logs.Namespaces)
 		transport, err := signalTransport(settings.OTLP, otlp.LogsPath, 3)
@@ -146,7 +177,10 @@ func newSignals(
 		if exporter != nil {
 			shipper.SetExporter(exporter)
 		}
-		work = append(work, func(cycleContext context.Context) { shipper.Run(cycleContext, settings.SamplingInterval) })
+		work = append(work, func(cycleContext context.Context) error {
+			shipper.Run(cycleContext, settings.SamplingInterval)
+			return nil
+		})
 	}
 	if settings.Traces != nil {
 		// One attempt: the application that sent the spans is waiting, and retries by itself.
@@ -162,7 +196,11 @@ func newSignals(
 		if exporter != nil {
 			server.SetExporter(exporter)
 		}
-		work = append(work, server.Run)
+		work = append(work, func(cycleContext context.Context) error {
+			healthState.SetTraceServing(true)
+			defer healthState.SetTraceServing(false)
+			return server.Run(cycleContext)
+		})
 	}
 	return work, nil
 }

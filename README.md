@@ -19,7 +19,8 @@ style name. A value such as `60s` is a duration. A value such as `4MB` is a size
 1,024 bytes and `MB` is 1,048,576 bytes.
 
 Every setting ending in `_FILE` is a path to a mounted file, normally from a Kubernetes
-Secret. Unknown `COLLECTOR_` names produce a warning, up to 20 names. Names from the old
+Secret. Unknown `COLLECTOR_` names fail startup, listing at most 20 sanitized names. Kubernetes
+Service-link names are ignored. Names from the old
 scheme are refused; use the replacements below.
 
 ### Cluster and Kubernetes
@@ -58,6 +59,18 @@ scheme are refused; use the replacements below.
 | `COLLECTOR_TRACES_EXPORT_URL` | `traces.export-url` | none | HTTP or HTTPS URL | OTLP/HTTP traces endpoint. |
 | `COLLECTOR_TRACES_NAMESPACES` | `traces.namespaces` | all monitored | Non-empty monitored subset | Namespaces allowed to send traces. |
 | `COLLECTOR_TRACES_PORT` | `traces.port` | `4318` | `1024` to `65535` | Local OTLP/HTTP trace receiver port. |
+
+### Health
+
+| Variable | Property | Default | Allowed values | Meaning |
+| --- | --- | --- | --- | --- |
+| `COLLECTOR_HEALTH_PORT` | `health.port` | `8081` | `1024` to `65535`, different from trace port | Private `/livez` and `/readyz` HTTP endpoints. |
+
+The health port is not exposed by a Service. `/livez` and `/readyz` accept GET and HEAD and return
+only `ok` (200) or `not ready` (503); any other path answers 404. `/readyz` succeeds after the
+first successful cycle and, with traces on, while the trace receiver serves. `/livez` fails when no
+cycle, successful or not, finished in three metrics intervals. Kubernetes Service-link variables are ignored; every other unknown
+`COLLECTOR_` name stops startup.
 
 ### Cluster resources
 
@@ -110,6 +123,15 @@ Supported kinds are `persistentvolumeclaims`, `ingresses`, `routes`, `services`,
 | `COLLECTOR_DELIVERY_BATCH_SIZE` | `delivery.batch-size` | `1000` | `1` to `10000` | Maximum items in a central delivery batch. |
 | `COLLECTOR_DELIVERY_MAX_AGE` | `delivery.max-age` | `15m` | `1m` to `24h` | Maximum age of an undelivered batch. |
 
+## Sending traces
+
+Send OTLP/HTTP traces to `http://log-sentinel-collector-traces.<collector namespace>.svc:4318/v1/traces`.
+The NetworkPolicy of the example accepts traces only from namespaces with the label
+`log-sentinel.io/traces=enabled`. Label each application namespace with
+`oc label namespace <ns> log-sentinel.io/traces=enabled` and give the collector the `view` role in it:
+`oc adm policy add-role-to-user view system:serviceaccount:<collector namespace>:log-sentinel-collector -n <ns>`. Applications must generate traces through
+environment variables, an agent, or the OpenTelemetry Operator.
+
 ## Rules checked at startup
 
 - `COLLECTOR_CLUSTER_NAME` and `COLLECTOR_KUBERNETES_NAMESPACES` are required.
@@ -128,7 +150,7 @@ Supported kinds are `persistentvolumeclaims`, `ingresses`, `routes`, `services`,
 - Kafka CA is refused with `COLLECTOR_KAFKA_ALLOW_PLAINTEXT=true`.
 - Resource settings are refused when resources are off or when there is no central instance.
 - Volume usage needs PVCs in the selected kinds and requires HTTPS. Its CA file needs its URL.
-- Old names are refused. Unknown `COLLECTOR_` names are warnings, not settings.
+- Old names are refused. Unknown `COLLECTOR_` names fail startup; Kubernetes Service-link names are ignored.
 - Export connections refuse public addresses unless `COLLECTOR_EXPORT_ALLOW_EXTERNAL=true`.
   Plain HTTP is refused for public addresses even when external access is allowed.
 
@@ -307,3 +329,7 @@ an estimated cumulative counter, and `rate()` needs a window containing at least
 
 The gates are `gofmt -l .`, `go mod verify`, `go mod tidy -diff`, `go vet ./...` and
 `go test ./...` with at least 85% total coverage.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

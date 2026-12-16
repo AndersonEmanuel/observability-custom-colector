@@ -39,6 +39,7 @@ type Settings struct {
 	SamplingInterval time.Duration
 	MaxCacheItems    int
 	MetricsEnabled   bool
+	HealthPort       int
 	MaxBatchItems    int
 	BufferFor        time.Duration
 	KubeAPIURL       string
@@ -172,6 +173,9 @@ func load(environment lookup, names []string) (Settings, error) {
 	if err = environment.signals(&settings); err != nil {
 		return Settings{}, err
 	}
+	if settings.Traces != nil && settings.Traces.Port == settings.HealthPort {
+		return Settings{}, errors.New("COLLECTOR_HEALTH_PORT must differ from COLLECTOR_TRACES_PORT")
+	}
 	if err = environment.export(&settings); err != nil {
 		return Settings{}, err
 	}
@@ -188,6 +192,9 @@ func load(environment lookup, names []string) (Settings, error) {
 			"resource state is not exported")
 	}
 	settings.UnknownNames = unknownNames(names)
+	if len(settings.UnknownNames) > 0 {
+		return Settings{}, fmt.Errorf("unknown collector settings: %s", strings.Join(settings.UnknownNames, ","))
+	}
 	return settings, nil
 }
 
@@ -263,22 +270,28 @@ var knownNames = func() map[string]bool {
 		"COLLECTOR_EXPORT_TENANT", "COLLECTOR_EXPORT_ALLOW_EXTERNAL", "COLLECTOR_KAFKA_BOOTSTRAP_SERVERS",
 		"COLLECTOR_KAFKA_USERNAME", "COLLECTOR_KAFKA_PASSWORD_FILE", "COLLECTOR_KAFKA_CA_FILE",
 		"COLLECTOR_KAFKA_SASL_MECHANISM", "COLLECTOR_KAFKA_ALLOW_PLAINTEXT",
+		"COLLECTOR_HEALTH_PORT",
 	} {
 		result[name] = true
 	}
 	return result
 }()
 
-// unknownNames is a warning and not an error: Kubernetes itself creates COLLECTOR_* variables for a
-// Service called collector.
+// unknownNames returns bounded, sanitized names. Kubernetes itself creates Service-link variables.
 func unknownNames(names []string) []string {
 	var result []string
 	for _, name := range slices.Sorted(slices.Values(names)) {
-		if strings.HasPrefix(name, "COLLECTOR_") && !knownNames[name] && len(result) < maxUnknownNames {
+		if strings.HasPrefix(name, "COLLECTOR_") && !knownNames[name] && !isServiceLink(name) && len(result) < maxUnknownNames {
 			result = append(result, telemetry.SanitizeLabel(name, 128))
 		}
 	}
 	return result
+}
+
+func isServiceLink(name string) bool {
+	return name == "COLLECTOR_SERVICE_HOST" || name == "COLLECTOR_SERVICE_PORT" ||
+		strings.HasPrefix(name, "COLLECTOR_SERVICE_PORT_") || name == "COLLECTOR_PORT" ||
+		strings.HasPrefix(name, "COLLECTOR_PORT_")
 }
 func (environment lookup) resources() (*Resources, error) {
 	enabled, err := environment.switchValue("COLLECTOR_RESOURCES_ENABLED", false)
@@ -610,6 +623,9 @@ func (environment lookup) integers(settings *Settings) error {
 	}
 	settings.SamplingInterval = interval
 	settings.BufferFor = buffer
+	if settings.HealthPort, err = environment.integer("COLLECTOR_HEALTH_PORT", 8081, 1024, math.MaxUint16); err != nil {
+		return err
+	}
 	if settings.MaxCacheItems, err = environment.integer("COLLECTOR_METRICS_MAX_OBJECTS", 10_000, 1, 100_000); err != nil {
 		return err
 	}

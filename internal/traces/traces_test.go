@@ -451,6 +451,16 @@ func TestRunServesAndStops(t *testing.T) {
 	}
 }
 
+func TestRunReportsAnUnexpectedReceiverError(t *testing.T) {
+	server, _ := newTestServer(t)
+	if err := server.listener.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := server.Run(t.Context()); err == nil || err.Error() != "trace receiver stopped" {
+		t.Fatalf("got %v", err)
+	}
+}
+
 func FuzzProtobuf(f *testing.F) {
 	f.Add([]byte{0x0a, 0x02, 0x12, 0x00})
 	f.Fuzz(func(_ *testing.T, data []byte) { _ = decodeProtobuf(data, &collected{}) })

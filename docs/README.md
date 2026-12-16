@@ -245,7 +245,7 @@ Set `COLLECTOR_TRACES_ENABLED=true` and `COLLECTOR_CENTRAL_OTLP_URL`, and point 
 SDK of the applications at the collector:
 
 ```bash
-OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://log-sentinel-collector.<namespace>.svc:4318/v1/traces
+OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://log-sentinel-collector-traces.<collector namespace>.svc:4318/v1/traces
 OTEL_EXPORTER_OTLP_TRACES_PROTOCOL=http/protobuf    # or http/json
 OTEL_TRACES_SAMPLER=parentbased_traceidratio
 OTEL_TRACES_SAMPLER_ARG=0.1                         # 10% of the traces
@@ -331,7 +331,7 @@ Boot. The property is how the same setting is written there. There is no configu
 - A duration has a unit (`30s`, `5m`, `1h`) and so has a size (`512KB`, `4MB`).
 - `_FILE` is the path of a file, and `_NAMESPACES` a list separated by commas.
 - A setting of a feature that is off is an error, because it would have no effect. An unknown
-  `COLLECTOR_*` name is only a warning in the log.
+  `COLLECTOR_*` name stops startup; Kubernetes Service-link names are ignored.
 
 ### Cluster and Kubernetes
 
@@ -369,6 +369,18 @@ Boot. The property is how the same setting is written there. There is no configu
 | `COLLECTOR_TRACES_EXPORT_URL` | `traces.export-url` | none | HTTP or HTTPS URL | OTLP/HTTP traces endpoint. |
 | `COLLECTOR_TRACES_NAMESPACES` | `traces.namespaces` | all monitored | Non-empty monitored subset | Namespaces allowed to send traces. |
 | `COLLECTOR_TRACES_PORT` | `traces.port` | `4318` | `1024` to `65535` | Local OTLP/HTTP trace receiver port. |
+
+### Health
+
+| Variable | Property | Default | Allowed values | Meaning |
+| --- | --- | --- | --- | --- |
+| `COLLECTOR_HEALTH_PORT` | `health.port` | `8081` | `1024` to `65535`, different from trace port | Private `/livez` and `/readyz` endpoints. |
+
+The health port is not exposed by a Service. Both paths accept GET and HEAD and return only the
+fixed words `ok` (200) or `not ready` (503); any other path answers 404. `/readyz` succeeds after
+the first successful cycle and, with traces on, while the trace receiver serves. `/livez` fails when
+no cycle, successful or not, finished in three metrics intervals: a failed cycle, such as an
+unreachable Kubernetes API, does not restart the pod, because a restart would not fix it.
 
 ### Cluster resources
 
@@ -466,8 +478,8 @@ KB now needs its unit: `60` becomes `60s`, and `4096` becomes `4096KB`.
 | `COLLECTOR_KAFKA_PASSWORD_PATH` | `COLLECTOR_KAFKA_PASSWORD_FILE` |
 | `COLLECTOR_KAFKA_CA_PATH` | `COLLECTOR_KAFKA_CA_FILE` |
 
-Every old name is refused at startup. Unknown `COLLECTOR_*` names produce one warning with at most
-20 cleaned names and no values.
+Every old name is refused at startup. Unknown `COLLECTOR_*` names fail startup with at most 20
+sanitized names and no values. Kubernetes Service-link names are ignored.
 
 The Kubernetes token and the central token are read again on every request, so a rotated Secret is
 used without a restart. The Kafka password is not: restart the collector after changing it.

@@ -47,6 +47,7 @@ type Server struct {
 	listener   net.Listener
 	slots      chan struct{}
 	open       atomic.Int64
+	serving    atomic.Bool
 
 	forwarded, invalid, unknown, notAllowed, malformed, postponed atomic.Int64
 }
@@ -75,8 +76,8 @@ func Listen(
 // Address is where the server listens.
 func (server *Server) Address() string { return server.listener.Addr().String() }
 
-// Run serves until shutdownContext is done.
-func (server *Server) Run(shutdownContext context.Context) {
+// Run serves until shutdownContext is done and returns unexpected serve errors.
+func (server *Server) Run(shutdownContext context.Context) error {
 	httpServer := &http.Server{
 		Handler:           server,
 		ReadHeaderTimeout: 5 * time.Second,
@@ -94,10 +95,17 @@ func (server *Server) Run(shutdownContext context.Context) {
 		defer cancel()
 		_ = httpServer.Shutdown(closing)
 	}()
-	if err := httpServer.Serve(server.listener); !errors.Is(err, http.ErrServerClosed) {
-		server.log.Error("the trace receiver stopped")
+	server.serving.Store(true)
+	err := httpServer.Serve(server.listener)
+	server.serving.Store(false)
+	if !errors.Is(err, http.ErrServerClosed) {
+		return errors.New("trace receiver stopped")
 	}
+	return nil
 }
+
+// Serving reports whether the receiver's HTTP server is serving.
+func (server *Server) Serving() bool { return server.serving.Load() }
 
 func (server *Server) limitConnections(connection net.Conn, state http.ConnState) {
 	switch state {

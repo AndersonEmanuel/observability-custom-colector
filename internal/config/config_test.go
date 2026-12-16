@@ -394,15 +394,25 @@ func TestSwitchesAndNamespaceDefaults(t *testing.T) {
 	}
 }
 
-func TestUnknownNamesAreWarnedWithoutValues(t *testing.T) {
+func TestSecurityUnknownNamesFailWithoutValues(t *testing.T) {
 	environment := restEnvironment()
 	environment["COLLECTOR_UNKNOWN\n_NAME"] = "must-not-show"
 	for i := 0; i < 25; i++ {
 		environment["COLLECTOR_UNKNOWN_"+string(rune('A'+i))] = "secret"
 	}
-	settings, err := loadMap(environment)
-	if err != nil || len(settings.UnknownNames) != 20 || strings.Contains(strings.Join(settings.UnknownNames, " "), "secret") || strings.Contains(settings.UnknownNames[0], "\n") {
-		t.Fatalf("warnings: %v %+v", err, settings.UnknownNames)
+	_, err := loadMap(environment)
+	if err == nil || strings.Contains(err.Error(), "secret") || strings.Contains(err.Error(), "\n") {
+		t.Fatalf("error: %v", err)
+	}
+}
+
+func TestServiceLinkNamesAreIgnored(t *testing.T) {
+	environment := restEnvironment()
+	for _, name := range []string{"COLLECTOR_SERVICE_HOST", "COLLECTOR_SERVICE_PORT", "COLLECTOR_SERVICE_PORT_4318_TCP", "COLLECTOR_PORT", "COLLECTOR_PORT_4318_TCP"} {
+		environment[name] = "cluster-value"
+	}
+	if _, err := loadMap(environment); err != nil {
+		t.Fatal(err)
 	}
 }
 

@@ -38,6 +38,7 @@ type Loop struct {
 	resources      *ResourceWatch
 	standalone     bool
 	metricsEnabled bool
+	cycleCompleted func(succeeded bool)
 }
 
 // SetExporter adds the optional destination after samples have been cleaned.
@@ -71,6 +72,10 @@ func NewLoop(
 // AllowMetrics controls whether this loop sends metric samples.
 func (loop *Loop) AllowMetrics(enabled bool) { loop.metricsEnabled = enabled }
 
+// SetCycleCompleted installs the callback that health checks use. It runs after every finished cycle
+// and says whether the cycle succeeded.
+func (loop *Loop) SetCycleCompleted(callback func(succeeded bool)) { loop.cycleCompleted = callback }
+
 // Report counts what one cycle did. Only counts are logged: never names, messages or tokens.
 type Report struct {
 	Pods, Batches, Delivered, Buffered, Skipped, Forbidden int
@@ -88,7 +93,13 @@ func (loop *Loop) Run(cycleContext context.Context, interval time.Duration) {
 			return
 		case err != nil: // kube.Error and the encoders' errors hold no cluster text
 			loop.log.Warn("collector cycle failed", "error", err.Error())
+			if loop.cycleCompleted != nil {
+				loop.cycleCompleted(false)
+			}
 		default:
+			if loop.cycleCompleted != nil {
+				loop.cycleCompleted(true)
+			}
 			if loop.standalone {
 				loop.log.Info("collector cycle", "pods", report.Pods, "skipped", report.Skipped,
 					"forbidden_namespaces", report.Forbidden, "metrics", report.MetricsState())

@@ -6,10 +6,7 @@
 # The runtime stage holds one static binary and the public CA certificates: no shell, no package
 # manager, no operating system packages to patch. Modules are verified against go.sum.
 #
-# TODO(ADR-0016): pin GO_IMAGE to its multi-platform index digest
-# before this image is released.
-
-ARG GO_IMAGE=golang:1.27.5-bookworm
+ARG GO_IMAGE=golang:1.27.5-bookworm@sha256:d4287285014a0f2664e06158c254c19ac707abbdc2120e66cf6a5b6b6d29ed8f
 
 FROM --platform=$BUILDPLATFORM ${GO_IMAGE} AS build
 ARG TARGETOS TARGETARCH
