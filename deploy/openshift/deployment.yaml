@@ -1,0 +1,51 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: log-sentinel-collector
+  labels: {app.kubernetes.io/name: log-sentinel, app.kubernetes.io/component: collector}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app.kubernetes.io/name: log-sentinel, app.kubernetes.io/component: collector}
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: log-sentinel, app.kubernetes.io/component: collector}
+    spec:
+      serviceAccountName: log-sentinel-collector
+      automountServiceAccountToken: true
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: collector
+          image: log-sentinel-collector
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            capabilities: {drop: [ALL]}
+          env:
+            - {name: GOMEMLIMIT, value: 96MiB}
+            - {name: COLLECTOR_CLUSTER_NAME, value: REPLACE_CLUSTER}
+            - {name: COLLECTOR_KUBERNETES_NAMESPACES, value: REPLACE_NAMESPACES}
+            - {name: COLLECTOR_METRICS_ENABLED, value: "true"}
+            - {name: COLLECTOR_METRICS_EXPORT_URL, value: http://mimir.monitoring.svc:8080/otlp/v1/metrics}
+            - {name: COLLECTOR_LOGS_ENABLED, value: "true"}
+            - {name: COLLECTOR_LOGS_EXPORT_URL, value: http://loki.monitoring.svc:3100/otlp/v1/logs}
+            - {name: COLLECTOR_TRACES_ENABLED, value: "true"}
+            - {name: COLLECTOR_TRACES_EXPORT_URL, value: http://tempo.monitoring.svc:4318/v1/traces}
+            - {name: COLLECTOR_TRACES_GRPC_PORT, value: "4317"}
+            - {name: COLLECTOR_SELF_METRICS_ENABLED, value: "true"}
+            - {name: COLLECTOR_EXPORT_TENANT, value: REPLACE_TENANT}
+          ports:
+            - {name: otlp-http, containerPort: 4318, protocol: TCP}
+            - {name: otlp-grpc, containerPort: 4317, protocol: TCP}
+            - {name: health, containerPort: 8081, protocol: TCP}
+          startupProbe: {httpGet: {path: /livez, port: health}, periodSeconds: 2, failureThreshold: 30}
+          readinessProbe: {httpGet: {path: /readyz, port: health}, periodSeconds: 10, failureThreshold: 3}
+          livenessProbe: {httpGet: {path: /livez, port: health}, periodSeconds: 20, failureThreshold: 3}
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {cpu: "1", memory: 128Mi}

@@ -27,8 +27,8 @@ import (
 	"andersonemanuel/log-sentinel-collector/internal/traces"
 )
 
-// version is reported in every batch as collector_version.
-const version = "0.1.0-go"
+// version is reported in every batch as collector_version. Releases replace it with -ldflags.
+var version = "dev"
 
 var errWorkerStopped = errors.New("collector worker stopped")
 

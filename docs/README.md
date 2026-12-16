@@ -251,7 +251,7 @@ OTEL_TRACES_SAMPLER=parentbased_traceidratio
 OTEL_TRACES_SAMPLER_ARG=0.1                         # 10% of the traces
 ```
 
-gRPC (port 4317) is not supported. The collector finds the sender by its address among the pods of
+OTLP/gRPC (port 4317) is supported when `COLLECTOR_TRACES_GRPC_PORT` is non-zero. The collector finds the sender by its address among the pods of
 the last cycle, and writes the cluster, namespace, workload and pod itself. So:
 
 - a pod answers 503 until the first cycle after it starts, and the SDK tries again;
@@ -297,7 +297,12 @@ Metrics use the cAdvisor and kube-state-metrics names:
 | --- | --- | --- |
 | `container_memory_working_set_bytes` | gauge, `By` | `image` |
 | `container_cpu_usage_seconds_total` | cumulative monotonic sum, `s` | `image` |
-| `kube_pod_container_resource_limits` | gauge | `resource=memory, unit=byte` or `resource=cpu, unit=core` |
+  | `kube_pod_container_resource_limits` | gauge | `resource=memory, unit=byte` or `resource=cpu, unit=core` |
+  | `kube_pod_container_resource_requests` | gauge | `resource=memory, unit=byte` or `resource=cpu, unit=core` |
+  | `kube_pod_status_phase` | gauge | `phase=Pending,Running,Succeeded,Failed,Unknown` |
+  | `kube_pod_container_status_last_terminated_reason` | gauge | fixed termination reason |
+  | `kube_deployment_spec_replicas` and `kube_deployment_status_replicas_available` | gauge | deployment labels |
+  | `kube_statefulset_replicas` and `kube_statefulset_status_replicas_ready` | gauge | StatefulSet labels |
 | `kube_pod_container_status_restarts_total` | cumulative monotonic sum | none |
 
 Missing limits are omitted. CPU is an estimated counter: metrics-server supplies a rate, which is
@@ -329,6 +334,12 @@ The settings are in [Extra OTLP destination](#extra-otlp-destination).
 The overlay `collector-example-export` holds an example Secret. Manage the real one outside Git, or
 leave out both the Secret and `COLLECTOR_EXPORT_AUTHORIZATION_FILE` when the destination needs no credential.
 
+The public repository includes `deploy/openshift/`, a starting-point Grafana-compatible example
+with probes, the health port, OTLP/HTTP on 4318, OTLP/gRPC on 4317, and a NetworkPolicy that only
+accepts traces from labelled namespaces. Replace its `REPLACE_*` values and adjust the egress
+addresses before applying it. Use `scripts/namespaces.sh add` to print the per-namespace RoleBinding
+and trace label command; the script never invokes `oc`.
+
 Limits: the three signals share 8 MiB of memory, and the oldest request is dropped when it is full. A
 request is tried 3 times. What was sent and dropped is logged once a minute, with the last reason. A
 trace may arrive twice when the application retries because Log Sentinel did not accept it.
@@ -339,6 +350,34 @@ trace may arrive twice when the application retries because Log Sentinel did not
 `COLLECTOR_SELF_METRICS_ENABLED=true`. Its labels are fixed words only. The metrics signal also
 exports resource requests, pod phases, last termination reasons, and Deployment and StatefulSet
 replica families.
+
+The endpoint is GET-only for metrics and returns fixed Prometheus names under the
+`log_sentinel_collector_` prefix: delivery counters, queue size, cycle duration, cycle results,
+trace and log counts, and `build_info{version}`. Labels use only the documented signal,
+destination, reason and result values; cluster names, request text and destination URLs are never
+labels. `/livez` and `/readyz` remain the health endpoints.
+
+The self-metric names are:
+
+| Metric | Fixed labels or meaning |
+| --- | --- |
+| `items_sent_total` | `signal`, `destination` |
+| `items_dropped_total` | `signal`, `destination`, `reason` |
+| `export_requests_total` | `signal`, `destination`, `result` |
+| `last_success_timestamp_seconds` | `signal`, `destination` |
+| `queue_items` | `signal`, `destination` |
+| `cycle_duration_seconds` | Last cycle duration |
+| `cycles_total` | `result` |
+| `trace_spans_received_total` | `result` |
+| `trace_spans_sampled_out_total` | Sampled-out spans |
+| `log_lines_total` | `result` is `sent`, `filtered` or `dropped` |
+| `build_info` | `version` is the release tag or `dev` |
+
+The workload metrics are `kube_pod_container_resource_requests` (CPU and memory request),
+`kube_pod_status_phase`, `kube_pod_container_status_last_terminated_reason`,
+`kube_deployment_spec_replicas`, `kube_deployment_status_replicas_available`,
+`kube_statefulset_replicas`, and `kube_statefulset_status_replicas_ready`. Their labels and
+closed value sets follow the kube-state-metrics names described in the signal documentation.
 
 Names follow one pattern, `COLLECTOR_<GROUP>_<PROPERTY>`, like the environment variables of Spring
 Boot. The property is how the same setting is written there. There is no configuration file.

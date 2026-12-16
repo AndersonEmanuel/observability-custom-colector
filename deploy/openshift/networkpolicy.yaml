@@ -1,0 +1,26 @@
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: log-sentinel-collector
+spec:
+  podSelector:
+    matchLabels: {app.kubernetes.io/name: log-sentinel, app.kubernetes.io/component: collector}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from: [{namespaceSelector: {matchLabels: {log-sentinel.io/traces: enabled}}}]
+      ports:
+        - {protocol: TCP, port: 4317}
+        - {protocol: TCP, port: 4318}
+  egress:
+    - to: [{namespaceSelector: {}}]
+      ports:
+        - {protocol: UDP, port: 53}
+        - {protocol: TCP, port: 53}
+        - {protocol: UDP, port: 5353}
+        - {protocol: TCP, port: 5353}
+    - ports: [{protocol: TCP, port: 6443}]
+    - to: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: monitoring}}}]
+      ports:
+        - {protocol: TCP, port: 3100}
+        - {protocol: TCP, port: 4318}
+        - {protocol: TCP, port: 8080}

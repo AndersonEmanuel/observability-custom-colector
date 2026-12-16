@@ -1,0 +1,58 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    env:
+      GOCACHE: ${{ runner.temp }}/slm-gocache
+      IMAGE: ghcr.io/${{ github.repository }}
+      VERSION: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Format
+        shell: bash
+        run: test -z "$(gofmt -l .)"
+      - name: Vet
+        run: go vet ./...
+      - name: Tidy check
+        run: go mod tidy -diff
+      - name: Test and coverage
+        shell: bash
+        run: |
+          go test ./... -coverprofile="$RUNNER_TEMP/slm-cover.out" -covermode=atomic
+          go tool cover -func="$RUNNER_TEMP/slm-cover.out" | awk '/total:/{gsub("%", "", $3); if ($3 + 0 < 85) exit 1}' \
+            || { go tool cover -func="$RUNNER_TEMP/slm-cover.out"; exit 1; }
+
+      - name: Log in to GHCR
+        env:
+          CR_PAT: ${{ secrets.GITHUB_TOKEN }}
+        run: echo "$CR_PAT" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+      - name: Build and push image
+        run: |
+          docker buildx build --platform linux/amd64,linux/arm64 --push \
+            --build-arg VERSION="$VERSION" --tag "$IMAGE:$VERSION" --tag "$IMAGE:latest" .
+      - name: Read image digest
+        id: image
+        shell: bash
+        run: echo "digest=$(docker buildx imagetools inspect "$IMAGE:$VERSION" --format '{{.Manifest.Digest}}')" >> "$GITHUB_OUTPUT"
+      - name: Generate SBOM
+        run: docker sbom "$IMAGE@${{ steps.image.outputs.digest }}" --format spdx-json > "$RUNNER_TEMP/sbom.spdx.json"
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "$VERSION" "$RUNNER_TEMP/sbom.spdx.json" \
+            --title "$VERSION" --notes-file CHANGELOG.md

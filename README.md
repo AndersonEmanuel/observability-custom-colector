@@ -11,9 +11,18 @@ docker build -t log-sentinel-collector:dev .
 
 See [docs/README.md](docs/README.md) for the detailed guide, security notes and operations.
 
+The public OpenShift starting point is `deploy/openshift/`; replace its `REPLACE_*` values before
+applying. `scripts/namespaces.sh` prints validated RoleBinding YAML and trace-label commands for
+namespace onboarding without contacting the cluster.
+
 When enabled, `/metrics` on the health port serves Prometheus text format 0.0.4. The metrics
 signal also includes container resource requests, pod phase, last termination reason, and
-Deployment and StatefulSet replica families.
+Deployment and StatefulSet replica families. OTLP/gRPC traces use port 4317 by default; the
+HTTP receiver uses 4318.
+
+Self-metric labels are fixed words only. The endpoint exposes send/drop/export counters, queue
+size, cycle duration and results, trace and log counts, and `build_info{version}` under the
+`log_sentinel_collector_` prefix; it never exposes cluster names, URLs, tokens or request text.
 
 ## Configuration
 
