@@ -335,70 +335,94 @@ Boot. The property is how the same setting is written there. There is no configu
 
 ### Cluster and Kubernetes
 
-| Variable | Property | Default | Meaning |
-| --- | --- | --- | --- |
-| `COLLECTOR_CLUSTER_NAME` | `cluster.name` | required | Registered cluster name. |
-| `COLLECTOR_KUBERNETES_NAMESPACES` | `kubernetes.namespaces` | required | Namespaces to monitor, at most 1,000. Empty is refused: it never means every namespace. |
-| `COLLECTOR_KUBERNETES_URL` | `kubernetes.url` | `https://kubernetes.default.svc` | Kubernetes API. |
-| `COLLECTOR_KUBERNETES_TOKEN_FILE` | `kubernetes.token-file` | in-cluster service account | Its token. |
-| `COLLECTOR_KUBERNETES_CA_FILE` | `kubernetes.ca-file` | in-cluster service account | The CA of the API. |
+| Variable | Property | Default | Allowed values | Meaning |
+| --- | --- | --- | --- | --- |
+| `COLLECTOR_CLUSTER_NAME` | `cluster.name` | required | Kubernetes name | Registered cluster. |
+| `COLLECTOR_KUBERNETES_NAMESPACES` | `kubernetes.namespaces` | required | 1 to 1,000 Kubernetes names | Comma-separated monitored namespaces. |
+| `COLLECTOR_KUBERNETES_URL` | `kubernetes.url` | `https://kubernetes.default.svc` | HTTP or HTTPS URL | Kubernetes API base URL. |
+| `COLLECTOR_KUBERNETES_TOKEN_FILE` | `kubernetes.token-file` | in-cluster token | File path | Kubernetes bearer token. |
+| `COLLECTOR_KUBERNETES_CA_FILE` | `kubernetes.ca-file` | in-cluster CA | File path | Kubernetes API CA. |
 
-### Metrics and delivery
+### Metrics
 
-| Variable | Property | Default | Meaning |
-| --- | --- | --- | --- |
-| `COLLECTOR_METRICS_ENABLED` | `metrics.enabled` | `true` | Reads and sends container metrics. Without a central instance it needs `COLLECTOR_METRICS_EXPORT_URL`, and is off when neither is set. |
-| `COLLECTOR_METRICS_EXPORT_URL` | `metrics.export-url` | none | Full OTLP/HTTP URL. |
-| `COLLECTOR_METRICS_INTERVAL` | `metrics.interval` | `60s` | `15s` to `5m`. Time between two cycles. |
-| `COLLECTOR_METRICS_MAX_OBJECTS` | `metrics.max-objects` | 10000 | 1 to 100,000. Objects of each kind read in a cycle, event ids remembered and cluster resources kept. The others are counted in `skipped`. |
-| `COLLECTOR_DELIVERY_BATCH_SIZE` | `delivery.batch-size` | 1000 | 1 to 10,000 samples, pods, events and resources in a batch. |
-| `COLLECTOR_DELIVERY_MAX_AGE` | `delivery.max-age` | `15m` | `1m` to `24h`. How long an undelivered batch waits. |
+| Variable | Property | Default | Allowed values | Meaning |
+| --- | --- | --- | --- | --- |
+| `COLLECTOR_METRICS_ENABLED` | `metrics.enabled` | `true` | `true`, `false` | Read and send container metrics. |
+| `COLLECTOR_METRICS_EXPORT_URL` | `metrics.export-url` | none | HTTP or HTTPS URL | OTLP/HTTP metrics endpoint. |
+| `COLLECTOR_METRICS_INTERVAL` | `metrics.interval` | `60s` | `15s` to `5m` | Time between collection cycles. |
+| `COLLECTOR_METRICS_MAX_OBJECTS` | `metrics.max-objects` | `10000` | `1` to `100000` | Object, event ID and resource limit. |
 
-### Central instance
+### Logs
+
+| Variable | Property | Default | Allowed values | Meaning |
+| --- | --- | --- | --- | --- |
+| `COLLECTOR_LOGS_ENABLED` | `logs.enabled` | `false` | `true`, `false` | Read and send container logs. |
+| `COLLECTOR_LOGS_EXPORT_URL` | `logs.export-url` | none | HTTP or HTTPS URL | OTLP/HTTP logs endpoint. |
+| `COLLECTOR_LOGS_NAMESPACES` | `logs.namespaces` | all monitored | Non-empty monitored subset | Namespaces whose logs are read. |
+| `COLLECTOR_LOGS_MAX_SIZE` | `logs.max-size` | `4MB` | `256KB` to `64MB` | Log text read in one cycle. |
+
+### Traces
+
+| Variable | Property | Default | Allowed values | Meaning |
+| --- | --- | --- | --- | --- |
+| `COLLECTOR_TRACES_ENABLED` | `traces.enabled` | `false` | `true`, `false` | Receive traces from pods. |
+| `COLLECTOR_TRACES_EXPORT_URL` | `traces.export-url` | none | HTTP or HTTPS URL | OTLP/HTTP traces endpoint. |
+| `COLLECTOR_TRACES_NAMESPACES` | `traces.namespaces` | all monitored | Non-empty monitored subset | Namespaces allowed to send traces. |
+| `COLLECTOR_TRACES_PORT` | `traces.port` | `4318` | `1024` to `65535` | Local OTLP/HTTP trace receiver port. |
+
+### Cluster resources
+
+| Variable | Property | Default | Allowed values | Meaning |
+| --- | --- | --- | --- | --- |
+| `COLLECTOR_RESOURCES_ENABLED` | `resources.enabled` | `false` | `true`, `false` | Send resource state to a central instance. |
+| `COLLECTOR_RESOURCES_KINDS` | `resources.kinds` | `all` | One or more supported kinds | Comma-separated resource kinds. |
+| `COLLECTOR_RESOURCES_INTERVAL` | `resources.interval` | `5m` | `1m` to `1h` | Time between resource readings. |
+| `COLLECTOR_RESOURCES_VOLUME_USAGE_URL` | `resources.volume-usage-url` | none | HTTPS URL | Namespace-scoped PVC usage API. |
+| `COLLECTOR_RESOURCES_VOLUME_USAGE_CA_FILE` | `resources.volume-usage-ca-file` | OpenShift service CA | File path | CA for the usage URL. |
+
+### Export (shared by the three signals)
+
+| Variable | Property | Default | Allowed values | Meaning |
+| --- | --- | --- | --- | --- |
+| `COLLECTOR_EXPORT_AUTHORIZATION_FILE` | `export.authorization-file` | none | File path | Complete `Authorization` value. |
+| `COLLECTOR_EXPORT_CA_FILE` | `export.ca-file` | none | File path | Additional private CA bundle. |
+| `COLLECTOR_EXPORT_TENANT` | `export.tenant` | none | At most 256 printable ASCII characters | Mimir `X-Scope-OrgID` value. |
+| `COLLECTOR_EXPORT_ALLOW_EXTERNAL` | `export.allow-external` | `false` | `true`, `false` | Allow public destinations, only with HTTPS. |
+
+### Central instance (REST)
 
 When a central instance is used, set exactly one of REST and Kafka; both are refused. Without a
 central instance, set at least one export URL instead. REST posts to
 `/api/v1/intake/telemetry`:
 
-| Variable | Property | Default | Meaning |
-| --- | --- | --- | --- |
-| `COLLECTOR_CENTRAL_URL` | `central.url` | required without Kafka | API base URL. Use `https`: with `http` the token travels in clear text, and a warning is logged at startup. A URL with credentials or a query is refused. |
-| `COLLECTOR_CENTRAL_TOKEN_FILE` | `central.token-file` | required without Kafka | File holding the cluster token. |
-| `COLLECTOR_CENTRAL_OTLP_URL` | `central.otlp-url` | none | Base URL of the OTLP receiver. Required with logs or traces, refused without both. |
-| `COLLECTOR_CENTRAL_OTLP_TOKEN_FILE` | `central.otlp-token-file` | the central token file | Required with Kafka, which has no such token. |
+| Variable | Property | Default | Allowed values | Meaning |
+| --- | --- | --- | --- | --- |
+| `COLLECTOR_CENTRAL_URL` | `central.url` | none | HTTP or HTTPS URL | Log Sentinel API base URL. Needs its token. |
+| `COLLECTOR_CENTRAL_TOKEN_FILE` | `central.token-file` | none | File path | Cluster token. Required with the REST URL. |
+| `COLLECTOR_CENTRAL_OTLP_URL` | `central.otlp-url` | none | HTTP or HTTPS URL | Central OTLP receiver for logs and traces. |
+| `COLLECTOR_CENTRAL_OTLP_TOKEN_FILE` | `central.otlp-token-file` | REST central token | File path | OTLP token; needed with Kafka for logs or traces. |
 
 Kafka publishes to `telemetry.<cluster>`, with an idempotent producer that waits at most 10 seconds
 for every in-sync replica:
 
-| Variable | Property | Default | Meaning |
-| --- | --- | --- | --- |
-| `COLLECTOR_KAFKA_BOOTSTRAP_SERVERS` | `kafka.bootstrap-servers` | none | Comma-separated `host:port` list. Setting it selects Kafka. |
-| `COLLECTOR_KAFKA_USERNAME` | `kafka.username` | required with Kafka | The cluster's producer user. |
-| `COLLECTOR_KAFKA_PASSWORD_FILE` | `kafka.password-file` | required with Kafka | File holding its password, read at startup. |
-| `COLLECTOR_KAFKA_CA_FILE` | `kafka.ca-file` | system trust store | PEM of the CA that signed the broker certificate. Refused together with plaintext. |
-| `COLLECTOR_KAFKA_SASL_MECHANISM` | `kafka.sasl-mechanism` | `SCRAM-SHA-512` | Or `SCRAM-SHA-256`. |
-| `COLLECTOR_KAFKA_ALLOW_PLAINTEXT` | `kafka.allow-plaintext` | `false` | `true` turns TLS off: local development only. |
+| Variable | Property | Default | Allowed values | Meaning |
+| --- | --- | --- | --- | --- |
+| `COLLECTOR_KAFKA_BOOTSTRAP_SERVERS` | `kafka.bootstrap-servers` | none | `host:port` list; at most 2,048 characters | Selects Kafka and names brokers. |
+| `COLLECTOR_KAFKA_USERNAME` | `kafka.username` | required with Kafka | Non-empty; at most 256 characters | SCRAM producer user. |
+| `COLLECTOR_KAFKA_PASSWORD_FILE` | `kafka.password-file` | required with Kafka | File path | SCRAM password. |
+| `COLLECTOR_KAFKA_CA_FILE` | `kafka.ca-file` | system trust store | File path | CA for broker TLS. |
+| `COLLECTOR_KAFKA_SASL_MECHANISM` | `kafka.sasl-mechanism` | `SCRAM-SHA-512` | `SCRAM-SHA-256` or `SCRAM-SHA-512` | SCRAM mechanism. |
+| `COLLECTOR_KAFKA_ALLOW_PLAINTEXT` | `kafka.allow-plaintext` | `false` | `true`, `false` | Disable TLS for local development. |
+
+### Delivery
+
+| Variable | Property | Default | Allowed values | Meaning |
+| --- | --- | --- | --- | --- |
+| `COLLECTOR_DELIVERY_BATCH_SIZE` | `delivery.batch-size` | `1000` | `1` to `10000` | Maximum items in a central delivery batch. |
+| `COLLECTOR_DELIVERY_MAX_AGE` | `delivery.max-age` | `15m` | `1m` to `24h` | Maximum age of an undelivered batch. |
 
 The Kubernetes token and the central token are read again on every request, so a rotated Secret is
 used without a restart. The Kafka password is not: restart the collector after changing it.
-
-### Logs, traces and cluster resources
-
-| Variable | Property | Default | Meaning |
-| --- | --- | --- | --- |
-| `COLLECTOR_LOGS_ENABLED` | `logs.enabled` | `false` | Sends container logs. |
-| `COLLECTOR_LOGS_EXPORT_URL` | `logs.export-url` | none | Full OTLP/HTTP URL. Needs the logs on. |
-| `COLLECTOR_LOGS_NAMESPACES` | `logs.namespaces` | all monitored | Only these, each one monitored. |
-| `COLLECTOR_LOGS_MAX_SIZE` | `logs.max-size` | `4MB` | `256KB` to `64MB`. Log text read per interval. |
-| `COLLECTOR_TRACES_ENABLED` | `traces.enabled` | `false` | Receives traces from the pods. |
-| `COLLECTOR_TRACES_EXPORT_URL` | `traces.export-url` | none | Full OTLP/HTTP URL. Needs the traces on. |
-| `COLLECTOR_TRACES_NAMESPACES` | `traces.namespaces` | all monitored | Only these, each one monitored. |
-| `COLLECTOR_TRACES_PORT` | `traces.port` | 4318 | 1024 to 65535. Opened only when traces are on. |
-| `COLLECTOR_RESOURCES_ENABLED` | `resources.enabled` | `false` | Sends the state of [cluster resources](#cluster-resources). |
-| `COLLECTOR_RESOURCES_KINDS` | `resources.kinds` | `all` | Only these kinds. |
-| `COLLECTOR_RESOURCES_INTERVAL` | `resources.interval` | `5m` | `1m` to `1h`. Time between two readings. |
-| `COLLECTOR_RESOURCES_VOLUME_USAGE_URL` | `resources.volume-usage-url` | none | HTTPS namespace-scoped Prometheus URL; requires `persistentvolumeclaims`. |
-| `COLLECTOR_RESOURCES_VOLUME_USAGE_CA_FILE` | `resources.volume-usage-ca-file` | OpenShift service CA | CA for the volume-usage URL. |
 
 For logs and traces the central instance needs `INGEST__OTLP__CLUSTER_TOKENS=true`, and
 `TRACES__ENABLED=true` for traces. See the configuration documentation in the Log Sentinel
@@ -406,15 +430,8 @@ repository.
 
 ### Extra OTLP destination
 
-See [Optional OTLP destinations](#optional-otlp-destinations).
-The signal URLs are in the settings tables for Metrics, Logs and Traces.
-
-| Variable | Property | Default | Meaning |
-| --- | --- | --- | --- |
-| `COLLECTOR_EXPORT_AUTHORIZATION_FILE` | `export.authorization-file` | none | File with the complete `Authorization` value. |
-| `COLLECTOR_EXPORT_CA_FILE` | `export.ca-file` | none | Private CA bundle. |
-| `COLLECTOR_EXPORT_TENANT` | `export.tenant` | none | `X-Scope-OrgID` value, at most 256 printable ASCII characters. |
-| `COLLECTOR_EXPORT_ALLOW_EXTERNAL` | `export.allow-external` | `false` | Public addresses need `true` and HTTPS. |
+See [Optional OTLP destinations](#optional-otlp-destinations). The URL of each signal is in the table of the signal; the shared settings are in the
+Export table above.
 
 ### Old names
 

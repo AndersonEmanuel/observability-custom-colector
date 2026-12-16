@@ -412,14 +412,24 @@ func TestEverySettingIsDocumented(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	operatorReadme, err := os.ReadFile("../../README.md")
+	if err != nil {
+		t.Fatal(err)
+	}
 	for name := range knownNames {
 		if !strings.Contains(string(readme), "| `"+name+"` | `"+property(name)) {
 			t.Errorf("%s has no line in the settings tables", name)
+		}
+		if !strings.Contains(string(operatorReadme), "| `"+name+"` | `"+property(name)) {
+			t.Errorf("%s has no line in README.md settings tables", name)
 		}
 	}
 	for _, item := range legacyNames {
 		if !knownNames[item.new] || knownNames[item.old] {
 			t.Errorf("%s -> %s", item.old, item.new)
+		}
+		if !strings.Contains(string(operatorReadme), "| `"+item.old+"` | `"+item.new+"` |") {
+			t.Errorf("%s -> %s has no line in README.md", item.old, item.new)
 		}
 	}
 }
