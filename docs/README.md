@@ -264,8 +264,10 @@ tokens, message contents, arrays, links and other events. In database statements
 `?`; for Redis and Memcached only the command is kept.
 
 HTTP traces use `/v1/traces` on `COLLECTOR_TRACES_PORT`. When enabled, cleartext OTLP/gRPC uses
-`COLLECTOR_TRACES_GRPC_PORT` and the unary `TraceService/Export` method. It accepts one uncompressed,
-length-prefixed protobuf message per request and returns fixed gRPC status trailers. A configured
+`COLLECTOR_TRACES_GRPC_PORT` and the unary `TraceService/Export` method; the HTTP listener does not
+serve that method. It accepts one uncompressed, length-prefixed protobuf message per request. Every
+gRPC answer is HTTP 200 with `Content-Type: application/grpc` and a non-empty fixed gRPC status
+trailer; success contains exactly one empty response message frame (five bytes). A configured
 `COLLECTOR_TRACES_TOKEN_FILE` requires the same bearer token on both endpoints. Sampling uses the
 first eight bytes of the trace ID, so every span in one trace has the same decision, including spans
 received in different requests.
@@ -357,7 +359,9 @@ The endpoint is GET-only for metrics and returns fixed Prometheus names under th
 `log_sentinel_collector_` prefix: delivery counters, queue size, cycle duration, cycle results,
 trace and log counts, and `build_info{version}`. Labels use only the documented signal,
 destination, reason and result values; cluster names, request text and destination URLs are never
-labels. `/livez` and `/readyz` remain the health endpoints.
+labels. Each metric family has a Prometheus `# TYPE` line; gauges, including
+`cycle_duration_seconds`, preserve fractional values. `/livez` and `/readyz` remain the health
+endpoints.
 
 The self-metric names are:
 

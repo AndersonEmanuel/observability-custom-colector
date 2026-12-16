@@ -81,6 +81,25 @@ func TestMetricsEndpointUsesPrometheusText(t *testing.T) {
 	}
 }
 
+func TestSecurityMetricsEndpointRequiresEnabledRegistry(t *testing.T) {
+	server := &Server{state: NewState(), interval: time.Minute}
+	for _, method := range []string{http.MethodPost, http.MethodHead} {
+		answer := httptest.NewRecorder()
+		server.ServeHTTP(answer, httptest.NewRequest(method, "/metrics", nil))
+		if answer.Code != http.StatusNotFound && answer.Code != http.StatusMethodNotAllowed {
+			t.Fatalf("method=%s status=%d", method, answer.Code)
+		}
+	}
+	state := NewState()
+	state.SetMetrics(selfmetrics.New("test"))
+	server.state = state
+	answer := httptest.NewRecorder()
+	server.ServeHTTP(answer, httptest.NewRequest(http.MethodPost, "/metrics", nil))
+	if answer.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("disabled or wrong method status=%d", answer.Code)
+	}
+}
+
 func TestSecurityHealthServerStopsWithContext(t *testing.T) {
 	state := NewState()
 	server, err := Listen(0, state, time.Minute, false)
@@ -112,5 +131,28 @@ func TestSecurityHealthServerStopsWithContext(t *testing.T) {
 func TestSecurityHealthSlowHeadersAreBounded(t *testing.T) {
 	if readHeaderTimeout <= 0 || readHeaderTimeout > 5*time.Second || maxHeaderBytes > 16<<10 {
 		t.Fatalf("unsafe header bounds: timeout=%s bytes=%d", readHeaderTimeout, maxHeaderBytes)
+	}
+}
+
+func TestHealthReadinessNeedsServingTraceAndLivenessExpires(t *testing.T) {
+	state := NewState()
+	state.MarkCycle(true)
+	server := &Server{state: state, interval: time.Minute, tracesEnabled: true}
+	answer := httptest.NewRecorder()
+	server.ServeHTTP(answer, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	if answer.Code != http.StatusServiceUnavailable {
+		t.Fatalf("ready without trace serving: %d", answer.Code)
+	}
+	state.SetTraceServing(true)
+	answer = httptest.NewRecorder()
+	server.ServeHTTP(answer, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	if answer.Code != http.StatusOK {
+		t.Fatalf("ready with trace serving: %d", answer.Code)
+	}
+	state.last.Store(time.Now().Add(-4 * time.Minute).UnixNano())
+	answer = httptest.NewRecorder()
+	server.ServeHTTP(answer, httptest.NewRequest(http.MethodGet, "/livez", nil))
+	if answer.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expired liveness: %d", answer.Code)
 	}
 }

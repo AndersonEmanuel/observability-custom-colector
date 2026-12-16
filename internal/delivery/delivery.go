@@ -14,6 +14,8 @@ const (
 	Delivered
 	// Rejected means the receiver refused this batch for good; sending it again cannot help.
 	Rejected
+	// Failed means the collector could not encode or send the batch.
+	Failed
 )
 
 // Transport sends one batch. The reason is a fixed word or a status, safe to log; it is empty when

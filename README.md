@@ -23,6 +23,11 @@ HTTP receiver uses 4318.
 Self-metric labels are fixed words only. The endpoint exposes send/drop/export counters, queue
 size, cycle duration and results, trace and log counts, and `build_info{version}` under the
 `log_sentinel_collector_` prefix; it never exposes cluster names, URLs, tokens or request text.
+Prometheus output includes a `# TYPE` line for every metric family; gauges retain fractional values.
+
+The gRPC listener serves only the unary `TraceService/Export` method. Every gRPC response uses HTTP
+200, `Content-Type: application/grpc`, and a non-empty `grpc-status` trailer. A successful response
+contains one empty protobuf message frame (five bytes); failures are reported through the trailer.
 
 ## Configuration
 

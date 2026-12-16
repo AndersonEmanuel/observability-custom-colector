@@ -18,6 +18,7 @@ import (
 	"andersonemanuel/log-sentinel-collector/internal/config"
 	"andersonemanuel/log-sentinel-collector/internal/netguard"
 	"andersonemanuel/log-sentinel-collector/internal/otlp"
+	"andersonemanuel/log-sentinel-collector/internal/selfmetrics"
 	"andersonemanuel/log-sentinel-collector/internal/telemetry"
 )
 
@@ -493,6 +494,9 @@ func TestExportRetriesAndEncodesMetrics(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	registry := selfmetrics.New("test")
+	registry.Set("cycle_duration_seconds", 0.3)
+	exporter.SetSelfMetrics(registry)
 	exporter.OfferMetrics([]telemetry.MetricSample{{Timestamp: time.Unix(1, 2), Identity: telemetry.PodIdentity{Cluster: "c", Namespace: "n", Workload: "w", Pod: "p"}, Container: "x", MemoryBytes: 2, MemoryLimitBytes: new(int64), CPUMillicores: 3.5, CPULimitMillicores: new(float64), Restarts: 1}})
 	defer exporter.Close()
 	select {

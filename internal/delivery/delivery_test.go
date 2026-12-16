@@ -30,6 +30,15 @@ func secretFile(t *testing.T, content string) string {
 	return path
 }
 
+func TestNoopDeliveryIsStandalone(t *testing.T) {
+	transport := Noop{}
+	result, reason := transport.Send(t.Context(), []byte("ignored"))
+	if result != Delivered || reason != "" || !IsStandalone(transport) {
+		t.Fatalf("noop result=%v reason=%q", result, reason)
+	}
+	transport.Close()
+}
+
 // newTestREST answers each request with the next status and records the delays instead of waiting.
 func newTestREST(t *testing.T, retryAfter string, statuses ...int) (*REST, *[]time.Duration, *int) {
 	t.Helper()

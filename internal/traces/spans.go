@@ -65,22 +65,26 @@ func (collectedSpans *collected) sampled(basis uint16) (*collected, int) {
 	if basis >= 10000 {
 		return collectedSpans, 0
 	}
-	kept := 0
+	dropped := 0
 	for _, group := range collectedSpans.groups {
 		spans := group.spans[:0]
 		for _, span := range group.spans {
 			raw, _ := hex.DecodeString(span.TraceID)
+			if len(raw) < 8 {
+				dropped++
+				continue
+			}
 			high, _ := bits.Mul64(binary.BigEndian.Uint64(raw[:8]), 10000)
 			if high < uint64(basis) {
 				spans = append(spans, span)
 			} else {
-				kept++
+				dropped++
 			}
 		}
 		group.spans = spans
 	}
-	collectedSpans.spans -= kept
-	return collectedSpans, kept
+	collectedSpans.spans -= dropped
+	return collectedSpans, dropped
 }
 
 // group starts the spans of one resource. Only the service name and version are kept from it: where

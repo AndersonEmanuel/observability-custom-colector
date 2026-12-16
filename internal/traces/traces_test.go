@@ -24,6 +24,7 @@ import (
 	"andersonemanuel/log-sentinel-collector/internal/export"
 	"andersonemanuel/log-sentinel-collector/internal/inventory"
 	"andersonemanuel/log-sentinel-collector/internal/otlp"
+	"andersonemanuel/log-sentinel-collector/internal/selfmetrics"
 )
 
 const (
@@ -232,10 +233,14 @@ func TestSecurityGRPCRequiresTokenAndAcceptsRealHTTP2Frames(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, _ = io.ReadAll(response.Body)
+	body, readError := io.ReadAll(response.Body)
+	if readError != nil {
+		t.Fatal(readError)
+	}
 	defer response.Body.Close()
-	if response.StatusCode != http.StatusOK || response.Trailer.Get("grpc-status") != "0" || len(transport.bodies) != 1 {
-		t.Fatalf("status=%d trailers=%v bodies=%d", response.StatusCode, response.Trailer, len(transport.bodies))
+	if response.StatusCode != http.StatusOK || response.Header.Get("Content-Type") != "application/grpc" ||
+		response.Trailer.Get("grpc-status") != "0" || !bytes.Equal(body, []byte{0, 0, 0, 0, 0}) || len(transport.bodies) != 1 {
+		t.Fatalf("status=%d trailers=%v body=%x bodies=%d", response.StatusCode, response.Trailer, body, len(transport.bodies))
 	}
 
 	request, err := http.NewRequest(http.MethodPost, "http://127.0.0.1:"+strconv.Itoa(grpcPort)+"/opentelemetry.proto.collector.trace.v1.TraceService/Export", bytes.NewReader(frame))
@@ -251,6 +256,59 @@ func TestSecurityGRPCRequiresTokenAndAcceptsRealHTTP2Frames(t *testing.T) {
 	defer response.Body.Close()
 	if response.Trailer.Get("grpc-status") != "16" || len(transport.bodies) != 1 {
 		t.Fatalf("missing token status=%d trailers=%v bodies=%d", response.StatusCode, response.Trailer, len(transport.bodies))
+	}
+}
+
+func TestSecurityGRPCDoesNotUseHTTPStatusOrHTTPPath(t *testing.T) {
+	server, _ := newTestServer(t)
+	request := httptest.NewRequest(http.MethodPost, "/opentelemetry.proto.collector.trace.v1.TraceService/Export", bytes.NewReader(nil))
+	request.RemoteAddr = "10.0.0.1:5000"
+	request.Header.Set("Content-Type", "application/json")
+	answer := httptest.NewRecorder()
+	server.ServeHTTP(answer, request)
+	if answer.Code != http.StatusNotFound {
+		t.Fatalf("HTTP listener served gRPC path with status %d", answer.Code)
+	}
+	answer = httptest.NewRecorder()
+	server.ServeGRPC(answer, request)
+	if answer.Code != http.StatusOK || answer.Header().Get("Content-Type") != "application/grpc" ||
+		answer.Result().Trailer.Get("grpc-status") != "3" {
+		t.Fatalf("gRPC content type refusal: status=%d headers=%v trailers=%v", answer.Code, answer.Header(), answer.Result().Trailer)
+	}
+}
+
+func TestSecurityGRPCFailuresUseHTTP200AndFixedStatus(t *testing.T) {
+	frame := append([]byte{0, 0, 0, 0, 0}, protobufRequest(t)...)
+	binary.BigEndian.PutUint32(frame[1:], uint32(len(frame)-5))
+	tests := []struct {
+		name, method, media, from, want string
+		result                          delivery.Result
+		body                            []byte
+	}{
+		{name: "method", method: http.MethodGet, media: "application/grpc", from: "10.0.0.1:1", want: "12", body: frame},
+		{name: "media", method: http.MethodPost, media: "application/json", from: "10.0.0.1:1", want: "3", body: frame},
+		{name: "unknown", method: http.MethodPost, media: "application/grpc+proto", from: "10.9.9.9:1", want: "14", body: frame},
+		{name: "namespace", method: http.MethodPost, media: "application/grpc", from: "10.0.0.2:1", want: "7", body: frame},
+		{name: "short", method: http.MethodPost, media: "application/grpc", from: "10.0.0.1:1", want: "3", body: nil},
+		{name: "retry", method: http.MethodPost, media: "application/grpc", from: "10.0.0.1:1", want: "14", result: delivery.Retry, body: frame},
+		{name: "rejected", method: http.MethodPost, media: "application/grpc", from: "10.0.0.1:1", want: "3", result: delivery.Rejected, body: frame},
+	}
+	for _, testCase := range tests {
+		t.Run(testCase.name, func(t *testing.T) {
+			server, transport := newTestServer(t)
+			if testCase.result != delivery.Retry || testCase.name == "retry" {
+				transport.result = testCase.result
+			}
+			request := httptest.NewRequest(testCase.method, "/opentelemetry.proto.collector.trace.v1.TraceService/Export", bytes.NewReader(testCase.body))
+			request.RemoteAddr = testCase.from
+			request.Header.Set("Content-Type", testCase.media)
+			answer := httptest.NewRecorder()
+			server.ServeGRPC(answer, request)
+			if answer.Code != http.StatusOK || answer.Header().Get("Content-Type") != "application/grpc" ||
+				answer.Result().Trailer.Get("grpc-status") != testCase.want {
+				t.Fatalf("status=%d headers=%v trailers=%v", answer.Code, answer.Header(), answer.Result().Trailer)
+			}
+		})
 	}
 }
 
@@ -567,6 +625,48 @@ func TestRunReportsAnUnexpectedReceiverError(t *testing.T) {
 	}
 	if err := server.Run(t.Context()); err == nil || err.Error() != "trace receiver stopped" {
 		t.Fatalf("got %v", err)
+	}
+}
+
+func TestSecurityTraceOptionsAndGrpcFailureMapping(t *testing.T) {
+	listener, err := net.Listen("tcp", ":0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := listener.Addr().(*net.TCPAddr).Port
+	if _, err := ListenWithOptions(port, 0, "", 10000, "prod-a", nil, &inventory.Inventory{}, delivery.Noop{}, slog.Default()); err == nil {
+		t.Fatal("an occupied HTTP port was accepted")
+	}
+	_ = listener.Close()
+	listener, err = net.Listen("tcp", ":0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	grpcPort := listener.Addr().(*net.TCPAddr).Port
+	defer listener.Close()
+	server, err := ListenWithOptions(0, grpcPort, "", 10000, "prod-a", nil, &inventory.Inventory{}, delivery.Noop{}, slog.Default())
+	if err == nil || server != nil {
+		t.Fatal("an occupied gRPC port was accepted")
+	}
+	server, err = Listen(0, "prod-a", nil, &inventory.Inventory{}, delivery.Noop{}, slog.Default())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.listener.Close()
+	server.SetSelfMetrics(selfmetrics.New("test"))
+	server.serving.Store(true)
+	if !server.Serving() {
+		t.Fatal("serving state was not reported")
+	}
+	for _, testCase := range []struct {
+		result delivery.Result
+		code   string
+	}{
+		{delivery.Rejected, "3"}, {delivery.Retry, "14"}, {delivery.Failed, "13"}, {delivery.Delivered, "13"},
+	} {
+		if code, _ := grpcFailure(testCase.result); code != testCase.code {
+			t.Errorf("result=%v code=%s", testCase.result, code)
+		}
 	}
 }
 

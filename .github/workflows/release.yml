@@ -13,7 +13,6 @@ jobs:
     runs-on: ubuntu-latest
     env:
       GOCACHE: ${{ runner.temp }}/slm-gocache
-      IMAGE: ghcr.io/${{ github.repository }}
       VERSION: ${{ github.ref_name }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -21,6 +20,11 @@ jobs:
         with:
           go-version-file: go.mod
           cache: false
+      - name: Set image name
+        shell: bash
+        env:
+          REPOSITORY: ${{ github.repository }}
+        run: echo "IMAGE=ghcr.io/${REPOSITORY,,}" >> "$GITHUB_ENV"
 
       - name: Format
         shell: bash
@@ -39,7 +43,10 @@ jobs:
       - name: Log in to GHCR
         env:
           CR_PAT: ${{ secrets.GITHUB_TOKEN }}
-        run: echo "$CR_PAT" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          ACTOR: ${{ github.actor }}
+        run: echo "$CR_PAT" | docker login ghcr.io -u "$ACTOR" --password-stdin
+      - uses: docker/setup-qemu-action@29109295f81e9208d7d86ff1c6c12d2833863392 # v3.6.0
+      - uses: docker/setup-buildx-action@e468171a9de216ec08956ac3ada2f0791b6bd435 # v3.11.1
       - name: Build and push image
         run: |
           docker buildx build --platform linux/amd64,linux/arm64 --push \
@@ -49,10 +56,25 @@ jobs:
         shell: bash
         run: echo "digest=$(docker buildx imagetools inspect "$IMAGE:$VERSION" --format '{{.Manifest.Digest}}')" >> "$GITHUB_OUTPUT"
       - name: Generate SBOM
-        run: docker sbom "$IMAGE@${{ steps.image.outputs.digest }}" --format spdx-json > "$RUNNER_TEMP/sbom.spdx.json"
+        uses: anchore/sbom-action@7b36ad622f042cab6f59a75c2ac24ccb256e9b45 # v0.20.4
+        with:
+          image: ${{ env.IMAGE }}@${{ steps.image.outputs.digest }}
+          format: spdx-json
+          output-file: ${{ runner.temp }}/sbom.spdx.json
+      - name: Extract release notes
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ github.ref_name }}
+        run: |
+          awk -v version="${RELEASE_VERSION#v}" '
+            $0 == "## " version { found=1; next }
+            found && /^## / { exit }
+            found { print }
+            END { if (!found) exit 1 }
+          ' CHANGELOG.md > "$RUNNER_TEMP/release-notes.md"
       - name: Create release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           gh release create "$VERSION" "$RUNNER_TEMP/sbom.spdx.json" \
-            --title "$VERSION" --notes-file CHANGELOG.md
+            --title "$VERSION" --notes-file "$RUNNER_TEMP/release-notes.md"

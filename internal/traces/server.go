@@ -115,9 +115,9 @@ func (server *Server) Run(shutdownContext context.Context) error {
 		ErrorLog:          slog.NewLogLogger(slog.DiscardHandler, slog.LevelError), // it prints addresses
 		ConnState:         server.limitConnections,
 	}
-	grpcServer := &http.Server{Handler: server, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second,
+	grpcServer := &http.Server{Handler: http.HandlerFunc(server.ServeGRPC), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second,
 		WriteTimeout: 30 * time.Second, IdleTimeout: time.Minute, MaxHeaderBytes: 16 << 10,
-		ErrorLog: slog.NewLogLogger(slog.DiscardHandler, slog.LevelError)}
+		ErrorLog: slog.NewLogLogger(slog.DiscardHandler, slog.LevelError), ConnState: server.limitConnections}
 	protocols := new(http.Protocols)
 	protocols.SetUnencryptedHTTP2(true)
 	grpcServer.Protocols = protocols
@@ -129,11 +129,23 @@ func (server *Server) Run(shutdownContext context.Context) error {
 		_ = httpServer.Shutdown(closing)
 		_ = grpcServer.Shutdown(closing)
 	}()
+	var grpcErrors chan error
 	if server.grpcListener != nil {
-		go func() { _ = grpcServer.Serve(server.grpcListener) }()
+		grpcErrors = make(chan error, 1)
+		go func() { grpcErrors <- grpcServer.Serve(server.grpcListener) }()
 	}
 	server.serving.Store(true)
-	err := httpServer.Serve(server.listener)
+	httpErrors := make(chan error, 1)
+	go func() { httpErrors <- httpServer.Serve(server.listener) }()
+	var err error
+	if server.grpcListener != nil {
+		select {
+		case err = <-httpErrors:
+		case err = <-grpcErrors:
+		}
+	} else {
+		err = <-httpErrors
+	}
 	server.serving.Store(false)
 	if !errors.Is(err, http.ErrServerClosed) {
 		return errors.New("trace receiver stopped")
@@ -175,7 +187,7 @@ func (server *Server) report(shutdownContext context.Context) {
 func (server *Server) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 	writer.Header().Set("X-Content-Type-Options", "nosniff")
 	if request.URL.Path == "/opentelemetry.proto.collector.trace.v1.TraceService/Export" {
-		server.serveGRPC(writer, request)
+		writer.WriteHeader(http.StatusNotFound)
 		return
 	}
 	if request.URL.Path != otlp.TracesPath {
@@ -236,6 +248,15 @@ func (server *Server) ServeHTTP(writer http.ResponseWriter, request *http.Reques
 	} // an empty body is a valid protobuf response
 }
 
+// ServeGRPC serves only the OTLP/gRPC Export method on the gRPC listener.
+func (server *Server) ServeGRPC(writer http.ResponseWriter, request *http.Request) {
+	if request.URL.Path != "/opentelemetry.proto.collector.trace.v1.TraceService/Export" {
+		writer.WriteHeader(http.StatusNotFound)
+		return
+	}
+	server.serveGRPC(writer, request)
+}
+
 func (server *Server) authorized(request *http.Request) bool {
 	if server.token == "" {
 		return true
@@ -247,47 +268,63 @@ func (server *Server) authorized(request *http.Request) bool {
 func (server *Server) serveGRPC(writer http.ResponseWriter, request *http.Request) {
 	writer.Header().Set("Content-Type", "application/grpc")
 	writer.Header().Set("Trailer", "grpc-status, grpc-message")
-	grpcCode, grpcMessage := "", ""
+	grpcCode, grpcMessage := "13", "internal"
 	defer func() {
 		writer.Header().Set("grpc-status", grpcCode)
 		writer.Header().Set("grpc-message", grpcMessage)
-		_, _ = writer.Write(nil)
 	}()
 	setStatus := func(code, message string) {
 		grpcCode, grpcMessage = code, message
 	}
-	if request.Method != http.MethodPost || !server.authorized(request) {
+	if request.Method != http.MethodPost {
+		setStatus("12", "unimplemented")
+		writer.WriteHeader(http.StatusOK)
+		return
+	}
+	if !server.authorized(request) {
 		setStatus("16", "unauthenticated")
-		writer.WriteHeader(http.StatusUnauthorized)
+		writer.WriteHeader(http.StatusOK)
+		return
+	}
+	media, _, _ := mime.ParseMediaType(request.Header.Get("Content-Type"))
+	if media != "application/grpc" && media != "application/grpc+proto" {
+		server.malformed.Add(1)
+		setStatus("3", "invalid argument")
+		writer.WriteHeader(http.StatusOK)
 		return
 	}
 	pod, known := server.sender(request.RemoteAddr)
 	if !known {
+		server.unknown.Add(1)
 		setStatus("14", "unavailable")
-		writer.WriteHeader(http.StatusServiceUnavailable)
+		writer.WriteHeader(http.StatusOK)
 		return
 	}
 	if !slices.Contains(server.namespaces, pod.Namespace) {
+		server.notAllowed.Add(1)
 		setStatus("7", "permission denied")
-		writer.WriteHeader(http.StatusForbidden)
+		writer.WriteHeader(http.StatusOK)
 		return
 	}
 	select {
 	case server.slots <- struct{}{}:
 		defer func() { <-server.slots }()
 	default:
+		server.postponed.Add(1)
 		setStatus("14", "unavailable")
-		writer.WriteHeader(http.StatusServiceUnavailable)
+		writer.WriteHeader(http.StatusOK)
 		return
 	}
 	data, err := io.ReadAll(io.LimitReader(request.Body, maxBody+6))
 	if err != nil {
+		server.malformed.Add(1)
 		setStatus("3", "invalid argument")
-		writer.WriteHeader(http.StatusBadRequest)
+		writer.WriteHeader(http.StatusOK)
 		return
 	}
 	message, frameStatus := decodeGRPCFrame(data)
 	if frameStatus != "" {
+		server.malformed.Add(1)
 		messages := map[string]string{"12": "unimplemented", "8": "resource exhausted", "3": "invalid argument"}
 		setStatus(frameStatus, messages[frameStatus])
 		writer.WriteHeader(http.StatusOK)
@@ -295,6 +332,7 @@ func (server *Server) serveGRPC(writer http.ResponseWriter, request *http.Reques
 	}
 	spans := &collected{}
 	if err := decodeProtobuf(message, spans); err != nil {
+		server.malformed.Add(1)
 		setStatus("3", "invalid argument")
 		writer.WriteHeader(http.StatusOK)
 		return
@@ -303,11 +341,76 @@ func (server *Server) serveGRPC(writer http.ResponseWriter, request *http.Reques
 	if server.selfMetrics != nil && sampledOut > 0 {
 		server.selfMetrics.Add("trace_spans_sampled_out_total", uint64(sampledOut))
 	}
-	if spans.spans > 0 && !server.forward(request.Context(), writer, pod, spans) {
-		return
+	server.invalid.Add(int64(spans.invalid))
+	if server.selfMetrics != nil {
+		server.selfMetrics.Add("trace_spans_received_total", uint64(spans.spans), selfmetrics.Label{Name: "result", Value: "received"})
+		server.selfMetrics.Add("trace_spans_received_total", uint64(spans.invalid), selfmetrics.Label{Name: "result", Value: "invalid"})
 	}
+	if spans.spans > 0 {
+		result := server.forwardResult(request.Context(), pod, spans)
+		if result != delivery.Delivered {
+			code, message := grpcFailure(result)
+			setStatus(code, message)
+			writer.WriteHeader(http.StatusOK)
+			return
+		}
+	}
+	server.forwarded.Add(int64(spans.spans))
 	setStatus("0", "ok")
 	writer.WriteHeader(http.StatusOK)
+	_, _ = writer.Write([]byte{0, 0, 0, 0, 0})
+}
+
+func grpcFailure(result delivery.Result) (string, string) {
+	switch result {
+	case delivery.Rejected:
+		return "3", "invalid argument"
+	case delivery.Retry:
+		return "14", "unavailable"
+	case delivery.Failed:
+		return "13", "internal"
+	default:
+		return "13", "internal"
+	}
+}
+
+func (server *Server) forwardResult(requestContext context.Context, pod inventory.Pod, spans *collected) delivery.Result {
+	request := otlp.TracesRequest{}
+	for _, group := range spans.groups {
+		if len(group.spans) == 0 {
+			continue
+		}
+		serviceName := group.service
+		if serviceName == "" {
+			serviceName = pod.Workload
+		}
+		attributes := otlp.ResourceAttributes(server.cluster, pod, serviceName, "")
+		if group.version != "" {
+			attributes = append(attributes, otlp.String("service.version", group.version))
+		}
+		request.ResourceSpans = append(request.ResourceSpans, otlp.ResourceSpans{
+			Resource:   otlp.Resource{Attributes: attributes},
+			ScopeSpans: []otlp.ScopeSpans{{Spans: group.spans}},
+		})
+	}
+	body, err := json.Marshal(request)
+	if err != nil {
+		return delivery.Failed
+	}
+	requestContext, cancel := context.WithTimeout(requestContext, forwardTimeout)
+	defer cancel()
+	if server.exporter != nil {
+		server.exporter.OfferTraces(request)
+	}
+	result, reason := server.transport.Send(requestContext, body)
+	if result != delivery.Delivered {
+		if result == delivery.Rejected {
+			server.log.Warn("traces rejected by the central instance", "reason", reason)
+		} else {
+			server.postponed.Add(1)
+		}
+	}
+	return result
 }
 
 // decodeGRPCFrame validates one bounded, uncompressed unary gRPC frame.

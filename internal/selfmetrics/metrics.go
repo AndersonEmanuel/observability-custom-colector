@@ -4,6 +4,7 @@ package selfmetrics
 import (
 	"fmt"
 	"io"
+	"math"
 	"sort"
 	"strconv"
 	"sync"
@@ -30,10 +31,7 @@ func (registry *Registry) Samples() []Sample {
 	result := make([]Sample, 0, len(registry.counters)+1)
 	for seriesKey, series := range registry.counters {
 		name, labels := splitKey(seriesKey)
-		value := float64(series.value.Load())
-		if name == "last_success_timestamp_seconds" {
-			value /= float64(time.Second)
-		}
+		value := seriesValue(name, series)
 		result = append(result, Sample{name, labels, value})
 	}
 	result = append(result, Sample{"build_info", []Label{{"version", registry.version}}, 1})
@@ -46,7 +44,7 @@ type Label struct{ Name, Value string }
 
 type counter struct {
 	value atomic.Uint64
-	last  atomic.Int64
+	gauge bool
 }
 
 // Registry is safe for concurrent use. It only accepts the fixed vocabularies in this package.
@@ -99,13 +97,14 @@ func (registry *Registry) Set(name string, value float64, labels ...Label) {
 		return
 	}
 	if series := registry.get(name, labels); series != nil {
-		series.value.Store(uint64(value))
+		series.gauge = true
+		series.value.Store(math.Float64bits(value))
 	}
 }
 
 // SetTimestamp records a Unix timestamp in seconds.
 func (registry *Registry) SetTimestamp(name string, at time.Time, labels ...Label) {
-	registry.Set(name, float64(at.UnixNano()), labels...)
+	registry.Set(name, float64(at.Unix()), labels...)
 }
 
 // Render writes Prometheus text format 0.0.4 with no untrusted values.
@@ -120,16 +119,23 @@ func (registry *Registry) Render(writer io.Writer) error {
 	for _, seriesKey := range keys {
 		metric, labels := splitKey(seriesKey)
 		series := registry.counters[seriesKey]
-		value := float64(series.value.Load())
-		if metric == "last_success_timestamp_seconds" {
-			value /= float64(time.Second)
-		}
-		items = append(items, Sample{metricName(metric), labels, value})
+		items = append(items, Sample{metricName(metric), labels, seriesValue(metric, series)})
 	}
 	version := registry.version
 	registry.mu.Unlock()
 	items = append(items, Sample{"build_info", []Label{{"version", version}}, 1})
+	lastMetric := ""
 	for _, item := range items {
+		if item.Name != lastMetric {
+			kind := "counter"
+			if isGauge(item.Name) {
+				kind = "gauge"
+			}
+			if _, err := fmt.Fprintf(writer, "# TYPE %s%s %s\n", metricPrefix, item.Name, kind); err != nil {
+				return err
+			}
+			lastMetric = item.Name
+		}
 		if _, err := fmt.Fprintf(writer, "%s%s %s\n", metricPrefix+item.Name, renderLabels(item.Labels), strconv.FormatFloat(item.Value, 'f', -1, 64)); err != nil {
 			return err
 		}
@@ -163,6 +169,17 @@ func metricName(name string) string {
 		return name
 	}
 	return name
+}
+
+func isGauge(name string) bool {
+	return name == "last_success_timestamp_seconds" || name == "queue_items" || name == "cycle_duration_seconds" || name == "build_info"
+}
+
+func seriesValue(name string, series *counter) float64 {
+	if isGauge(name) {
+		return math.Float64frombits(series.value.Load())
+	}
+	return float64(series.value.Load())
 }
 
 func renderLabels(labels []Label) string {
