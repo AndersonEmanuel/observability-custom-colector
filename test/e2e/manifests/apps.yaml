@@ -1,0 +1,48 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: e2e-python, namespace: apps}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: e2e-python}}
+  template:
+    metadata: {labels: {app: e2e-python}}
+    spec:
+      securityContext: {runAsNonRoot: true, runAsUser: 1000, seccompProfile: {type: RuntimeDefault}}
+      containers: [{name: app, image: log-sentinel-e2e-python, imagePullPolicy: IfNotPresent, securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}, readOnlyRootFilesystem: true}, env: [{name: OTEL_SERVICE_NAME, value: e2e-python}]}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: e2e-go, namespace: apps}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: e2e-go}}
+  template:
+    metadata: {labels: {app: e2e-go}}
+    spec:
+      securityContext: {runAsNonRoot: true, runAsUser: 1000, seccompProfile: {type: RuntimeDefault}}
+      containers: [{name: app, image: log-sentinel-e2e-go, imagePullPolicy: IfNotPresent, securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}, readOnlyRootFilesystem: true}, env: [{name: OTEL_SERVICE_NAME, value: e2e-go}]}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: e2e-node, namespace: apps}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: e2e-node}}
+  template:
+    metadata: {labels: {app: e2e-node}}
+    spec:
+      securityContext: {runAsNonRoot: true, runAsUser: 1000, seccompProfile: {type: RuntimeDefault}}
+      containers: [{name: app, image: log-sentinel-e2e-node, imagePullPolicy: IfNotPresent, securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}, readOnlyRootFilesystem: true}, env: [{name: OTEL_SERVICE_NAME, value: e2e-node}]}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: e2e-noname, namespace: apps}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: e2e-noname}}
+  template:
+    metadata: {labels: {app: e2e-noname}}
+    spec:
+      securityContext: {runAsNonRoot: true, runAsUser: 1000, seccompProfile: {type: RuntimeDefault}}
+      containers: [{name: app, image: log-sentinel-e2e-python, imagePullPolicy: IfNotPresent, securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}, readOnlyRootFilesystem: true}}]
+

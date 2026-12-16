@@ -1,0 +1,22 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: log-sentinel-collector, namespace: log-sentinel-collector}
+spec:
+  template:
+    spec:
+      containers:
+        - name: collector
+          imagePullPolicy: IfNotPresent
+          env:
+            - {name: COLLECTOR_CLUSTER_NAME, value: e2e}
+            - {name: COLLECTOR_KUBERNETES_NAMESPACES, value: apps}
+            - {name: COLLECTOR_LOGS_NAMESPACES, value: apps}
+            - {name: COLLECTOR_TRACES_NAMESPACES, value: apps}
+            - {name: COLLECTOR_LOGS_EXPORT_URL, value: http://loki.monitoring.svc:3100/otlp/v1/logs}
+            - {name: COLLECTOR_TRACES_EXPORT_URL, value: http://tempo.monitoring.svc:4318/v1/traces}
+            - {name: COLLECTOR_METRICS_EXPORT_URL, value: http://mimir.monitoring.svc:8080/otlp/v1/metrics}
+            - {name: COLLECTOR_EXPORT_TENANT, value: anonymous}
+            - {name: COLLECTOR_TRACES_SAMPLING_PERCENT, value: "100"}
+            - {name: COLLECTOR_METRICS_INTERVAL, value: 15s}
+            - {name: COLLECTOR_LOGS_MAX_SIZE, value: 1MB}
+

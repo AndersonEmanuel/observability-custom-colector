@@ -1,0 +1,145 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: loki-config
+  namespace: monitoring
+data:
+  config.yaml: |
+    auth_enabled: false
+    server:
+      http_listen_port: 3100
+    common:
+      replication_factor: 1
+      path_prefix: /tmp/loki
+      storage:
+        filesystem:
+          chunks_directory: /tmp/loki/chunks
+          rules_directory: /tmp/loki/rules
+    schema_config:
+      configs:
+        - from: 2024-01-01
+          store: tsdb
+          object_store: filesystem
+          schema: v13
+          index:
+            prefix: index_
+            period: 24h
+    limits_config:
+      allow_structured_metadata: true
+      volume_enabled: true
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: loki
+  namespace: monitoring
+spec:
+  selector: {matchLabels: {app: loki}}
+  template:
+    metadata: {labels: {app: loki}}
+    spec:
+      containers:
+        - name: loki
+          image: grafana/loki:3.7.11
+          args: [-config.file=/etc/loki/config.yaml]
+          ports: [{name: http, containerPort: 3100}]
+          volumeMounts: [{name: config, mountPath: /etc/loki}, {name: data, mountPath: /tmp/loki}]
+      volumes: [{name: config, configMap: {name: loki-config}}, {name: data, emptyDir: {}}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: loki, namespace: monitoring}
+spec:
+  selector: {app: loki}
+  ports: [{name: http, port: 3100}]
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: tempo-config
+  namespace: monitoring
+data:
+  config.yaml: |
+    server:
+      http_listen_port: 3200
+    distributor:
+      receivers:
+        otlp:
+          protocols:
+            http: {}
+            grpc: {}
+    storage:
+      trace:
+        backend: local
+        local:
+          path: /tmp/tempo
+        wal:
+          path: /tmp/tempo/wal
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: tempo, namespace: monitoring}
+spec:
+  selector: {matchLabels: {app: tempo}}
+  template:
+    metadata: {labels: {app: tempo}}
+    spec:
+      containers:
+        - name: tempo
+          image: grafana/tempo:2.10.11
+          args: [-config.file=/etc/tempo/config.yaml]
+          ports: [{name: http, containerPort: 3200}, {name: otlp, containerPort: 4318}]
+          volumeMounts: [{name: config, mountPath: /etc/tempo}, {name: data, mountPath: /tmp/tempo}]
+      volumes: [{name: config, configMap: {name: tempo-config}}, {name: data, emptyDir: {}}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: tempo, namespace: monitoring}
+spec:
+  selector: {app: tempo}
+  ports: [{name: http, port: 3200}, {name: otlp, port: 4318}]
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: mimir-config, namespace: monitoring}
+data:
+  config.yaml: |
+    multitenancy_enabled: false
+    target: all
+    server:
+      http_listen_port: 8080
+    blocks_storage:
+      backend: filesystem
+      filesystem: {dir: /tmp/mimir/blocks}
+    compactor: {data_dir: /tmp/mimir/compactor}
+    distributor:
+      ring: {kvstore: {store: memberlist}}
+    ingester:
+      ring: {replication_factor: 1, kvstore: {store: memberlist}}
+    store_gateway:
+      sharding_ring: {replication_factor: 1, kvstore: {store: memberlist}}
+    ruler_storage: {backend: filesystem, filesystem: {dir: /tmp/mimir/rules}}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: mimir, namespace: monitoring}
+spec:
+  selector: {matchLabels: {app: mimir}}
+  template:
+    metadata: {labels: {app: mimir}}
+    spec:
+      containers:
+        - name: mimir
+          image: grafana/mimir:3.2.7
+          args: [-config.file=/etc/mimir/config.yaml, -target=all]
+          ports: [{name: http, containerPort: 8080}]
+          volumeMounts: [{name: config, mountPath: /etc/mimir}, {name: data, mountPath: /tmp/mimir}]
+      volumes: [{name: config, configMap: {name: mimir-config}}, {name: data, emptyDir: {}}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: mimir, namespace: monitoring}
+spec:
+  selector: {app: mimir}
+  ports: [{name: http, port: 8080}]
+

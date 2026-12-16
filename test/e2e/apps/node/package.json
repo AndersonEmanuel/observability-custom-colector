@@ -1,0 +1,9 @@
+{
+  "name": "log-sentinel-e2e-node",
+  "private": true,
+  "dependencies": {
+    "@opentelemetry/exporter-trace-otlp-http": "0.57.2",
+    "@opentelemetry/sdk-node": "0.57.2"
+  }
+}
+
