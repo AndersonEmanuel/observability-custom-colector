@@ -2,6 +2,9 @@
 
 ## 0.1.0 — Unreleased
 
+- Fixed the OTLP metrics that Mimir rejected: workload metrics now have the ScopeMetrics level, and
+  self metrics have timestamps. Found by the new end-to-end test with real Loki, Tempo and Mimir.
+- Added an end-to-end test on kind (`test/e2e`) and its results (`docs/validation.md`).
 - Fixed self-metric gauge types, queue metrics, Prometheus label escaping and namespace onboarding output.
 - Added capacity measurements, OpenShift alert rules and operations runbooks.
 - Added self-metrics, workload metrics, authenticated OTLP traces, OTLP/gRPC, trace sampling,

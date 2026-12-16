@@ -7,11 +7,11 @@ Security namespace and measures delivery during a destination outage and a
 collector restart.
 
 The test needs Docker, kind, kubectl, curl, and a working internet connection for
-the pinned container images and application packages. Run it from the repository
-root:
+the pinned container images and application packages. Run it from the root of
+this repository:
 
 ```bash
-bash go/log-sentinel-collector/test/e2e/run.sh
+bash test/e2e/run.sh
 ```
 
 Use `REUSE=1` only for an existing cluster with this test's name, and `KEEP=1`

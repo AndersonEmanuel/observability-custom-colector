@@ -13,6 +13,8 @@ import (
 // maxCPUGap is the longest time between two samples that one rate may stand for.
 const maxCPUGap = 10 * time.Minute
 
+var processStartTime = time.Now()
+
 type cpuKey struct {
 	identity  telemetry.PodIdentity
 	container string
@@ -117,8 +119,7 @@ func encodeMetrics(samples []telemetry.MetricSample, cpu []cpuTotal) []byte {
 		if request := sample.CPURequestMillicores; request != nil {
 			pod.add(requestMetric, labels, label("resource", "cpu"), label("unit", "core"), at, double(*request/1000))
 		}
-		// No start time: the restarts are counted since the pod began, which is not known here.
-		pod.add(restartMetric, labels, at, integer(sample.Restarts))
+		pod.add(restartMetric, labels, nanos(2, processStartTime), at, integer(sample.Restarts))
 		if sample.Phase != "" && len(pod.points[phaseMetric]) == 0 {
 			for _, phaseName := range []string{"Pending", "Running", "Succeeded", "Failed", "Unknown"} {
 				value := int64(0)
@@ -218,7 +219,7 @@ func encodeWorkloads(workloads []telemetry.WorkloadMetric) []byte {
 	if len(metrics) == 0 {
 		return nil
 	}
-	return message(1, message(1, resource(otlp.Resource{Attributes: []otlp.Attribute{otlp.String("service.name", "log-sentinel-collector")}})), metrics)
+	return message(1, message(1, resource(otlp.Resource{Attributes: []otlp.Attribute{otlp.String("service.name", "log-sentinel-collector")}})), message(2, metrics))
 }
 
 func encodeSelfMetrics(samples []selfmetrics.Sample) []byte {
@@ -232,9 +233,11 @@ func encodeSelfMetrics(samples []selfmetrics.Sample) []byte {
 		for _, labelValue := range sample.Labels {
 			attributes = append(attributes, fieldBytes(7, attribute(otlp.String(labelValue.Name, labelValue.Value)))...)
 		}
-		point := message(1, attributes, double(sample.Value))
+		exportTime := time.Now()
+		point := message(1, attributes, nanos(3, exportTime), double(sample.Value))
 		data := message(5, point)
 		if !selfmetrics.IsGauge(sample.Name) {
+			point = message(1, attributes, nanos(2, processStartTime), nanos(3, exportTime), double(sample.Value))
 			data = message(7, point, varint(2, 2), varint(3, 1))
 		}
 		metrics = append(metrics, message(2, stringField(1, "log_sentinel_collector_"+sample.Name), data)...)

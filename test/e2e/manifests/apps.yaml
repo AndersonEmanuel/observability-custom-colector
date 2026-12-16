@@ -8,7 +8,7 @@ spec:
     metadata: {labels: {app: e2e-python}}
     spec:
       securityContext: {runAsNonRoot: true, runAsUser: 1000, seccompProfile: {type: RuntimeDefault}}
-      containers: [{name: app, image: log-sentinel-e2e-python, imagePullPolicy: IfNotPresent, securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}, readOnlyRootFilesystem: true}, env: [{name: OTEL_SERVICE_NAME, value: e2e-python}]}]
+      containers: [{name: app, image: log-sentinel-e2e-python, imagePullPolicy: IfNotPresent, resources: {requests: {cpu: 10m, memory: 32Mi}, limits: {cpu: 200m, memory: 128Mi}}, securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}, readOnlyRootFilesystem: true}, env: [{name: OTEL_SERVICE_NAME, value: e2e-python}]}]
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -20,7 +20,7 @@ spec:
     metadata: {labels: {app: e2e-go}}
     spec:
       securityContext: {runAsNonRoot: true, runAsUser: 1000, seccompProfile: {type: RuntimeDefault}}
-      containers: [{name: app, image: log-sentinel-e2e-go, imagePullPolicy: IfNotPresent, securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}, readOnlyRootFilesystem: true}, env: [{name: OTEL_SERVICE_NAME, value: e2e-go}]}]
+      containers: [{name: app, image: log-sentinel-e2e-go, imagePullPolicy: IfNotPresent, resources: {requests: {cpu: 10m, memory: 32Mi}, limits: {cpu: 200m, memory: 128Mi}}, securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}, readOnlyRootFilesystem: true}, env: [{name: OTEL_SERVICE_NAME, value: e2e-go}]}]
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -32,7 +32,7 @@ spec:
     metadata: {labels: {app: e2e-node}}
     spec:
       securityContext: {runAsNonRoot: true, runAsUser: 1000, seccompProfile: {type: RuntimeDefault}}
-      containers: [{name: app, image: log-sentinel-e2e-node, imagePullPolicy: IfNotPresent, securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}, readOnlyRootFilesystem: true}, env: [{name: OTEL_SERVICE_NAME, value: e2e-node}]}]
+      containers: [{name: app, image: log-sentinel-e2e-node, imagePullPolicy: IfNotPresent, resources: {requests: {cpu: 10m, memory: 32Mi}, limits: {cpu: 200m, memory: 128Mi}}, securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}, readOnlyRootFilesystem: true}, env: [{name: OTEL_SERVICE_NAME, value: e2e-node}]}]
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -44,5 +44,5 @@ spec:
     metadata: {labels: {app: e2e-noname}}
     spec:
       securityContext: {runAsNonRoot: true, runAsUser: 1000, seccompProfile: {type: RuntimeDefault}}
-      containers: [{name: app, image: log-sentinel-e2e-python, imagePullPolicy: IfNotPresent, securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}, readOnlyRootFilesystem: true}}]
+      containers: [{name: app, image: log-sentinel-e2e-python, imagePullPolicy: IfNotPresent, resources: {requests: {cpu: 10m, memory: 32Mi}, limits: {cpu: 200m, memory: 128Mi}}, securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}, readOnlyRootFilesystem: true}}]
 

@@ -51,7 +51,9 @@ func readMetrics(t *testing.T, data []byte) map[string]string {
 				for _, part := range readWireMust(t, candidate.value) {
 					switch part.number {
 					case 2:
-						times += fmt.Sprintf(" start=%d", int64(part.fixed)-cycleStart.UnixNano())
+						if name == "container_cpu_usage_seconds_total" {
+							times += fmt.Sprintf(" start=%d", int64(part.fixed)-cycleStart.UnixNano())
+						}
 					case 3:
 						times += fmt.Sprintf(" at=%d", int64(part.fixed)-cycleStart.UnixNano())
 					case 4:

@@ -13,16 +13,17 @@ It does not measure a real API server or container-log streaming; log volume mus
 added to the sizing estimate below. Heap metrics are `heap_inuse_bytes/op` and `heap_sys_bytes/op`.
 
 Measured on 2026-12-16 on Windows 11, Windows/amd64, Intel(R) Core(TM) i5-10300H CPU @ 2.50GHz,
-using `go1.23.2` (`go version`):
+using the Go 1.27.5 toolchain (`go version`):
 
 | Pods | ns/op | B/op | allocs/op | peak heap in use | peak heap system |
 | ---: | ---: | ---: | ---: | ---: | ---: |
-| 100 | 573,625 | 193,428 | 230 | 3,719,168 | 12,386,304 |
-| 1,000 | 6,905,597 | 2,517,265 | 2,058 | 3,006,464 | 12,386,304 |
-| 3,000 | 20,086,888 | 8,788,728 | 6,080 | 7,446,528 | 20,774,912 |
+| 100 | 582,648 | 193,168 | 230 | 2,334,720 | 8,192,000 |
+| 1,000 | 6,624,526 | 2,514,139 | 2,057 | 2,924,544 | 8,192,000 |
+| 3,000 | 19,978,473 | 8,793,989 | 6,083 | 8,617,984 | 16,580,608 |
 
 The values above are measured values, not estimates. The benchmark's custom heap metrics are
-sampled after each cycle and are not a process-wide maximum.
+the median of three runs for each size; they are sampled after each cycle and are not a process-wide
+maximum.
 
 ## Series model
 

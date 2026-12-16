@@ -367,6 +367,9 @@ labels. Each metric family has a Prometheus `# TYPE` line; gauges, including
 `cycle_duration_seconds`, preserve fractional values. `/livez` and `/readyz` remain the health
 endpoints.
 
+OTLP metric points carry their export timestamp. Cumulative points also carry the collector
+process start timestamp, so OTLP backends do not treat them as samples from the Unix epoch.
+
 The self-metric names are:
 
 | Metric | Fixed labels or meaning |

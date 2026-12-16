@@ -10,6 +10,9 @@ data:
       http_listen_port: 3100
     common:
       replication_factor: 1
+      ring:
+        kvstore:
+          store: inmemory
       path_prefix: /tmp/loki
       storage:
         filesystem:
@@ -66,8 +69,10 @@ data:
       receivers:
         otlp:
           protocols:
-            http: {}
-            grpc: {}
+            http:
+              endpoint: 0.0.0.0:4318
+            grpc:
+              endpoint: 0.0.0.0:4317
     storage:
       trace:
         backend: local
@@ -88,7 +93,7 @@ spec:
         - name: tempo
           image: grafana/tempo:2.10.11
           args: [-config.file=/etc/tempo/config.yaml]
-          ports: [{name: http, containerPort: 3200}, {name: otlp, containerPort: 4318}]
+          ports: [{name: http, containerPort: 3200}, {name: otlp-http, containerPort: 4318}, {name: otlp-grpc, containerPort: 4317}]
           volumeMounts: [{name: config, mountPath: /etc/tempo}, {name: data, mountPath: /tmp/tempo}]
       volumes: [{name: config, configMap: {name: tempo-config}}, {name: data, emptyDir: {}}]
 ---
@@ -97,7 +102,7 @@ kind: Service
 metadata: {name: tempo, namespace: monitoring}
 spec:
   selector: {app: tempo}
-  ports: [{name: http, port: 3200}, {name: otlp, port: 4318}]
+  ports: [{name: http, port: 3200}, {name: otlp-http, port: 4318}, {name: otlp-grpc, port: 4317}]
 ---
 apiVersion: v1
 kind: ConfigMap

@@ -17,3 +17,6 @@ kubeconfig*
 .idea/
 .vscode/
 .claude/
+
+# End-to-end test
+/test/e2e/*.log

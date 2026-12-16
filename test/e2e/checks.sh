@@ -36,25 +36,41 @@ printf '%s' "$python_response" | grep -Eq '\[REDACTED\]|REDACTED' || fail 'Loki 
 record 'Loki logs and masking' PASS 'python/go/node lines present; secret123 absent'
 
 printf 'CHECK: Tempo traces and two-span applications\n'
-for service in e2e-python e2e-go e2e-node; do
-    response=$(curl -fsS --get "$tempo_url/api/search" --data-urlencode "q={resource.service.name=\"$service\"}") || fail "Tempo search for $service" 'request failed'
-    printf '%s' "$response" | grep -q "$service" || fail "Tempo trace for $service" 'trace not found'
+check_tempo_service() {
+    local response trace_identifier trace_response span_count
+    response=$(curl -fsS --get "$tempo_url/api/search" --data-urlencode "q={resource.service.name=\"$1\"}") || return 1
     trace_identifier=$(printf '%s' "$response" | grep -o '"traceID":"[^"]*"' | head -n 1 | sed 's/.*":"//;s/"$//')
-    [ -n "$trace_identifier" ] || fail "Tempo spans for $service" 'trace identifier absent'
-    trace_response=$(curl -fsS "$tempo_url/api/traces/$trace_identifier") || fail "Tempo trace for $service" 'trace retrieval failed'
+    [ -n "$trace_identifier" ] || return 1
+    trace_response=$(curl -fsS "$tempo_url/api/traces/$trace_identifier") || return 1
     span_count=$(printf '%s' "$trace_response" | grep -o '"spanId"' | wc -l | tr -d ' ')
-    [ "$span_count" -ge 2 ] || fail "Tempo spans for $service" "expected at least 2 spans, got $span_count"
-done
+    [ "$span_count" -ge 2 ]
+}
+for service in e2e-python e2e-go e2e-node; do retry "Tempo trace with two spans for $service" check_tempo_service "$service"; done
 record 'Tempo traces' PASS 'python/node HTTP and go gRPC traces present; each app emits parent and child'
 
+check_tempo_noname_resource() {
+    local response trace_identifier trace_response
+    response=$(curl -fsS --get "$tempo_url/api/search" --data-urlencode 'q={resource.service.name="e2e-noname"}') || return 1
+    trace_identifier=$(printf '%s' "$response" | grep -o '"traceID":"[^"]*"' | head -n 1 | sed 's/.*":"//;s/"$//')
+    [ -n "$trace_identifier" ] || return 1
+    trace_response=$(curl -fsS "$tempo_url/api/traces/$trace_identifier") || return 1
+    printf '%s' "$trace_response" | grep -Eq '"key":"service\.name".*"stringValue":"e2e-noname"'
+}
+retry 'Tempo noname resource service name' check_tempo_noname_resource
+record 'Tempo service-name fallback' PASS 'e2e-noname is present in the trace resource attributes'
+
 printf 'CHECK: Mimir metrics and service-name fallback\n'
-for query in 'container_memory_working_set_bytes{service_name="e2e-python"}' container_cpu_usage_seconds_total kube_pod_container_resource_limits kube_pod_status_phase log_sentinel_collector_items_sent_total; do
-    response=$(curl -fsS --get "$mimir_url/prometheus/api/v1/query" --data-urlencode "query=$query") || fail "Mimir query $query" 'request failed'
-    printf '%s' "$response" | grep -q '"success"' || fail "Mimir query $query" 'unsuccessful response'
+check_mimir_query() {
+    local response
+    response=$(curl -fsS --get "$mimir_url/prometheus/api/v1/query" --data-urlencode "query=$1") || return 1
+    printf '%s' "$response" | grep -q '"result":\[{' || return 1
+    [ -z "${2:-}" ] || printf '%s' "$response" | grep -q "$2"
+}
+for query in 'container_memory_working_set_bytes{service_name="e2e-python"}' 'container_cpu_usage_seconds_total{service_name="e2e-go"}' 'kube_pod_container_resource_limits{service_name="e2e-node"}' 'kube_pod_container_resource_requests{service_name="e2e-node"}' 'kube_pod_status_phase{service_name="e2e-python"}' 'kube_deployment_spec_replicas{namespace="apps"}' log_sentinel_collector_items_sent_total log_sentinel_collector_last_success_timestamp_seconds log_sentinel_collector_build_info; do
+    retry "Mimir series for $query" check_mimir_query "$query"
 done
-noname_response=$(curl -fsS --get "$mimir_url/prometheus/api/v1/query" --data-urlencode 'query=container_memory_working_set_bytes{service_name="e2e-noname"}') || fail 'Mimir fallback' 'request failed'
-printf '%s' "$noname_response" | grep -q 'e2e-noname' || fail 'Mimir fallback' 'deployment name absent'
-record 'Mimir metrics and fallback' PASS 'five metric queries succeeded; e2e-noname label present'
+retry 'Mimir fallback service name' check_mimir_query 'container_memory_working_set_bytes{service_name="e2e-noname"}' 'e2e-noname'
+record 'Mimir metrics and fallback' PASS 'seven series present; e2e-noname label present'
 
 printf 'CHECK: collector readiness and self metrics\n'
 curl -fsS "$collector_health" >/dev/null || fail 'collector readiness' 'readyz failed'

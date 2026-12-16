@@ -6,6 +6,7 @@ spec:
     spec:
       containers:
         - name: collector
+          image: log-sentinel-collector:e2e
           imagePullPolicy: IfNotPresent
           env:
             - {name: COLLECTOR_CLUSTER_NAME, value: e2e}
