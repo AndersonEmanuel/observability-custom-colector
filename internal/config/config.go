@@ -34,19 +34,20 @@ const (
 
 // Settings is the validated configuration. REST and Kafka are both nil in standalone mode.
 type Settings struct {
-	Cluster          string
-	Namespaces       []string
-	SamplingInterval time.Duration
-	MaxCacheItems    int
-	MetricsEnabled   bool
-	HealthPort       int
-	MaxBatchItems    int
-	BufferFor        time.Duration
-	KubeAPIURL       string
-	KubeTokenPath    string
-	KubeCAPath       string
-	REST             *REST
-	Kafka            *Kafka
+	Cluster            string
+	Namespaces         []string
+	SamplingInterval   time.Duration
+	MaxCacheItems      int
+	MetricsEnabled     bool
+	SelfMetricsEnabled bool
+	HealthPort         int
+	MaxBatchItems      int
+	BufferFor          time.Duration
+	KubeAPIURL         string
+	KubeTokenPath      string
+	KubeCAPath         string
+	REST               *REST
+	Kafka              *Kafka
 	// OTLP is set when Logs or Traces is.
 	OTLP      *OTLP
 	Logs      *Logs
@@ -146,6 +147,9 @@ func load(environment lookup, names []string) (Settings, error) {
 	settings.KubeTokenPath = environment.text("COLLECTOR_KUBERNETES_TOKEN_FILE", defaultKubeTokenPath)
 	settings.KubeCAPath = environment.text("COLLECTOR_KUBERNETES_CA_FILE", defaultKubeCAPath)
 	if settings.MetricsEnabled, err = environment.switchValue("COLLECTOR_METRICS_ENABLED", true); err != nil {
+		return Settings{}, err
+	}
+	if settings.SelfMetricsEnabled, err = environment.switchValue("COLLECTOR_SELF_METRICS_ENABLED", true); err != nil {
 		return Settings{}, err
 	}
 	_, centralURLPresent := environment("COLLECTOR_CENTRAL_URL")
@@ -261,6 +265,7 @@ var knownNames = func() map[string]bool {
 		"COLLECTOR_CENTRAL_TOKEN_FILE", "COLLECTOR_CENTRAL_OTLP_URL", "COLLECTOR_CENTRAL_OTLP_TOKEN_FILE",
 		"COLLECTOR_METRICS_INTERVAL", "COLLECTOR_METRICS_MAX_OBJECTS", "COLLECTOR_DELIVERY_BATCH_SIZE",
 		"COLLECTOR_METRICS_ENABLED",
+		"COLLECTOR_SELF_METRICS_ENABLED",
 		"COLLECTOR_DELIVERY_MAX_AGE", "COLLECTOR_LOGS_ENABLED", "COLLECTOR_LOGS_NAMESPACES",
 		"COLLECTOR_LOGS_MAX_SIZE", "COLLECTOR_TRACES_ENABLED", "COLLECTOR_TRACES_NAMESPACES",
 		"COLLECTOR_TRACES_PORT", "COLLECTOR_RESOURCES_ENABLED", "COLLECTOR_RESOURCES_KINDS",

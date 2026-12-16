@@ -11,6 +11,10 @@ docker build -t log-sentinel-collector:dev .
 
 See [docs/README.md](docs/README.md) for the detailed guide, security notes and operations.
 
+When enabled, `/metrics` on the health port serves Prometheus text format 0.0.4. The metrics
+signal also includes container resource requests, pod phase, last termination reason, and
+Deployment and StatefulSet replica families.
+
 ## Configuration
 
 Settings come from environment variables only. There is no configuration file. Names use
@@ -41,6 +45,7 @@ scheme are refused; use the replacements below.
 | `COLLECTOR_METRICS_EXPORT_URL` | `metrics.export-url` | none | HTTP or HTTPS URL | OTLP/HTTP metrics endpoint. |
 | `COLLECTOR_METRICS_INTERVAL` | `metrics.interval` | `60s` | `15s` to `5m` | Time between collection cycles. |
 | `COLLECTOR_METRICS_MAX_OBJECTS` | `metrics.max-objects` | `10000` | `1` to `100000` | Object, event ID and resource limit. |
+| `COLLECTOR_SELF_METRICS_ENABLED` | `self.metrics.enabled` | `true` | `true`, `false` | Expose collector metrics on the health port and send them with the metrics signal. |
 
 ### Logs
 

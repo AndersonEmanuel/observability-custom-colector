@@ -6,6 +6,7 @@ import (
 
 	"andersonemanuel/log-sentinel-collector/internal/inventory"
 	"andersonemanuel/log-sentinel-collector/internal/otlp"
+	"andersonemanuel/log-sentinel-collector/internal/selfmetrics"
 	"andersonemanuel/log-sentinel-collector/internal/telemetry"
 )
 
@@ -58,16 +59,22 @@ const (
 	cpuMetric
 	limitMetric
 	restartMetric
+	requestMetric
+	phaseMetric
+	terminationMetric
 )
 
 var metricKinds = [...]struct {
 	name, unit string
 	counter    bool
 }{
-	memoryMetric:  {"container_memory_working_set_bytes", "By", false},
-	cpuMetric:     {"container_cpu_usage_seconds_total", "s", true},
-	limitMetric:   {"kube_pod_container_resource_limits", "", false},
-	restartMetric: {"kube_pod_container_status_restarts_total", "", true},
+	memoryMetric:      {"container_memory_working_set_bytes", "By", false},
+	cpuMetric:         {"container_cpu_usage_seconds_total", "s", true},
+	limitMetric:       {"kube_pod_container_resource_limits", "", false},
+	restartMetric:     {"kube_pod_container_status_restarts_total", "", true},
+	requestMetric:     {"kube_pod_container_resource_requests", "", false},
+	phaseMetric:       {"kube_pod_status_phase", "", false},
+	terminationMetric: {"kube_pod_container_status_last_terminated_reason", "", false},
 }
 
 type podMetrics struct {
@@ -104,8 +111,26 @@ func encodeMetrics(samples []telemetry.MetricSample, cpu []cpuTotal) []byte {
 		if limit := sample.CPULimitMillicores; limit != nil {
 			pod.add(limitMetric, labels, label("resource", "cpu"), label("unit", "core"), at, double(*limit/1000))
 		}
+		if request := sample.MemoryRequestBytes; request != nil {
+			pod.add(requestMetric, labels, label("resource", "memory"), label("unit", "byte"), at, integer(*request))
+		}
+		if request := sample.CPURequestMillicores; request != nil {
+			pod.add(requestMetric, labels, label("resource", "cpu"), label("unit", "core"), at, double(*request/1000))
+		}
 		// No start time: the restarts are counted since the pod began, which is not known here.
 		pod.add(restartMetric, labels, at, integer(sample.Restarts))
+		if sample.Phase != "" && len(pod.points[phaseMetric]) == 0 {
+			for _, phaseName := range []string{"Pending", "Running", "Succeeded", "Failed", "Unknown"} {
+				value := int64(0)
+				if sample.Phase == phaseName {
+					value = 1
+				}
+				pod.add(phaseMetric, pod.labels, label("phase", phaseName), at, integer(value))
+			}
+		}
+		if sample.LastTerminationReason != nil {
+			pod.add(terminationMetric, labels, label("reason", terminationReasonLabel(*sample.LastTerminationReason)), at, integer(1))
+		}
 	}
 	var result []byte
 	for _, pod := range order {
@@ -123,6 +148,15 @@ func encodeMetrics(samples []telemetry.MetricSample, cpu []cpuTotal) []byte {
 		result = append(result, message(1, message(1, pod.resource), message(2, metrics))...)
 	}
 	return result
+}
+
+func terminationReasonLabel(value string) string {
+	switch value {
+	case "OOMKilled", "Error", "Completed", "ContainerCannotRun", "DeadlineExceeded", "Evicted":
+		return value
+	default:
+		return "Other"
+	}
 }
 
 func newPodMetrics(sample telemetry.MetricSample) *podMetrics {
@@ -148,4 +182,69 @@ func integer(value int64) []byte {
 func double(value float64) []byte { return fixed64(4, math.Float64bits(value)) }
 func nanos(field int, at time.Time) []byte {
 	return fixed64(field, uint64(at.UnixNano())) // #nosec G115 -- a time after 1970
+}
+
+func encodeWorkloads(workloads []telemetry.WorkloadMetric) []byte {
+	var points [4][]byte
+	for _, workload := range workloads {
+		if !telemetry.ValidName(workload.Namespace) || !telemetry.ValidName(workload.Name) || !telemetry.ValidName(workload.Cluster) {
+			continue
+		}
+		labels := []byte{}
+		labels = append(labels, label("namespace", workload.Namespace)...)
+		labels = append(labels, label("cluster", workload.Cluster)...)
+		labels = append(labels, label("service_name", workload.ServiceName)...)
+		workloadLabel := "deployment"
+		if workload.Kind == "statefulsets" {
+			workloadLabel = "statefulset"
+		}
+		labels = append(labels, label(workloadLabel, workload.Name)...)
+		at := nanos(3, time.Now())
+		if workload.Kind == "deployments" {
+			points[0] = append(points[0], message(1, labels, at, integer(workload.Desired))...)
+			points[1] = append(points[1], message(1, labels, at, integer(workload.Available))...)
+		} else if workload.Kind == "statefulsets" {
+			points[2] = append(points[2], message(1, labels, at, integer(workload.Desired))...)
+			points[3] = append(points[3], message(1, labels, at, integer(workload.Available))...)
+		}
+	}
+	names := []string{"kube_deployment_spec_replicas", "kube_deployment_status_replicas_available", "kube_statefulset_replicas", "kube_statefulset_status_replicas_ready"}
+	var metrics []byte
+	for index, point := range points {
+		if len(point) > 0 {
+			metrics = append(metrics, message(2, stringField(1, names[index]), message(5, point))...)
+		}
+	}
+	if len(metrics) == 0 {
+		return nil
+	}
+	return message(1, message(1, resource(otlp.Resource{Attributes: []otlp.Attribute{otlp.String("service.name", "log-sentinel-collector")}})), metrics)
+}
+
+func encodeSelfMetrics(samples []selfmetrics.Sample) []byte {
+	var metrics []byte
+	version := "dev"
+	for _, sample := range samples {
+		if sample.Name == "build_info" && len(sample.Labels) == 1 && sample.Labels[0].Name == "version" {
+			version = sample.Labels[0].Value
+		}
+		var attributes []byte
+		for _, labelValue := range sample.Labels {
+			attributes = append(attributes, fieldBytes(7, attribute(otlp.String(labelValue.Name, labelValue.Value)))...)
+		}
+		point := message(1, attributes, double(sample.Value))
+		data := message(5, point)
+		if sample.Name != "build_info" && sample.Name != "cycle_duration_seconds" && sample.Name != "queue_items" {
+			data = message(7, point, varint(2, 2), varint(3, 1))
+		}
+		metrics = append(metrics, message(2, stringField(1, "log_sentinel_collector_"+sample.Name), data)...)
+	}
+	if len(metrics) == 0 {
+		return nil
+	}
+	resourceAttributes := []otlp.Attribute{
+		otlp.String("service.name", "log-sentinel-collector"),
+		otlp.String("service.version", version),
+	}
+	return message(1, message(1, resource(otlp.Resource{Attributes: resourceAttributes})), message(2, metrics))
 }

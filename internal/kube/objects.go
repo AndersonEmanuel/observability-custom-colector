@@ -48,6 +48,10 @@ type Pod struct {
 type Container struct {
 	Name      string `json:"name"`
 	Resources struct {
+		Requests struct {
+			Memory string `json:"memory"`
+			CPU    string `json:"cpu"`
+		} `json:"requests"`
 		Limits struct {
 			Memory string `json:"memory"`
 			CPU    string `json:"cpu"`

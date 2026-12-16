@@ -22,6 +22,7 @@ import (
 	"andersonemanuel/log-sentinel-collector/internal/kube"
 	"andersonemanuel/log-sentinel-collector/internal/logship"
 	"andersonemanuel/log-sentinel-collector/internal/otlp"
+	"andersonemanuel/log-sentinel-collector/internal/selfmetrics"
 	"andersonemanuel/log-sentinel-collector/internal/telemetry"
 	"andersonemanuel/log-sentinel-collector/internal/traces"
 )
@@ -69,6 +70,10 @@ func run(parentContext context.Context, log *slog.Logger) error {
 	}
 	defer transport.Close()
 	var exporter *export.Exporter
+	var selfMetrics *selfmetrics.Registry
+	if settings.SelfMetricsEnabled {
+		selfMetrics = selfmetrics.New(version)
+	}
 	if settings.Export != nil {
 		exporter, err = export.New(*settings.Export, log)
 		if err != nil {
@@ -77,6 +82,9 @@ func run(parentContext context.Context, log *slog.Logger) error {
 		if settings.Export.AllowExternal {
 			log.Warn("collector export sends data outside the environment")
 		}
+		if selfMetrics != nil {
+			exporter.SetSelfMetrics(selfMetrics)
+		}
 		defer exporter.Close()
 	}
 	if settings.REST != nil && strings.HasPrefix(settings.REST.URL, "http://") {
@@ -84,7 +92,8 @@ func run(parentContext context.Context, log *slog.Logger) error {
 	}
 	pods := &inventory.Inventory{}
 	healthState := health.NewState()
-	background, err := newSignals(settings, reader, pods, log, exporter, healthState)
+	healthState.SetMetrics(selfMetrics)
+	background, err := newSignals(settings, reader, pods, log, exporter, healthState, selfMetrics)
 	if err != nil {
 		return err
 	}
@@ -124,6 +133,7 @@ func run(parentContext context.Context, log *slog.Logger) error {
 	)
 	loop.AllowMetrics(settings.MetricsEnabled)
 	loop.SetCycleCompleted(healthState.MarkCycle)
+	loop.SetSelfMetrics(selfMetrics)
 	if exporter != nil {
 		loop.SetExporter(exporter)
 	}
@@ -157,7 +167,7 @@ func run(parentContext context.Context, log *slog.Logger) error {
 // newSignals prepares the optional logs and traces. They share the pods of the main loop.
 func newSignals(
 	settings config.Settings, reader *kube.Client, pods *inventory.Inventory, log *slog.Logger, exporter *export.Exporter,
-	healthState *health.State,
+	healthState *health.State, selfMetrics *selfmetrics.Registry,
 ) ([]func(context.Context) error, error) {
 	if settings.OTLP == nil && settings.Logs == nil && settings.Traces == nil {
 		return nil, nil
@@ -174,6 +184,7 @@ func newSignals(
 		}
 		shipper := logship.New(settings.Cluster, settings.Logs.Namespaces, settings.Logs.MaxCycleBytes,
 			pods, reader, transport, log)
+		shipper.SetSelfMetrics(selfMetrics)
 		if exporter != nil {
 			shipper.SetExporter(exporter)
 		}
@@ -196,6 +207,7 @@ func newSignals(
 		if exporter != nil {
 			server.SetExporter(exporter)
 		}
+		server.SetSelfMetrics(selfMetrics)
 		work = append(work, func(cycleContext context.Context) error {
 			healthState.SetTraceServing(true)
 			defer healthState.SetTraceServing(false)

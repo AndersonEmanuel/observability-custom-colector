@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"andersonemanuel/log-sentinel-collector/internal/selfmetrics"
 )
 
 func TestHealthResponsesChangeWithLocalState(t *testing.T) {
@@ -64,6 +66,18 @@ func TestSecurityHealthMethodsAndBodies(t *testing.T) {
 	server.ServeHTTP(answer, request)
 	if answer.Code != http.StatusOK || answer.Body.Len() != 0 {
 		t.Errorf("HEAD: got %d body length %d", answer.Code, answer.Body.Len())
+	}
+}
+
+func TestMetricsEndpointUsesPrometheusText(t *testing.T) {
+	state := NewState()
+	state.SetMetrics(selfmetrics.New("test"))
+	state.metrics.Add("cycles_total", 2, selfmetrics.Label{Name: "result", Value: "success"})
+	server := &Server{state: state, interval: time.Minute}
+	answer := httptest.NewRecorder()
+	server.ServeHTTP(answer, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	if answer.Code != http.StatusOK || !strings.Contains(answer.Body.String(), "log_sentinel_collector_cycles_total") {
+		t.Fatalf("got %d %q", answer.Code, answer.Body.String())
 	}
 }
 

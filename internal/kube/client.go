@@ -65,11 +65,22 @@ type Snapshot struct {
 	// MetricsIn holds the namespaces metrics-server answered for. Elsewhere usage is unknown,
 	// which is not the same as zero.
 	MetricsIn map[string]bool
+	Workloads []Workload
 	// Forbidden are the configured namespaces left out because the ServiceAccount may not list
 	// their pods or the owners of those pods.
 	Forbidden []string
 	// Skipped counts the objects left out: malformed, or past the item cap.
 	Skipped int
+}
+
+type workloadMetricObject struct {
+	Metadata Metadata `json:"metadata"`
+	Spec     struct {
+		Replicas *int64 `json:"replicas"`
+	} `json:"spec"`
+	Status struct {
+		AvailableReplicas int64 `json:"availableReplicas"`
+	} `json:"status"`
 }
 
 // NewClient checks that the service-account files are usable.
@@ -154,13 +165,36 @@ func (client *Client) Read(cycleContext context.Context) (Snapshot, error) {
 			return Snapshot{}, err
 		}
 	}
+	workloads := make([]Workload, 0)
+	for _, kind := range []string{"deployments", "statefulsets"} {
+		items, _, readError := list(cycleContext, client, "/apis/apps/v1", kind, readable,
+			func(workload *workloadMetricObject) *Metadata { return &workload.Metadata })
+		if readError != nil {
+			return Snapshot{}, readError
+		}
+		for _, item := range items {
+			desired := int64(1)
+			if item.Spec.Replicas != nil {
+				desired = *item.Spec.Replicas
+			}
+			workloads = append(workloads, Workload{ResourceMeta: ResourceMeta{Name: item.Metadata.Name, Namespace: item.Metadata.Namespace}, Kind: kind,
+				Spec: struct {
+					Replicas *int64 `json:"replicas"`
+				}{Replicas: &desired}, Status: struct {
+					AvailableReplicas      int64            `json:"availableReplicas"`
+					NumberAvailable        int64            `json:"numberAvailable"`
+					DesiredNumberScheduled int64            `json:"desiredNumberScheduled"`
+					Conditions             []StateCondition `json:"conditions"`
+				}{AvailableReplicas: item.Status.AvailableReplicas}})
+		}
+	}
 	events, _, err := list(cycleContext, client, "/api/v1", "events", readable,
 		func(event *Event) *Metadata { return &event.Metadata })
 	if err != nil {
 		return Snapshot{}, err
 	}
 	return Snapshot{
-		Pods: pods, Owners: owners, Events: events, Usage: usage, MetricsIn: metricsIn,
+		Pods: pods, Owners: owners, Events: events, Usage: usage, MetricsIn: metricsIn, Workloads: workloads,
 		Forbidden: denied, Skipped: client.skipped,
 	}, nil
 }

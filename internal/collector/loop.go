@@ -12,6 +12,7 @@ import (
 	"andersonemanuel/log-sentinel-collector/internal/export"
 	"andersonemanuel/log-sentinel-collector/internal/inventory"
 	"andersonemanuel/log-sentinel-collector/internal/kube"
+	"andersonemanuel/log-sentinel-collector/internal/selfmetrics"
 	"andersonemanuel/log-sentinel-collector/internal/telemetry"
 )
 
@@ -39,12 +40,16 @@ type Loop struct {
 	standalone     bool
 	metricsEnabled bool
 	cycleCompleted func(succeeded bool)
+	selfMetrics    *selfmetrics.Registry
 }
 
 // SetExporter adds the optional destination after samples have been cleaned.
 func (loop *Loop) SetExporter(exporter export.Sink) {
 	loop.exporter = exporter
 }
+
+// SetSelfMetrics connects the loop to the local metrics registry.
+func (loop *Loop) SetSelfMetrics(registry *selfmetrics.Registry) { loop.selfMetrics = registry }
 
 // NewLoop remembers at most maxSeenEvents forwarded events, and shares the pods of each cycle in pods.
 // resources is nil when they are not collected.
@@ -87,7 +92,16 @@ func (loop *Loop) Run(cycleContext context.Context, interval time.Duration) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for cycleContext.Err() == nil {
+		started := time.Now()
 		report, err := loop.Cycle(cycleContext)
+		if loop.selfMetrics != nil {
+			loop.selfMetrics.Set("cycle_duration_seconds", time.Since(started).Seconds())
+			result := "success"
+			if err != nil {
+				result = "failure"
+			}
+			loop.selfMetrics.Add("cycles_total", 1, selfmetrics.Label{Name: "result", Value: result})
+		}
 		switch {
 		case cycleContext.Err() != nil:
 			return
@@ -130,7 +144,21 @@ func (loop *Loop) Cycle(cycleContext context.Context) (Report, error) {
 		samples = nil
 	}
 	if loop.exporter != nil && loop.metricsEnabled {
-		loop.exporter.OfferMetrics(samples)
+		workloads := make([]telemetry.WorkloadMetric, 0, len(state.Workloads))
+		for _, workload := range state.Workloads {
+			desired, available := workload.Replicas()
+			workloads = append(workloads, telemetry.WorkloadMetric{
+				Namespace: workload.Namespace, Name: workload.Name, Cluster: loop.cluster,
+				ServiceName: workload.Name, Kind: workload.Kind, Desired: desired, Available: available,
+			})
+		}
+		if metricBatchSink, ok := loop.exporter.(interface {
+			OfferMetricsAndWorkloads([]telemetry.MetricSample, []telemetry.WorkloadMetric)
+		}); ok {
+			metricBatchSink.OfferMetricsAndWorkloads(samples, workloads)
+		} else {
+			loop.exporter.OfferMetrics(samples)
+		}
 	}
 	if loop.standalone {
 		return Report{Pods: len(state.Pods), Skipped: skipped + state.Skipped,
@@ -204,8 +232,15 @@ func (loop *Loop) flush(cycleContext context.Context) (int, error) {
 			return delivered, nil
 		case delivery.Rejected: // refused for good: go on with the rest
 			loop.log.Warn("telemetry batch rejected", "reason", reason)
+			if loop.selfMetrics != nil {
+				loop.selfMetrics.Add("items_dropped_total", 1, selfmetrics.Label{Name: "signal", Value: "resources"}, selfmetrics.Label{Name: "destination", Value: "central"}, selfmetrics.Label{Name: "reason", Value: "rejected"})
+			}
 		case delivery.Delivered:
 			delivered++
+			if loop.selfMetrics != nil {
+				loop.selfMetrics.Add("items_sent_total", 1, selfmetrics.Label{Name: "signal", Value: "resources"}, selfmetrics.Label{Name: "destination", Value: "central"})
+				loop.selfMetrics.SetTimestamp("last_success_timestamp_seconds", time.Now(), selfmetrics.Label{Name: "signal", Value: "resources"}, selfmetrics.Label{Name: "destination", Value: "central"})
+			}
 		}
 		loop.buffer.Pop()
 	}

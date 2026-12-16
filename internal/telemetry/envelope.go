@@ -59,11 +59,21 @@ type MetricSample struct {
 	MemoryLimitBytes      *int64      `json:"memory_limit_bytes"`
 	CPUMillicores         float64     `json:"cpu_millicores"`
 	CPULimitMillicores    *float64    `json:"cpu_limit_millicores"`
+	MemoryRequestBytes    *int64      `json:"-"`
+	CPURequestMillicores  *float64    `json:"-"`
+	Phase                 string      `json:"-"`
 	Restarts              int64       `json:"restarts"`
 	LastTerminationReason *string     `json:"last_termination_reason"`
 	// Node and Image are text from the cluster, only for the export: clean them before use.
 	Node  string `json:"-"`
 	Image string `json:"-"`
+}
+
+// WorkloadMetric is a workload replica snapshot for the optional OTLP metrics destination.
+type WorkloadMetric struct {
+	Namespace, Name, Cluster, ServiceName string
+	Kind                                  string
+	Desired, Available                    int64
 }
 
 // PodStatus is one pod's phase and readiness.

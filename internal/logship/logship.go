@@ -18,6 +18,7 @@ import (
 	"andersonemanuel/log-sentinel-collector/internal/inventory"
 	"andersonemanuel/log-sentinel-collector/internal/kube"
 	"andersonemanuel/log-sentinel-collector/internal/otlp"
+	"andersonemanuel/log-sentinel-collector/internal/selfmetrics"
 )
 
 const (
@@ -43,22 +44,28 @@ type position struct {
 
 // Shipper sends the logs of a cluster. It is not safe for concurrent use.
 type Shipper struct {
-	cluster    string
-	namespaces []string
-	maxBytes   int
-	pods       *inventory.Inventory
-	source     Source
-	transport  delivery.Transport
-	exporter   export.Sink
-	log        *slog.Logger
-	now        func() time.Time
-	started    time.Time
-	positions  map[key]position
-	next       int // where the next cycle starts, so that a small budget reaches everyone
+	cluster     string
+	namespaces  []string
+	maxBytes    int
+	pods        *inventory.Inventory
+	source      Source
+	transport   delivery.Transport
+	exporter    export.Sink
+	selfMetrics *selfmetrics.Registry
+	log         *slog.Logger
+	now         func() time.Time
+	started     time.Time
+	positions   map[key]position
+	next        int // where the next cycle starts, so that a small budget reaches everyone
 }
 
 // SetExporter adds the optional destination without changing central delivery.
 func (shipper *Shipper) SetExporter(exporter export.Sink) { shipper.exporter = exporter }
+
+// SetSelfMetrics connects log counters to the local registry.
+func (shipper *Shipper) SetSelfMetrics(registry *selfmetrics.Registry) {
+	shipper.selfMetrics = registry
+}
 
 // New reads at most maxCycleBytes of log in each cycle.
 func New(
@@ -287,6 +294,9 @@ func (shipper *Shipper) flush(cycleContext context.Context, pending *batch) bool
 		case delivery.Delivered:
 			if shipper.exporter != nil {
 				shipper.exporter.OfferLogs(pending.request)
+			}
+			if shipper.selfMetrics != nil {
+				shipper.selfMetrics.Add("log_lines_total", uint64(pending.records), selfmetrics.Label{Name: "result", Value: "sent"})
 			}
 		}
 	}

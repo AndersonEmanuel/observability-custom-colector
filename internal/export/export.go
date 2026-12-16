@@ -10,6 +10,7 @@ import (
 
 	"andersonemanuel/log-sentinel-collector/internal/config"
 	"andersonemanuel/log-sentinel-collector/internal/otlp"
+	"andersonemanuel/log-sentinel-collector/internal/selfmetrics"
 	"andersonemanuel/log-sentinel-collector/internal/telemetry"
 )
 
@@ -20,6 +21,19 @@ type Sink interface {
 	OfferLogs(otlp.LogsRequest)
 	OfferTraces(otlp.TracesRequest)
 	OfferMetrics([]telemetry.MetricSample)
+}
+
+// WorkloadSink is implemented by exporters that support the optional workload metric families.
+type WorkloadSink interface {
+	OfferWorkloads([]telemetry.WorkloadMetric)
+}
+
+type metricBatchSink interface {
+	OfferMetricsAndWorkloads([]telemetry.MetricSample, []telemetry.WorkloadMetric)
+}
+
+type selfMetricsSink interface {
+	OfferSelfMetrics([]selfmetrics.Sample)
 }
 
 type item struct {
@@ -45,8 +59,14 @@ type Exporter struct {
 	closing          bool
 	wg               sync.WaitGroup
 	closeOnce        sync.Once
+	selfMetrics      *selfmetrics.Registry
 	notify           [3]chan struct{}
 	cpu              cpuCounter
+}
+
+// SetSelfMetrics connects the exporter to the collector's local registry.
+func (exporter *Exporter) SetSelfMetrics(registry *selfmetrics.Registry) {
+	exporter.selfMetrics = registry
 }
 
 // New validates credentials and starts workers for configured signals.
@@ -122,7 +142,47 @@ func (exporter *Exporter) OfferMetrics(value []telemetry.MetricSample) {
 	// Counted here and not when the request is encoded: a dropped request loses no CPU time.
 	cpu := exporter.cpu.update(value)
 	exporter.mu.Unlock()
-	exporter.offer(2, func() []byte { return encodeMetrics(value, cpu) }, len(value))
+	exporter.offer(2, func() []byte {
+		body := encodeMetrics(value, cpu)
+		if exporter.selfMetrics != nil {
+			body = append(body, encodeSelfMetrics(exporter.selfMetrics.Samples())...)
+		}
+		return body
+	}, len(value))
+}
+
+// OfferMetricsAndWorkloads queues all metric families in one bounded OTLP request.
+func (exporter *Exporter) OfferMetricsAndWorkloads(samples []telemetry.MetricSample, workloads []telemetry.WorkloadMetric) {
+	exporter.mu.Lock()
+	if exporter.urls[2] == "" {
+		exporter.mu.Unlock()
+		return
+	}
+	cpu := exporter.cpu.update(samples)
+	exporter.mu.Unlock()
+	exporter.offer(2, func() []byte {
+		body := append(encodeMetrics(samples, cpu), encodeWorkloads(workloads)...)
+		if exporter.selfMetrics != nil {
+			body = append(body, encodeSelfMetrics(exporter.selfMetrics.Samples())...)
+		}
+		return body
+	}, len(samples)+len(workloads)*4)
+}
+
+// OfferWorkloads queues workload replica metrics for the metrics destination.
+func (exporter *Exporter) OfferWorkloads(value []telemetry.WorkloadMetric) {
+	if len(value) == 0 {
+		return
+	}
+	exporter.offer(2, func() []byte { return encodeWorkloads(value) }, len(value)*4)
+}
+
+// OfferSelfMetrics queues the local registry snapshot as OTLP metrics.
+func (exporter *Exporter) OfferSelfMetrics(value []selfmetrics.Sample) {
+	if len(value) == 0 {
+		return
+	}
+	exporter.offer(2, func() []byte { return encodeSelfMetrics(value) }, len(value))
 }
 
 func (exporter *Exporter) offer(signal int, encode func() []byte, count int) {
@@ -133,6 +193,9 @@ func (exporter *Exporter) offer(signal int, encode func() []byte, count int) {
 	}
 	if exporter.closing {
 		exporter.queues[signal].dropped += count
+		if exporter.selfMetrics != nil {
+			exporter.selfMetrics.Add("items_dropped_total", uint64(count), selfmetrics.Label{Name: "signal", Value: signalName(signal)}, selfmetrics.Label{Name: "destination", Value: "export"}, selfmetrics.Label{Name: "reason", Value: "closed"})
+		}
 		exporter.mu.Unlock()
 		exporter.log.Warn("collector export dropped", "signal", signalName(signal), "reason", "closed")
 		return
@@ -146,6 +209,9 @@ func (exporter *Exporter) offer(signal int, encode func() []byte, count int) {
 	defer exporter.mu.Unlock()
 	if exporter.closing {
 		exporter.queues[signal].dropped += count
+		if exporter.selfMetrics != nil {
+			exporter.selfMetrics.Add("items_dropped_total", uint64(count), selfmetrics.Label{Name: "signal", Value: signalName(signal)}, selfmetrics.Label{Name: "destination", Value: "export"}, selfmetrics.Label{Name: "reason", Value: "closed"})
+		}
 		exporter.queues[signal].reason = "closed"
 		exporter.log.Warn("collector export dropped", "signal", signalName(signal), "reason", "closed")
 		return
@@ -225,9 +291,18 @@ func (exporter *Exporter) deliverOne(requestContext context.Context, signal int)
 	exporter.inflight -= len(current.body)
 	if ok {
 		exporter.queues[signal].sent += current.count
+		if exporter.selfMetrics != nil {
+			exporter.selfMetrics.Add("items_sent_total", uint64(current.count), selfmetrics.Label{Name: "signal", Value: signalName(signal)}, selfmetrics.Label{Name: "destination", Value: "export"})
+			exporter.selfMetrics.Add("export_requests_total", 1, selfmetrics.Label{Name: "signal", Value: signalName(signal)}, selfmetrics.Label{Name: "destination", Value: "export"}, selfmetrics.Label{Name: "result", Value: "success"})
+			exporter.selfMetrics.SetTimestamp("last_success_timestamp_seconds", time.Now(), selfmetrics.Label{Name: "signal", Value: signalName(signal)}, selfmetrics.Label{Name: "destination", Value: "export"})
+		}
 	} else {
 		exporter.queues[signal].dropped += current.count
 		exporter.queues[signal].reason = reason
+		if exporter.selfMetrics != nil {
+			exporter.selfMetrics.Add("items_dropped_total", uint64(current.count), selfmetrics.Label{Name: "signal", Value: signalName(signal)}, selfmetrics.Label{Name: "destination", Value: "export"}, selfmetrics.Label{Name: "reason", Value: "request_failed"})
+			exporter.selfMetrics.Add("export_requests_total", 1, selfmetrics.Label{Name: "signal", Value: signalName(signal)}, selfmetrics.Label{Name: "destination", Value: "export"}, selfmetrics.Label{Name: "result", Value: "failure"})
+		}
 	}
 	exporter.mu.Unlock()
 	return true

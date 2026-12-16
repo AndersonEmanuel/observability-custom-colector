@@ -25,6 +25,7 @@ import (
 	"andersonemanuel/log-sentinel-collector/internal/export"
 	"andersonemanuel/log-sentinel-collector/internal/inventory"
 	"andersonemanuel/log-sentinel-collector/internal/otlp"
+	"andersonemanuel/log-sentinel-collector/internal/selfmetrics"
 )
 
 const (
@@ -38,16 +39,17 @@ const (
 
 // Server is the trace receiver. It keeps no spans: a request is answered after the central instance.
 type Server struct {
-	cluster    string
-	namespaces []string
-	pods       *inventory.Inventory
-	transport  delivery.Transport
-	exporter   export.Sink
-	log        *slog.Logger
-	listener   net.Listener
-	slots      chan struct{}
-	open       atomic.Int64
-	serving    atomic.Bool
+	cluster     string
+	namespaces  []string
+	pods        *inventory.Inventory
+	transport   delivery.Transport
+	exporter    export.Sink
+	log         *slog.Logger
+	listener    net.Listener
+	slots       chan struct{}
+	open        atomic.Int64
+	serving     atomic.Bool
+	selfMetrics *selfmetrics.Registry
 
 	forwarded, invalid, unknown, notAllowed, malformed, postponed atomic.Int64
 }
@@ -57,6 +59,9 @@ type Server struct {
 func (server *Server) SetExporter(exporter export.Sink) {
 	server.exporter = exporter
 }
+
+// SetSelfMetrics connects receiver counters to the local registry.
+func (server *Server) SetSelfMetrics(registry *selfmetrics.Registry) { server.selfMetrics = registry }
 
 // Listen opens the port. Run serves it.
 func Listen(
@@ -173,6 +178,10 @@ func (server *Server) ServeHTTP(writer http.ResponseWriter, request *http.Reques
 		return
 	}
 	server.invalid.Add(int64(spans.invalid))
+	if server.selfMetrics != nil {
+		server.selfMetrics.Add("trace_spans_received_total", uint64(spans.spans), selfmetrics.Label{Name: "result", Value: "received"})
+		server.selfMetrics.Add("trace_spans_received_total", uint64(spans.invalid), selfmetrics.Label{Name: "result", Value: "invalid"})
+	}
 	if spans.spans > 0 && !server.forward(request.Context(), writer, pod, spans) {
 		return
 	}

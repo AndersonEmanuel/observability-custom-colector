@@ -324,6 +324,11 @@ trace may arrive twice when the application retries because Log Sentinel did not
 
 ## Settings
 
+`/metrics` on the health port serves Prometheus text format 0.0.4 when
+`COLLECTOR_SELF_METRICS_ENABLED=true`. Its labels are fixed words only. The metrics signal also
+exports resource requests, pod phases, last termination reasons, and Deployment and StatefulSet
+replica families.
+
 Names follow one pattern, `COLLECTOR_<GROUP>_<PROPERTY>`, like the environment variables of Spring
 Boot. The property is how the same setting is written there. There is no configuration file.
 
@@ -351,6 +356,7 @@ Boot. The property is how the same setting is written there. There is no configu
 | `COLLECTOR_METRICS_EXPORT_URL` | `metrics.export-url` | none | HTTP or HTTPS URL | OTLP/HTTP metrics endpoint. |
 | `COLLECTOR_METRICS_INTERVAL` | `metrics.interval` | `60s` | `15s` to `5m` | Time between collection cycles. |
 | `COLLECTOR_METRICS_MAX_OBJECTS` | `metrics.max-objects` | `10000` | `1` to `100000` | Object, event ID and resource limit. |
+| `COLLECTOR_SELF_METRICS_ENABLED` | `self.metrics.enabled` | `true` | `true`, `false` | Expose fixed-word collector metrics and include them in metrics export. |
 
 ### Logs
 

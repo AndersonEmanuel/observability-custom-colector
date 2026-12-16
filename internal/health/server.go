@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"sync/atomic"
 	"time"
+
+	"andersonemanuel/log-sentinel-collector/internal/selfmetrics"
 )
 
 const (
@@ -22,10 +24,14 @@ type State struct {
 	first   atomic.Bool
 	last    atomic.Int64
 	traces  atomic.Bool
+	metrics *selfmetrics.Registry
 }
 
 // NewState creates health state whose initial liveness window starts now.
 func NewState() *State { return &State{started: time.Now()} }
+
+// SetMetrics enables the fixed-word Prometheus endpoint.
+func (state *State) SetMetrics(registry *selfmetrics.Registry) { state.metrics = registry }
 
 // MarkCycle records a finished collection cycle. Every finished cycle keeps the process live, even a
 // failed one: restarting does not fix an unreachable Kubernetes API. Only a successful cycle makes it
@@ -101,6 +107,20 @@ func (server *Server) ServeHTTP(writer http.ResponseWriter, request *http.Reques
 		healthy = server.state.live(server.interval)
 	case "/readyz":
 		healthy = server.state.ready(server.tracesEnabled)
+	case "/metrics":
+		if server.state.metrics == nil {
+			writer.WriteHeader(http.StatusNotFound)
+			return
+		}
+		if request.Method == http.MethodHead {
+			writer.WriteHeader(http.StatusOK)
+			return
+		}
+		writer.Header().Set("Content-Type", "text/plain; version=0.0.4")
+		if err := server.state.metrics.Render(writer); err != nil {
+			return
+		}
+		return
 	default:
 		writer.WriteHeader(http.StatusNotFound)
 		return

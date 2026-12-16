@@ -406,6 +406,9 @@ func TestRunStandaloneEndToEnd(t *testing.T) {
 		}
 		for _, resource := range attributes {
 			for _, key := range []string{"service.name", "service.namespace", "log_sentinel.workload", "k8s.deployment.name"} {
+				if resource["service.name"] == "log-sentinel-collector" {
+					break
+				}
 				want := "my-app-dpl-2"
 				if key == "service.namespace" {
 					want = "shop"
@@ -421,6 +424,9 @@ func TestRunStandaloneEndToEnd(t *testing.T) {
 		t.Fatalf("metrics points: %v", err)
 	}
 	for _, point := range points {
+		if point["workload_type"] == "" {
+			continue
+		}
 		if point["workload_type"] != "deployment" {
 			t.Fatalf("metric workload_type=%q", point["workload_type"])
 		}
