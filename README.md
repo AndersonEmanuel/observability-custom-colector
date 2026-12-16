@@ -114,6 +114,12 @@ Supported kinds are `persistentvolumeclaims`, `ingresses`, `routes`, `services`,
 | `COLLECTOR_EXPORT_AUTHORIZATION_FILE` | `export.authorization-file` | none | File path | Complete `Authorization` value. |
 | `COLLECTOR_EXPORT_CA_FILE` | `export.ca-file` | none | File path | Additional private CA bundle. |
 | `COLLECTOR_EXPORT_TENANT` | `export.tenant` | none | At most 256 printable ASCII characters | Mimir `X-Scope-OrgID` value. |
+| `COLLECTOR_LOGS_EXPORT_AUTHORIZATION_FILE` | `logs.export.authorization-file` | shared value | File path | Logs-only `Authorization` value; overrides the shared file. |
+| `COLLECTOR_TRACES_EXPORT_AUTHORIZATION_FILE` | `traces.export.authorization-file` | shared value | File path | Traces-only `Authorization` value; overrides the shared file. |
+| `COLLECTOR_METRICS_EXPORT_AUTHORIZATION_FILE` | `metrics.export.authorization-file` | shared value | File path | Metrics-only `Authorization` value; overrides the shared file. |
+| `COLLECTOR_LOGS_EXPORT_TENANT` | `logs.export.tenant` | shared value | At most 256 printable ASCII characters | Logs-only Mimir tenant; overrides the shared value. |
+| `COLLECTOR_TRACES_EXPORT_TENANT` | `traces.export.tenant` | shared value | At most 256 printable ASCII characters | Traces-only Mimir tenant; overrides the shared value. |
+| `COLLECTOR_METRICS_EXPORT_TENANT` | `metrics.export.tenant` | shared value | At most 256 printable ASCII characters | Metrics-only Mimir tenant; overrides the shared value. |
 | `COLLECTOR_EXPORT_ALLOW_EXTERNAL` | `export.allow-external` | `false` | `true`, `false` | Allow public destinations, only with HTTPS. |
 
 ### Central instance (REST)
@@ -226,12 +232,18 @@ COLLECTOR_LOGS_EXPORT_URL=https://otlp-gateway.example.internal/otlp/v1/logs
 COLLECTOR_TRACES_ENABLED=true
 COLLECTOR_TRACES_EXPORT_URL=https://otlp-gateway.example.internal/otlp/v1/traces
 COLLECTOR_METRICS_EXPORT_URL=https://otlp-gateway.example.internal/otlp/v1/metrics
-COLLECTOR_EXPORT_AUTHORIZATION_FILE=/var/run/secrets/grafana-cloud/authorization
+COLLECTOR_LOGS_EXPORT_AUTHORIZATION_FILE=/var/run/secrets/grafana-cloud/logs-authorization
+COLLECTOR_TRACES_EXPORT_AUTHORIZATION_FILE=/var/run/secrets/grafana-cloud/traces-authorization
+COLLECTOR_METRICS_EXPORT_AUTHORIZATION_FILE=/var/run/secrets/grafana-cloud/metrics-authorization
+COLLECTOR_LOGS_EXPORT_TENANT=logs-tenant
+COLLECTOR_TRACES_EXPORT_TENANT=traces-tenant
+COLLECTOR_METRICS_EXPORT_TENANT=metrics-tenant
 COLLECTOR_EXPORT_ALLOW_EXTERNAL=true
 ```
 
-Needs namespace read permissions and a Secret for the Authorization file. Use the provider's
-real gateway host and keep the destination HTTPS.
+Needs namespace read permissions and one Secret file per signal. Use the provider's real gateway
+host and keep the destination HTTPS. If all signals share credentials, the shared authorization
+file and tenant settings remain available.
 
 ### Central instance by REST
 

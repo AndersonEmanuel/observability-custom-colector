@@ -48,20 +48,21 @@ type queue struct {
 
 // Exporter owns one independent worker queue per configured signal.
 type Exporter struct {
-	mu               sync.Mutex
-	queues           [3]queue
-	inflight         int
-	urls             [3]string
-	authPath, tenant string
-	client           *client
-	log              *slog.Logger
-	cancel           context.CancelFunc
-	closing          bool
-	wg               sync.WaitGroup
-	closeOnce        sync.Once
-	selfMetrics      *selfmetrics.Registry
-	notify           [3]chan struct{}
-	cpu              cpuCounter
+	mu                 sync.Mutex
+	queues             [3]queue
+	inflight           int
+	urls               [3]string
+	authorizationPaths [3]string
+	tenants            [3]string
+	client             *client
+	log                *slog.Logger
+	cancel             context.CancelFunc
+	closing            bool
+	wg                 sync.WaitGroup
+	closeOnce          sync.Once
+	selfMetrics        *selfmetrics.Registry
+	notify             [3]chan struct{}
+	cpu                cpuCounter
 }
 
 // SetSelfMetrics connects the exporter to the collector's local registry.
@@ -74,9 +75,16 @@ func New(settings config.Export, log *slog.Logger) (*Exporter, error) {
 	if log == nil {
 		log = slog.Default()
 	}
-	if settings.AuthPath != "" {
-		if _, err := config.ReadSecret(settings.AuthPath); err != nil {
-			return nil, fmt.Errorf("COLLECTOR_EXPORT_AUTHORIZATION_FILE: %w", err)
+	for _, credential := range []struct{ name, path string }{
+		{"COLLECTOR_EXPORT_AUTHORIZATION_FILE", settings.AuthPath},
+		{"COLLECTOR_LOGS_EXPORT_AUTHORIZATION_FILE", settings.LogsAuthorizationPath},
+		{"COLLECTOR_TRACES_EXPORT_AUTHORIZATION_FILE", settings.TracesAuthorizationPath},
+		{"COLLECTOR_METRICS_EXPORT_AUTHORIZATION_FILE", settings.MetricsAuthorizationPath},
+	} {
+		if credential.path != "" {
+			if _, err := config.ReadSecret(credential.path); err != nil {
+				return nil, fmt.Errorf("%s: %w", credential.name, err)
+			}
 		}
 	}
 	httpClient, err := newClient(settings)
@@ -84,7 +92,17 @@ func New(settings config.Export, log *slog.Logger) (*Exporter, error) {
 		return nil, err
 	}
 	shutdownContext, cancel := context.WithCancel(context.Background())
-	exporter := &Exporter{urls: [3]string{settings.LogsURL, settings.TracesURL, settings.MetricsURL}, authPath: settings.AuthPath, tenant: settings.Tenant, client: httpClient, log: log, cancel: cancel}
+	authorizationPaths := [3]string{settings.LogsAuthorizationPath, settings.TracesAuthorizationPath, settings.MetricsAuthorizationPath}
+	tenantValues := [3]string{settings.LogsTenant, settings.TracesTenant, settings.MetricsTenant}
+	for signal := range authorizationPaths {
+		if authorizationPaths[signal] == "" {
+			authorizationPaths[signal] = settings.AuthPath
+		}
+		if tenantValues[signal] == "" {
+			tenantValues[signal] = settings.Tenant
+		}
+	}
+	exporter := &Exporter{urls: [3]string{settings.LogsURL, settings.TracesURL, settings.MetricsURL}, authorizationPaths: authorizationPaths, tenants: tenantValues, client: httpClient, log: log, cancel: cancel}
 	for signal, endpoint := range exporter.urls {
 		if endpoint == "" {
 			continue
@@ -286,7 +304,8 @@ func (exporter *Exporter) deliverOne(requestContext context.Context, signal int)
 	exporter.queues[signal].bytes -= len(current.body)
 	exporter.inflight += len(current.body)
 	exporter.mu.Unlock()
-	ok, reason := exporter.client.send(requestContext, exporter.urls[signal], exporter.authPath, exporter.tenant, current.body)
+	authorizationPath, tenant := exporter.credentials(signal)
+	ok, reason := exporter.client.send(requestContext, exporter.urls[signal], authorizationPath, tenant, current.body)
 	exporter.mu.Lock()
 	exporter.inflight -= len(current.body)
 	if ok {
@@ -306,6 +325,10 @@ func (exporter *Exporter) deliverOne(requestContext context.Context, signal int)
 	}
 	exporter.mu.Unlock()
 	return true
+}
+
+func (exporter *Exporter) credentials(signal int) (string, string) {
+	return exporter.authorizationPaths[signal], exporter.tenants[signal]
 }
 
 func (exporter *Exporter) dropAll(signal int, reason string) {

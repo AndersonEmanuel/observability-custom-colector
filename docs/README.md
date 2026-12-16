@@ -280,8 +280,10 @@ connections. A busy collector answers 503 with `Retry-After`.
 ## Optional OTLP destinations
 
 The collector can also send cleaned data as OTLP/HTTP protobuf. Set one URL per signal. The
-authorization file is optional; when present it contains the complete `Authorization` value. This
-path is best effort and never delays Log Sentinel.
+authorization file is optional; when present it contains the complete `Authorization` value. The
+shared authorization and tenant settings apply to every signal unless that signal has its own
+setting. A signal-specific setting requires that signal's export URL and is useful when Grafana
+Cloud uses one credential file per signal. This path is best effort and never delays Log Sentinel.
 
 ```text
 Loki:          COLLECTOR_LOGS_EXPORT_URL=https://loki:3100/otlp/v1/logs
@@ -461,6 +463,12 @@ unreachable Kubernetes API, does not restart the pod, because a restart would no
 | `COLLECTOR_EXPORT_AUTHORIZATION_FILE` | `export.authorization-file` | none | File path | Complete `Authorization` value. |
 | `COLLECTOR_EXPORT_CA_FILE` | `export.ca-file` | none | File path | Additional private CA bundle. |
 | `COLLECTOR_EXPORT_TENANT` | `export.tenant` | none | At most 256 printable ASCII characters | Mimir `X-Scope-OrgID` value. |
+| `COLLECTOR_LOGS_EXPORT_AUTHORIZATION_FILE` | `logs.export.authorization-file` | shared value | File path | Logs-only `Authorization` value; overrides the shared file. |
+| `COLLECTOR_TRACES_EXPORT_AUTHORIZATION_FILE` | `traces.export.authorization-file` | shared value | File path | Traces-only `Authorization` value; overrides the shared file. |
+| `COLLECTOR_METRICS_EXPORT_AUTHORIZATION_FILE` | `metrics.export.authorization-file` | shared value | File path | Metrics-only `Authorization` value; overrides the shared file. |
+| `COLLECTOR_LOGS_EXPORT_TENANT` | `logs.export.tenant` | shared value | At most 256 printable ASCII characters | Logs-only Mimir tenant; overrides the shared value. |
+| `COLLECTOR_TRACES_EXPORT_TENANT` | `traces.export.tenant` | shared value | At most 256 printable ASCII characters | Traces-only Mimir tenant; overrides the shared value. |
+| `COLLECTOR_METRICS_EXPORT_TENANT` | `metrics.export.tenant` | shared value | At most 256 printable ASCII characters | Metrics-only Mimir tenant; overrides the shared value. |
 | `COLLECTOR_EXPORT_ALLOW_EXTERNAL` | `export.allow-external` | `false` | `true`, `false` | Allow public destinations, only with HTTPS. |
 
 ### Central instance (REST)

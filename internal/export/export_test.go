@@ -657,6 +657,45 @@ func TestExportWithoutAuthenticationOmitsHeaders(t *testing.T) {
 	t.Run("tenant only", func(t *testing.T) { check(t, config.Export{Tenant: "shop"}, false, true) })
 }
 
+func TestExportUsesPerSignalCredentials(t *testing.T) {
+	logsPath := filepath.Join(t.TempDir(), "logs-auth")
+	tracesPath := filepath.Join(t.TempDir(), "traces-auth")
+	if err := os.WriteFile(logsPath, []byte("Bearer logs\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(tracesPath, []byte("Bearer traces\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	headers := make(chan string, 2)
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		headers <- request.Header.Get("Authorization") + ":" + request.Header.Get("X-Scope-OrgID")
+		writer.WriteHeader(http.StatusAccepted)
+	}))
+	defer server.Close()
+	exporter, err := New(config.Export{
+		LogsURL: server.URL + "/logs", TracesURL: server.URL + "/traces",
+		AuthPath: logsPath, Tenant: "shared", TracesAuthorizationPath: tracesPath, TracesTenant: "traces-tenant",
+	}, slog.Default())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer exporter.Close()
+	exporter.OfferLogs(otlp.LogsRequest{ResourceLogs: []otlp.ResourceLogs{{ScopeLogs: []otlp.ScopeLogs{{LogRecords: []otlp.LogRecord{{Body: otlp.Value{StringValue: "log"}}}}}}}})
+	exporter.OfferTraces(otlp.TracesRequest{ResourceSpans: []otlp.ResourceSpans{{ScopeSpans: []otlp.ScopeSpans{{Spans: []otlp.Span{{TraceID: "00112233445566778899aabbccddeeff", SpanID: "0011223344556677"}}}}}}})
+	seen := map[string]bool{}
+	for range 2 {
+		select {
+		case header := <-headers:
+			seen[header] = true
+		case <-time.After(time.Second):
+			t.Fatal("not all signals arrived")
+		}
+	}
+	if !seen["Bearer logs:shared"] || !seen["Bearer traces:traces-tenant"] {
+		t.Fatalf("headers: %v", seen)
+	}
+}
+
 func TestExport401IsNotRetriedAndLogsStatus(t *testing.T) {
 	var requests atomic.Int32
 	seen := make(chan struct{}, 1)

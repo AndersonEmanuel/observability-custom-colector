@@ -256,6 +256,31 @@ func TestExportSettingsAndErrors(t *testing.T) {
 	}
 }
 
+func TestExportSettingsPerSignal(t *testing.T) {
+	environment := restEnvironment()
+	environment["COLLECTOR_LOGS_ENABLED"] = "true"
+	environment["COLLECTOR_TRACES_ENABLED"] = "true"
+	environment["COLLECTOR_CENTRAL_OTLP_URL"] = "https://central"
+	environment["COLLECTOR_LOGS_EXPORT_URL"] = "https://logs"
+	environment["COLLECTOR_TRACES_EXPORT_URL"] = "https://traces"
+	environment["COLLECTOR_LOGS_EXPORT_AUTHORIZATION_FILE"] = "/run/logs/auth"
+	environment["COLLECTOR_LOGS_EXPORT_TENANT"] = "logs-tenant"
+	settings, err := loadMap(environment)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if settings.Export.LogsAuthorizationPath != "/run/logs/auth" || settings.Export.LogsTenant != "logs-tenant" {
+		t.Fatalf("logs settings: %+v", settings.Export)
+	}
+	for _, name := range []string{"COLLECTOR_METRICS_EXPORT_AUTHORIZATION_FILE", "COLLECTOR_TRACES_EXPORT_TENANT"} {
+		bad := maps.Clone(restEnvironment())
+		bad[name] = "value"
+		if _, err := loadMap(bad); err == nil || !strings.Contains(err.Error(), name) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
 func TestLoadResources(t *testing.T) {
 	environment := restEnvironment()
 	if settings, err := loadMap(environment); err != nil || settings.Resources != nil {

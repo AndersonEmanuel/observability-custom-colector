@@ -39,6 +39,14 @@ spec:
             - {name: COLLECTOR_TRACES_GRPC_PORT, value: "4317"}
             - {name: COLLECTOR_SELF_METRICS_ENABLED, value: "true"}
             - {name: COLLECTOR_EXPORT_TENANT, value: REPLACE_TENANT}
+            # For Grafana Cloud, replace the shared settings with one mounted Secret file per
+            # signal. A signal-specific setting requires that signal's export URL.
+            # - {name: COLLECTOR_LOGS_EXPORT_AUTHORIZATION_FILE, value: /var/run/secrets/grafana-cloud/logs-authorization}
+            # - {name: COLLECTOR_TRACES_EXPORT_AUTHORIZATION_FILE, value: /var/run/secrets/grafana-cloud/traces-authorization}
+            # - {name: COLLECTOR_METRICS_EXPORT_AUTHORIZATION_FILE, value: /var/run/secrets/grafana-cloud/metrics-authorization}
+            # - {name: COLLECTOR_LOGS_EXPORT_TENANT, value: REPLACE_LOGS_TENANT}
+            # - {name: COLLECTOR_TRACES_EXPORT_TENANT, value: REPLACE_TRACES_TENANT}
+            # - {name: COLLECTOR_METRICS_EXPORT_TENANT, value: REPLACE_METRICS_TENANT}
           ports:
             - {name: otlp-http, containerPort: 4318, protocol: TCP}
             - {name: otlp-grpc, containerPort: 4317, protocol: TCP}

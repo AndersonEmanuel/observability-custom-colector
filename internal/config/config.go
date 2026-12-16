@@ -92,9 +92,11 @@ type Traces struct {
 
 // Export is the optional best-effort OTLP/HTTP protobuf fan-out.
 type Export struct {
-	LogsURL, TracesURL, MetricsURL string
-	AuthPath, Tenant, CAPath       string
-	AllowExternal                  bool
+	LogsURL, TracesURL, MetricsURL                                           string
+	AuthPath, Tenant, CAPath                                                 string
+	LogsAuthorizationPath, TracesAuthorizationPath, MetricsAuthorizationPath string
+	LogsTenant, TracesTenant, MetricsTenant                                  string
+	AllowExternal                                                            bool
 }
 
 // REST delivers to the Log Sentinel API.
@@ -285,6 +287,9 @@ var knownNames = func() map[string]bool {
 		"COLLECTOR_RESOURCES_VOLUME_USAGE_CA_FILE", "COLLECTOR_LOGS_EXPORT_URL", "COLLECTOR_TRACES_EXPORT_URL",
 		"COLLECTOR_METRICS_EXPORT_URL", "COLLECTOR_EXPORT_AUTHORIZATION_FILE", "COLLECTOR_EXPORT_CA_FILE",
 		"COLLECTOR_EXPORT_TENANT", "COLLECTOR_EXPORT_ALLOW_EXTERNAL", "COLLECTOR_KAFKA_BOOTSTRAP_SERVERS",
+		"COLLECTOR_LOGS_EXPORT_AUTHORIZATION_FILE", "COLLECTOR_TRACES_EXPORT_AUTHORIZATION_FILE",
+		"COLLECTOR_METRICS_EXPORT_AUTHORIZATION_FILE", "COLLECTOR_LOGS_EXPORT_TENANT",
+		"COLLECTOR_TRACES_EXPORT_TENANT", "COLLECTOR_METRICS_EXPORT_TENANT",
 		"COLLECTOR_KAFKA_USERNAME", "COLLECTOR_KAFKA_PASSWORD_FILE", "COLLECTOR_KAFKA_CA_FILE",
 		"COLLECTOR_KAFKA_SASL_MECHANISM", "COLLECTOR_KAFKA_ALLOW_PLAINTEXT",
 		"COLLECTOR_HEALTH_PORT",
@@ -398,11 +403,27 @@ func (environment lookup) export(settings *Settings) error {
 		}
 		configured = true
 	}
-	for name, target := range map[string]*string{
-		"COLLECTOR_EXPORT_AUTHORIZATION_FILE": &result.AuthPath, "COLLECTOR_EXPORT_CA_FILE": &result.CAPath,
-		"COLLECTOR_EXPORT_TENANT": &result.Tenant,
+	result.AuthPath = environment.text("COLLECTOR_EXPORT_AUTHORIZATION_FILE", "")
+	result.CAPath = environment.text("COLLECTOR_EXPORT_CA_FILE", "")
+	result.Tenant = environment.text("COLLECTOR_EXPORT_TENANT", "")
+	for _, signal := range []struct {
+		exportURL, authorizationName, tenantName string
+		authorization, tenant                    *string
+	}{
+		{"COLLECTOR_LOGS_EXPORT_URL", "COLLECTOR_LOGS_EXPORT_AUTHORIZATION_FILE", "COLLECTOR_LOGS_EXPORT_TENANT", &result.LogsAuthorizationPath, &result.LogsTenant},
+		{"COLLECTOR_TRACES_EXPORT_URL", "COLLECTOR_TRACES_EXPORT_AUTHORIZATION_FILE", "COLLECTOR_TRACES_EXPORT_TENANT", &result.TracesAuthorizationPath, &result.TracesTenant},
+		{"COLLECTOR_METRICS_EXPORT_URL", "COLLECTOR_METRICS_EXPORT_AUTHORIZATION_FILE", "COLLECTOR_METRICS_EXPORT_TENANT", &result.MetricsAuthorizationPath, &result.MetricsTenant},
 	} {
-		*target = environment.text(name, "")
+		*signal.authorization = environment.text(signal.authorizationName, "")
+		*signal.tenant = environment.text(signal.tenantName, "")
+		if signalURL := environment.text(signal.exportURL, ""); signalURL == "" {
+			if _, present := environment(signal.authorizationName); present {
+				return fmt.Errorf("%s has no effect without %s", signal.authorizationName, signal.exportURL)
+			}
+			if _, present := environment(signal.tenantName); present {
+				return fmt.Errorf("%s has no effect without %s", signal.tenantName, signal.exportURL)
+			}
+		}
 	}
 	allow, err := environment.switchValue("COLLECTOR_EXPORT_ALLOW_EXTERNAL", false)
 	if err != nil {
@@ -411,14 +432,21 @@ func (environment lookup) export(settings *Settings) error {
 	result.AllowExternal = allow
 	if !configured {
 		if result != (Export{}) {
-			return errors.New("COLLECTOR_EXPORT_AUTHORIZATION_FILE, _CA_FILE, _TENANT and _ALLOW_EXTERNAL have no " +
+			return errors.New("export authentication, CA, tenant and external access settings have no " +
 				"effect without COLLECTOR_LOGS_EXPORT_URL, COLLECTOR_TRACES_EXPORT_URL or " +
 				"COLLECTOR_METRICS_EXPORT_URL")
 		}
 		return nil
 	}
-	if len(result.Tenant) > 256 || strings.ContainsFunc(result.Tenant, func(runeValue rune) bool { return runeValue < 0x20 || runeValue > 0x7e }) {
-		return errors.New("COLLECTOR_EXPORT_TENANT must be at most 256 printable ASCII characters")
+	for name, tenant := range map[string]string{
+		"COLLECTOR_EXPORT_TENANT":         result.Tenant,
+		"COLLECTOR_LOGS_EXPORT_TENANT":    result.LogsTenant,
+		"COLLECTOR_TRACES_EXPORT_TENANT":  result.TracesTenant,
+		"COLLECTOR_METRICS_EXPORT_TENANT": result.MetricsTenant,
+	} {
+		if len(tenant) > 256 || strings.ContainsFunc(tenant, func(runeValue rune) bool { return runeValue < 0x20 || runeValue > 0x7e }) {
+			return fmt.Errorf("%s must be at most 256 printable ASCII characters", name)
+		}
 	}
 	settings.Export = &result
 	return nil
