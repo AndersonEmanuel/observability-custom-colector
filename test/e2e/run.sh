@@ -63,7 +63,7 @@ positive_checks_passed=1
 
 sequence_response() {
     curl -fsS --get http://127.0.0.1:13100/loki/api/v1/query_range \
-        --data-urlencode 'query={service_name="e2e-python"}' --data-urlencode 'limit=50000'
+        --data-urlencode 'query={service_name="e2e-python"}' --data-urlencode 'limit=5000'
 }
 sequence_numbers() { printf '%s' "$1" | grep -o 'sequence=[0-9][0-9]*' | sed 's/sequence=//' | sort -n | uniq || true; }
 assert_contiguous_sequences() {
@@ -79,6 +79,24 @@ assert_contiguous_sequences() {
         exit 1
     fi
     printf '%s\t%s\t%s\t%s\n' "$minimum" "$maximum" "$received" "$missing"
+}
+# Retried batches arrive out of order after an outage: wait until the received range has no gaps.
+wait_contiguous_sequences() {
+    local label=$1 response numbers deadline=$((SECONDS + 300))
+    while :; do
+        response=$(sequence_response 2>/dev/null || true)
+        numbers=$(sequence_numbers "$response")
+        if [ -n "$numbers" ] && (assert_contiguous_sequences "$label" "$numbers" >/dev/null 2>&1); then
+            assert_contiguous_sequences "$label" "$numbers"
+            return
+        fi
+        if [ "$SECONDS" -ge "$deadline" ]; then
+            [ -n "$numbers" ] || { echo "no log line reached Loki after: $label" >&2; exit 1; }
+            assert_contiguous_sequences "$label" "$numbers"
+            return
+        fi
+        sleep 5
+    done
 }
 restart_collector_container() {
     local collector_pod=$1 before after deadline
@@ -99,12 +117,7 @@ kubectl -n monitoring scale deployment/loki --replicas=1
 kubectl -n monitoring wait --for=condition=available deployment/loki --timeout=300s
 kill "${port_forward_pids[1]}" 2>/dev/null || true
 kubectl -n monitoring port-forward svc/loki 13100:3100 >"$test_directory/loki-port-forward.log" 2>&1 & port_forward_pids[1]=$!
-deadline=$((SECONDS + 180))
-until outage_response=$(sequence_response 2>/dev/null) && printf '%s' "$outage_response" | grep -q 'sequence='; do
-    [ "$SECONDS" -lt "$deadline" ] || { echo 'no log line reached Loki after the memory outage' >&2; exit 1; }
-    sleep 5
-done
-outage_result=$(assert_contiguous_sequences 'memory queue outage' "$(sequence_numbers "$outage_response")")
+outage_result=$(wait_contiguous_sequences 'memory queue outage')
 memory_outage_passed=1
 printf 'PASS\tLoki outage with memory queue\tmin max received missing=%s\n' "$outage_result"
 
@@ -119,12 +132,7 @@ kubectl -n monitoring scale deployment/loki --replicas=1
 kubectl -n monitoring wait --for=condition=available deployment/loki --timeout=300s
 kill "${port_forward_pids[1]}" 2>/dev/null || true
 kubectl -n monitoring port-forward svc/loki 13100:3100 >"$test_directory/loki-port-forward.log" 2>&1 & port_forward_pids[1]=$!
-deadline=$((SECONDS + 180))
-until disk_response=$(sequence_response 2>/dev/null) && printf '%s' "$disk_response" | grep -q 'sequence='; do
-    [ "$SECONDS" -lt "$deadline" ] || { echo 'no log line reached Loki after the disk outage' >&2; exit 1; }
-    sleep 5
-done
-disk_result=$(assert_contiguous_sequences 'disk queue outage and restart' "$(sequence_numbers "$disk_response")")
+disk_result=$(wait_contiguous_sequences 'disk queue outage and restart')
 [ "$(printf '%s' "$restart_result" | awk '{print $2}')" -gt "$(printf '%s' "$restart_result" | awk '{print $1}')" ] || exit 1
 disk_outage_passed=1
 printf 'PASS\tLoki outage with disk queue and collector restart\tmin max received missing=%s; restarts=%s\n' "$disk_result" "$restart_result"

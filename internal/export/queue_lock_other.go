@@ -26,9 +26,8 @@ func acquireQueueLock(directory string) (*queueLock, error) {
 	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
 		return nil, errors.New("COLLECTOR_EXPORT_QUEUE_DIRECTORY must be a real directory")
 	}
-	if err = os.Chmod(directory, 0o700); err != nil {
-		return nil, errors.New("COLLECTOR_EXPORT_QUEUE_DIRECTORY permissions cannot be set")
-	}
+	// The mount point of a volume belongs to root, as Alloy's storage directories do: it is not
+	// changed. The queue keeps its data in subdirectories that it creates with mode 0700.
 	path := filepath.Join(directory, ".lock")
 	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
