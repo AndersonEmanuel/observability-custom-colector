@@ -1,0 +1,101 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: alloy-benchmark, namespace: apps}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: alloy-benchmark, namespace: apps}
+rules:
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [get, list, watch]
+  - apiGroups: [""]
+    resources: [pods/log]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: alloy-benchmark, namespace: apps}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: alloy-benchmark}
+subjects: [{kind: ServiceAccount, name: alloy-benchmark, namespace: apps}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: benchmark-generator, namespace: apps}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: benchmark-generator}}
+  template:
+    metadata: {labels: {app: benchmark-generator}}
+    spec:
+      serviceAccountName: alloy-benchmark
+      securityContext: {runAsNonRoot: true, runAsUser: 1000, seccompProfile: {type: RuntimeDefault}}
+      containers:
+        - name: generator
+          image: log-sentinel-benchmark-generator
+          imagePullPolicy: IfNotPresent
+          env: [{name: LINES_PER_SECOND, value: "200"}]
+          resources: {requests: {cpu: 10m, memory: 16Mi}, limits: {cpu: "1", memory: 64Mi}}
+          securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}, readOnlyRootFilesystem: true}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: alloy-benchmark-config, namespace: apps}
+data:
+  config.alloy: |
+    discovery.kubernetes "apps" {
+      role = "pod"
+      namespaces { names = ["apps"] }
+    }
+    discovery.relabel "benchmark_pods" {
+      targets = discovery.kubernetes.apps.targets
+      rule {
+        source_labels = ["__meta_kubernetes_pod_label_app"]
+        regex = "benchmark-generator"
+        action = "keep"
+      }
+    }
+    loki.process "benchmark" {
+      stage.static_labels { values = { delivery_tool = "alloy" } }
+      forward_to = [loki.write.benchmark.receiver]
+    }
+    loki.source.kubernetes "benchmark" {
+      targets = discovery.relabel.benchmark_pods.output
+      forward_to = [loki.process.benchmark.receiver]
+    }
+    loki.write "benchmark" {
+      endpoint {
+        url = "http://loki.monitoring.svc:3100/loki/api/v1/push"
+        headers = { "X-Scope-OrgID" = "alloy-benchmark" }
+      }
+    }
+    otelcol.receiver.otlp "benchmark" {
+      grpc { endpoint = "0.0.0.0:4317" }
+      http { endpoint = "0.0.0.0:4318" }
+      output { traces = [otelcol.exporter.otlphttp.tempo.input] }
+    }
+    otelcol.exporter.otlphttp "tempo" {
+      client { endpoint = "http://tempo.monitoring.svc:4318" }
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: alloy-benchmark, namespace: apps}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: alloy-benchmark}}
+  template:
+    metadata: {labels: {app: alloy-benchmark}}
+    spec:
+      serviceAccountName: alloy-benchmark
+      securityContext: {runAsNonRoot: true, runAsUser: 1000, seccompProfile: {type: RuntimeDefault}}
+      containers:
+        - name: alloy
+          image: grafana/alloy:v1.23.0
+          args: [run, /etc/alloy/config.alloy, --server.http.listen-addr=0.0.0.0:12345]
+          ports: [{name: http, containerPort: 12345}]
+          volumeMounts: [{name: config, mountPath: /etc/alloy, readOnly: true}, {name: tmp, mountPath: /tmp}]
+          resources: {requests: {cpu: 10m, memory: 64Mi}, limits: {cpu: "1", memory: 256Mi}}
+          securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}, readOnlyRootFilesystem: true}
+      volumes: [{name: config, configMap: {name: alloy-benchmark-config}}, {name: tmp, emptyDir: {sizeLimit: 64Mi}}]
+

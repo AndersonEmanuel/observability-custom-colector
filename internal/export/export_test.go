@@ -41,15 +41,18 @@ func newTestExporter(settings config.Export, logger *slog.Logger) (*Exporter, er
 				tenant = settings.Tenant
 			}
 			settings.Destinations[signalIndex] = []config.Destination{{
-				URL:               legacyURL,
-				AuthorizationPath: authorizationPath,
-				Tenant:            tenant,
-				CAPath:            settings.CAPath,
-				AllowExternal:     settings.AllowExternal,
-				Timeout:           10 * time.Second,
-				MaxRetries:        2,
-				Compression:       "none",
-				QueueMaxSize:      4 << 20,
+				URL:                  legacyURL,
+				AuthorizationPath:    authorizationPath,
+				Tenant:               tenant,
+				CAPath:               settings.CAPath,
+				AllowExternal:        settings.AllowExternal,
+				Timeout:              10 * time.Second,
+				RetryEnabled:         true,
+				RetryInitialInterval: 50 * time.Millisecond,
+				RetryMaxInterval:     200 * time.Millisecond,
+				RetryMaxElapsedTime:  5 * time.Second,
+				Compression:          "none",
+				QueueMaxSize:         4 << 20,
 			}}
 		}
 	}
@@ -580,8 +583,110 @@ func TestExportRetriesWithHTTPRetryAfter(t *testing.T) {
 	}
 }
 
+func TestExportRetriesSimulatedNinetySecondOutage(t *testing.T) {
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		if requests.Add(1) < 5 {
+			writer.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		writer.WriteHeader(http.StatusAccepted)
+	}))
+	defer server.Close()
+	exporter, err := newTestExporter(config.Export{Destinations: [3][]config.Destination{{{
+		URL: server.URL, Timeout: time.Second, RetryEnabled: true, RetryInitialInterval: time.Millisecond,
+		RetryMaxInterval: 2 * time.Millisecond, RetryMaxElapsedTime: 90 * time.Second, Compression: "none", QueueMaxSize: 256 << 10,
+	}}}}, slog.Default())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer exporter.Close()
+	ok, reason := exporter.client.sendDestination(t.Context(), exporter.endpoints[0][0].configuration, []byte("batch"))
+	if !ok || requests.Load() != 5 {
+		t.Fatalf("ok=%v reason=%q requests=%d", ok, reason, requests.Load())
+	}
+}
+
+func TestExport400IsNotRetried(t *testing.T) {
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		writer.WriteHeader(http.StatusBadRequest)
+	}))
+	defer server.Close()
+	exporter, err := newTestExporter(config.Export{Destinations: [3][]config.Destination{{{
+		URL: server.URL, Timeout: time.Second, RetryEnabled: true, RetryInitialInterval: time.Millisecond,
+		RetryMaxInterval: time.Millisecond, RetryMaxElapsedTime: time.Second, Compression: "none", QueueMaxSize: 256 << 10,
+	}}}}, slog.Default())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer exporter.Close()
+	ok, reason := exporter.client.sendDestination(t.Context(), exporter.endpoints[0][0].configuration, []byte("batch"))
+	if ok || reason != "status 400" || requests.Load() != 1 {
+		t.Fatalf("ok=%v reason=%q requests=%d", ok, reason, requests.Load())
+	}
+}
+
+func TestExportSendersRunInParallel(t *testing.T) {
+	var current, maximum atomic.Int32
+	entered := make(chan struct{}, 8)
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		value := current.Add(1)
+		for {
+			old := maximum.Load()
+			if value <= old || maximum.CompareAndSwap(old, value) {
+				break
+			}
+		}
+		entered <- struct{}{}
+		<-release
+		current.Add(-1)
+		writer.WriteHeader(http.StatusAccepted)
+	}))
+	defer server.Close()
+	exporter, err := newTestExporter(config.Export{Destinations: [3][]config.Destination{{{
+		URL: server.URL, Timeout: time.Second, RetryEnabled: false, RetryInitialInterval: time.Second,
+		RetryMaxInterval: time.Second, Compression: "none", QueueMaxSize: 1 << 20, Senders: 4,
+	}}}}, slog.Default())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 8 {
+		exporter.OfferLogs(otlp.LogsRequest{ResourceLogs: []otlp.ResourceLogs{{}}})
+	}
+	for range 2 {
+		select {
+		case <-entered:
+		case <-time.After(time.Second):
+			close(release)
+			exporter.Close()
+			t.Fatal("parallel sender did not start")
+		}
+	}
+	close(release)
+	exporter.Close()
+	if maximum.Load() < 2 {
+		t.Fatalf("maximum concurrent requests=%d", maximum.Load())
+	}
+}
+
+func TestExportQueueFullRefusesNewestBatch(t *testing.T) {
+	exporter := &Exporter{endpoints: [3][]*endpoint{{{configuration: config.Destination{Compression: "none", QueueMaxSize: 256 << 10}, notify: make(chan struct{}, 1)}}}, log: slog.Default()}
+	first := otlp.LogsRequest{ResourceLogs: []otlp.ResourceLogs{{ScopeLogs: []otlp.ScopeLogs{{LogRecords: []otlp.LogRecord{{Body: otlp.Value{StringValue: "first"}}}}}}}}
+	exporter.offer(0, func() []byte { return encodeLogs(first) }, 1)
+	firstBody := exporter.endpoints[0][0].queue.items[0].body
+	for range 100 {
+		exporter.OfferLogs(otlp.LogsRequest{ResourceLogs: []otlp.ResourceLogs{{ScopeLogs: []otlp.ScopeLogs{{LogRecords: []otlp.LogRecord{{Body: otlp.Value{StringValue: strings.Repeat("x", 8<<10)}}}}}}}})
+	}
+	if !bytes.Equal(exporter.endpoints[0][0].queue.items[0].body, firstBody) {
+		t.Fatal("queue full evicted the oldest batch")
+	}
+}
+
 func TestExportClientBoundsAndRetryAfter(t *testing.T) {
-	for raw, want := range map[string]time.Duration{"2": 2 * time.Second, "999": time.Minute, "-1": -1, "bad": -1} {
+	for raw, want := range map[string]time.Duration{"2": 2 * time.Second, "999": 999 * time.Second, "-1": -1, "bad": -1} {
 		if got := retryAfter(raw); got != want {
 			t.Errorf("%q: %v", raw, got)
 		}
@@ -874,8 +979,8 @@ func TestExportGzipAndPlainDestinationsReceiveExpectedBodies(t *testing.T) {
 	defer compressed.Close()
 	defer plain.Close()
 	exporter, err := newTestExporter(config.Export{Destinations: [3][]config.Destination{{
-		{URL: compressed.URL, Compression: "gzip", Timeout: time.Second, MaxRetries: 0, QueueMaxSize: 256 << 10},
-		{URL: plain.URL, Compression: "none", Timeout: time.Second, MaxRetries: 0, QueueMaxSize: 256 << 10},
+		{URL: compressed.URL, Compression: "gzip", Timeout: time.Second, RetryEnabled: false, RetryInitialInterval: time.Second, RetryMaxInterval: time.Second, QueueMaxSize: 256 << 10},
+		{URL: plain.URL, Compression: "none", Timeout: time.Second, RetryEnabled: false, RetryInitialInterval: time.Second, RetryMaxInterval: time.Second, QueueMaxSize: 256 << 10},
 	}}}, slog.Default())
 	if err != nil {
 		t.Fatal(err)
@@ -912,7 +1017,7 @@ func TestSecurityHeadersFileRejectsInjectionForbiddenAndOversized(t *testing.T) 
 		if err := os.WriteFile(path, []byte(content), 0600); err != nil {
 			t.Fatal(err)
 		}
-		_, err := newTestExporter(config.Export{Destinations: [3][]config.Destination{{{URL: "http://127.0.0.1:1", HeadersPath: path, Timeout: time.Second, MaxRetries: 0, QueueMaxSize: 256 << 10}}}}, slog.Default())
+		_, err := newTestExporter(config.Export{Destinations: [3][]config.Destination{{{URL: "http://127.0.0.1:1", HeadersPath: path, Timeout: time.Second, RetryEnabled: false, RetryInitialInterval: time.Second, RetryMaxInterval: time.Second, QueueMaxSize: 256 << 10}}}}, slog.Default())
 		if err == nil || !strings.Contains(err.Error(), "HEADERS_FILE") {
 			t.Fatalf("content %q rejected with error %v", content, err)
 		}
@@ -954,7 +1059,7 @@ func TestExportMutualTLSClientCertificate(t *testing.T) {
 	if err := os.WriteFile(caPath, certificatePEM, 0600); err != nil {
 		t.Fatal(err)
 	}
-	exporter, err := newTestExporter(config.Export{Destinations: [3][]config.Destination{{{URL: server.URL, CAPath: caPath, ClientCertificatePath: certificatePath, ClientKeyPath: keyPath, Timeout: time.Second, MaxRetries: 0, QueueMaxSize: 256 << 10}}}}, slog.Default())
+	exporter, err := newTestExporter(config.Export{Destinations: [3][]config.Destination{{{URL: server.URL, CAPath: caPath, ClientCertificatePath: certificatePath, ClientKeyPath: keyPath, Timeout: time.Second, RetryEnabled: false, RetryInitialInterval: time.Second, RetryMaxInterval: time.Second, QueueMaxSize: 256 << 10}}}}, slog.Default())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -965,7 +1070,7 @@ func TestExportMutualTLSClientCertificate(t *testing.T) {
 func TestExportOffersAllMetricFamilies(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) { writer.WriteHeader(http.StatusAccepted) }))
 	defer server.Close()
-	exporter, err := newTestExporter(config.Export{Destinations: [3][]config.Destination{{{URL: server.URL, Timeout: time.Second, MaxRetries: 0, QueueMaxSize: 256 << 10}}}}, slog.Default())
+	exporter, err := newTestExporter(config.Export{Destinations: [3][]config.Destination{{{URL: server.URL, Timeout: time.Second, RetryEnabled: false, RetryInitialInterval: time.Second, RetryMaxInterval: time.Second, QueueMaxSize: 256 << 10}}}}, slog.Default())
 	if err != nil {
 		t.Fatal(err)
 	}

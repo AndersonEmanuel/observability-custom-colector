@@ -1,6 +1,7 @@
 package main
 
 import (
+	"compress/gzip"
 	"context"
 	"encoding/binary"
 	"encoding/pem"
@@ -341,6 +342,13 @@ func TestRunStandaloneEndToEnd(t *testing.T) {
 	exports := make(chan exported, 20)
 	destination := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, request *http.Request) {
 		body, _ := io.ReadAll(request.Body)
+		if request.Header.Get("Content-Encoding") == "gzip" {
+			reader, err := gzip.NewReader(strings.NewReader(string(body)))
+			if err == nil {
+				body, _ = io.ReadAll(reader)
+				_ = reader.Close()
+			}
+		}
 		exports <- exported{path: request.URL.Path, body: body}
 		select {
 		case <-hang:

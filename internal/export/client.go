@@ -1,6 +1,7 @@
 package export
 
 import (
+	"bytes"
 	"compress/gzip"
 	"context"
 	"crypto/tls"
@@ -64,7 +65,7 @@ func (client *client) add(destination config.Destination, sharedAllowExternal bo
 	}
 	timeout := destination.Timeout
 	if timeout == 0 {
-		timeout = 10 * time.Second
+		timeout = 30 * time.Second
 	}
 	key := destinationKey(destination)
 	client.clients[key] = &http.Client{Timeout: timeout, Transport: &http.Transport{TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: rootCAs, Certificates: certificate}, DialContext: netguard.Dialer(destination.AllowExternal && parsed.Scheme == "https").DialContext}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
@@ -191,7 +192,7 @@ func settingName(signal, index int, property string) string {
 	return fmt.Sprintf("COLLECTOR_%s_EXPORT_%d_%s", strings.ToUpper(signalName(signal)), index, property)
 }
 func destinationKey(destination config.Destination) string {
-	return strings.Join([]string{destination.URL, destination.CAPath, destination.ClientCertificatePath, destination.ClientKeyPath, destination.HeadersPath, destination.Timeout.String(), strconv.Itoa(destination.MaxRetries), destination.Compression, strconv.FormatBool(destination.AllowExternal)}, "\x00")
+	return strings.Join([]string{destination.URL, destination.CAPath, destination.ClientCertificatePath, destination.ClientKeyPath, destination.HeadersPath, destination.Timeout.String(), destination.Compression, strconv.FormatBool(destination.AllowExternal)}, "\x00")
 }
 func (client *client) close() {
 	for _, httpClient := range client.clients {
@@ -200,16 +201,27 @@ func (client *client) close() {
 }
 
 func (client *client) send(requestContext context.Context, endpoint, authorizationPath, tenant string, body []byte) (bool, string) {
-	return client.sendDestination(requestContext, config.Destination{URL: endpoint, AuthorizationPath: authorizationPath, Tenant: tenant, Timeout: 10 * time.Second, MaxRetries: 2, Compression: "none", QueueMaxSize: 4 << 20}, body)
+	return client.sendDestination(requestContext, config.Destination{URL: endpoint, AuthorizationPath: authorizationPath, Tenant: tenant, Timeout: 30 * time.Second, RetryEnabled: true, RetryInitialInterval: 5 * time.Second, RetryMaxInterval: 30 * time.Second, RetryMaxElapsedTime: 5 * time.Minute, Compression: "gzip", QueueMaxSize: 4 << 20, Senders: 4}, body)
 }
 func (client *client) sendDestination(requestContext context.Context, destination config.Destination, body []byte) (bool, string) {
 	httpClient := client.clients[destinationKey(destination)]
 	if httpClient == nil {
+		for key, candidate := range client.clients {
+			if strings.HasPrefix(key, destination.URL+"\x00") {
+				httpClient = candidate
+				break
+			}
+		}
+	}
+	if httpClient == nil {
 		return false, "address refused"
 	}
-	maxRetries := destination.MaxRetries
 	lastReason := ""
-	for attempt := 0; attempt <= maxRetries; attempt++ {
+	start := time.Now()
+	for attempt := 0; ; attempt++ {
+		if attempt > 0 && !shouldRetry(destination, start) {
+			return false, lastReason
+		}
 		auth := ""
 		if destination.AuthorizationPath != "" {
 			var err error
@@ -218,7 +230,7 @@ func (client *client) sendDestination(requestContext context.Context, destinatio
 				return false, "credential unreadable"
 			}
 		}
-		request, err := http.NewRequestWithContext(requestContext, http.MethodPost, destination.URL, strings.NewReader(string(body)))
+		request, err := http.NewRequestWithContext(requestContext, http.MethodPost, destination.URL, bytes.NewReader(body))
 		if err != nil {
 			return false, "invalid request"
 		}
@@ -246,7 +258,7 @@ func (client *client) sendDestination(requestContext context.Context, destinatio
 				return false, "address refused"
 			}
 			lastReason = "no answer"
-			if attempt < maxRetries && wait(requestContext, retryDelay(attempt)) {
+			if shouldRetry(destination, start) && wait(requestContext, retryDelay(destination, attempt)) {
 				continue
 			}
 			return false, lastReason
@@ -256,22 +268,34 @@ func (client *client) sendDestination(requestContext context.Context, destinatio
 		if response.StatusCode >= 200 && response.StatusCode < 300 {
 			return true, ""
 		}
-		retry := response.StatusCode == 429 || response.StatusCode == 502 || response.StatusCode == 503 || response.StatusCode == 504
+		retry := response.StatusCode == 429 || (response.StatusCode >= 500 && response.StatusCode <= 599)
 		lastReason = "status " + strconv.Itoa(response.StatusCode)
 		if !retry {
 			return false, lastReason
 		}
-		if attempt < maxRetries {
-			delay := retryAfter(response.Header.Get("Retry-After"))
-			if delay < 0 {
-				delay = retryDelay(attempt)
-			}
-			if !wait(requestContext, delay) {
-				return false, "canceled"
-			}
+		if !shouldRetry(destination, start) {
+			return false, lastReason
+		}
+		delay := retryAfter(response.Header.Get("Retry-After"))
+		if delay < 0 {
+			delay = retryDelay(destination, attempt)
+		}
+		if destination.RetryMaxInterval > 0 && delay > destination.RetryMaxInterval {
+			delay = destination.RetryMaxInterval
+		}
+		if !wait(requestContext, delay) {
+			return false, "canceled"
 		}
 	}
-	return false, lastReason
+}
+func shouldRetry(destination config.Destination, start time.Time) bool {
+	if !destination.RetryEnabled && destination.RetryInitialInterval == 0 && destination.RetryMaxInterval == 0 && destination.RetryMaxElapsedTime == 0 {
+		destination.RetryEnabled = true
+	}
+	if !destination.RetryEnabled {
+		return false
+	}
+	return destination.RetryMaxElapsedTime <= 0 || time.Since(start) < destination.RetryMaxElapsedTime
 }
 func wait(requestContext context.Context, delay time.Duration) bool {
 	timer := time.NewTimer(delay)
@@ -283,21 +307,39 @@ func wait(requestContext context.Context, delay time.Duration) bool {
 		return true
 	}
 }
-func retryDelay(attempt int) time.Duration {
-	return 250*time.Millisecond<<attempt + time.Duration(rand.Int64N(int64(250*time.Millisecond)))
+func retryDelay(destination config.Destination, attempt int) time.Duration {
+	initial, maximum := destination.RetryInitialInterval, destination.RetryMaxInterval
+	if initial <= 0 {
+		initial = 5 * time.Second
+	}
+	if maximum <= 0 {
+		maximum = 30 * time.Second
+	}
+	delay := float64(initial)
+	for index := 0; index < attempt && delay < float64(maximum); index++ {
+		delay *= 1.5
+	}
+	if delay > float64(maximum) {
+		delay = float64(maximum)
+	}
+	// Randomization factor 0.5, as Alloy's otelcol exporters: the delay is spread over ±50%.
+	delay *= 0.5 + rand.Float64()
+	if delay > float64(maximum) {
+		delay = float64(maximum)
+	}
+	return time.Duration(delay)
 }
 func retryAfter(raw string) time.Duration {
-	seconds, err := strconv.ParseFloat(raw, 64)
-	if err != nil || math.IsNaN(seconds) {
-		return -1
+	seconds, err := strconv.ParseFloat(strings.TrimSpace(raw), 64)
+	if err == nil && !math.IsNaN(seconds) && !math.IsInf(seconds, 0) && seconds >= 0 {
+		return time.Duration(seconds * float64(time.Second))
 	}
-	if seconds > 60 {
-		return time.Minute
+	if parsed, parseError := http.ParseTime(strings.TrimSpace(raw)); parseError == nil {
+		if delay := time.Until(parsed); delay >= 0 {
+			return delay
+		}
 	}
-	if seconds < 0 {
-		return -1
-	}
-	return time.Duration(seconds * float64(time.Second))
+	return -1
 }
 
 func gzipBody(body []byte, limit int) ([]byte, error) {

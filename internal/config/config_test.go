@@ -335,7 +335,7 @@ func TestExportDestinationSubSettingsUseFallbackChain(t *testing.T) {
 	environment["COLLECTOR_LOGS_EXPORT_0_URL"] = "https://logs-one"
 	environment["COLLECTOR_LOGS_EXPORT_1_URL"] = "https://logs-two"
 	environment["COLLECTOR_EXPORT_TIMEOUT"] = "20s"
-	environment["COLLECTOR_EXPORT_MAX_RETRIES"] = "4"
+	environment["COLLECTOR_EXPORT_RETRY_ENABLED"] = "true"
 	environment["COLLECTOR_EXPORT_COMPRESSION"] = "gzip"
 	environment["COLLECTOR_EXPORT_QUEUE_MAX_SIZE"] = "8MB"
 	environment["COLLECTOR_EXPORT_ALLOW_EXTERNAL"] = "true"
@@ -346,15 +346,29 @@ func TestExportDestinationSubSettingsUseFallbackChain(t *testing.T) {
 		t.Fatal(err)
 	}
 	first, second := settings.Export.Destinations[0][0], settings.Export.Destinations[0][1]
-	if first.Timeout != 30*time.Second || second.Timeout != 40*time.Second || first.MaxRetries != 4 || first.Compression != "gzip" || first.QueueMaxSize != 8<<20 || !first.AllowExternal {
+	if first.Timeout != 30*time.Second || second.Timeout != 40*time.Second || !first.RetryEnabled || first.RetryInitialInterval != 5*time.Second || first.Compression != "gzip" || first.QueueMaxSize != 8<<20 || first.Senders != 4 || !first.AllowExternal {
 		t.Fatalf("fallback destinations=%+v %+v", first, second)
+	}
+}
+
+func TestExportDeliveryDefaults(t *testing.T) {
+	environment := standaloneEnvironment()
+	environment["COLLECTOR_LOGS_ENABLED"] = "true"
+	environment["COLLECTOR_LOGS_EXPORT_URL"] = "http://loki:3100/otlp/v1/logs"
+	settings, err := loadMap(environment)
+	if err != nil {
+		t.Fatal(err)
+	}
+	destination := settings.Export.Destinations[0][0]
+	if destination.Timeout != 30*time.Second || !destination.RetryEnabled || destination.RetryInitialInterval != 5*time.Second || destination.RetryMaxInterval != 30*time.Second || destination.RetryMaxElapsedTime != 5*time.Minute || destination.Compression != "gzip" || destination.Senders != 4 {
+		t.Fatalf("delivery defaults=%+v", destination)
 	}
 }
 
 func TestSecurityDestinationSubSettingValidationNamesVariable(t *testing.T) {
 	for _, testCase := range []struct{ name, variable, value string }{
 		{"timeout", "COLLECTOR_LOGS_EXPORT_0_TIMEOUT", "0s"},
-		{"retries", "COLLECTOR_LOGS_EXPORT_0_MAX_RETRIES", "6"},
+		{"retry enabled", "COLLECTOR_LOGS_EXPORT_0_RETRY_ENABLED", "maybe"},
 		{"compression", "COLLECTOR_LOGS_EXPORT_0_COMPRESSION", "brotli"},
 		{"queue", "COLLECTOR_LOGS_EXPORT_0_QUEUE_MAX_SIZE", "1KB"},
 		{"allow external", "COLLECTOR_LOGS_EXPORT_0_ALLOW_EXTERNAL", "yes"},

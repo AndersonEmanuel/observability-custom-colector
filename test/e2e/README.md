@@ -14,6 +14,18 @@ this repository:
 bash test/e2e/run.sh
 ```
 
+The Alloy comparison is a separate bounded run on the same kind cluster:
+
+```bash
+bash test/e2e/benchmark/run.sh
+```
+
+It loads `grafana/alloy:v1.23.0`, runs the sequence-numbered generator at 200, 1,000 and
+5,000 lines/s by default, and writes CSV and Markdown results under
+`test/e2e/benchmark/results/`. Override `RATES` or `DURATION_SECONDS` for a shorter local smoke
+run. The benchmark uses labels to keep collector and Alloy streams separate and records `NA` when
+the kind API server does not expose request metrics.
+
 Use `REUSE=1` only for an existing cluster with this test's name, and `KEEP=1`
 to retain the cluster for investigation. `run.sh` prints a step before each
 operation and prints collector and component logs after a failure. The default

@@ -6,6 +6,8 @@
 | Destination returns 401/403 | `telemetry delivery postponed` or export failure | Token, tenant, or central permission | Rotate the mounted authorization file and verify the destination tenant/RBAC. |
 | No answer | `delivery postponed` with timeout | Destination or NetworkPolicy unavailable | Check DNS, egress, endpoint health and retry without changing the queue limits. |
 | Queue full | `items_dropped_total{reason="queue_full"}` or queue gauge | Destination outage or too-small CPU limit | Restore the destination, then size memory for the bounded queues. |
+| Disk queue corrupt | `items_dropped_total{reason="corrupt"}` | Damaged or truncated segment | Restore the destination and inspect the queue volume; the collector skips the damaged record and continues. |
+| Disk queue lock | `COLLECTOR_EXPORT_QUEUE_DIRECTORY is already in use` | Two collectors share one queue root or a stale lock remains | Run one collector per queue root; remove a stale `.lock` only after confirming no collector uses the volume. |
 | Token rejected | `http_401`/`http_403` | Revoked or wrong-cluster credential | Replace the Secret; files are reread for HTTP requests. |
 | Traces 503 for a new pod | `unknown_sender` or receiver 503 | Pod is not in the last completed inventory | Wait one cycle, grant `view`, and check the trace namespace label. |
 | Metrics unavailable | `metrics=unavailable` | metrics-server unavailable or forbidden | Check metrics-server and RBAC; readiness can still succeed. |
@@ -44,16 +46,25 @@ digest, and mount a private CA through `COLLECTOR_EXPORT_CA_FILE` (or the signal
 when only one destination needs it). Confirm the setting name in `internal/config` before rollout.
 
 With several destinations, configure contiguous indexes from 0 for each signal. Every destination
-receives every batch and has an independent queue, worker and retry loop. A slow endpoint therefore
+receives every batch and has an independent queue, `SENDERS` consumers and retry loop. A slow endpoint therefore
 does not delay its siblings; inspect `endpoint="0"` through `endpoint="3"` when deciding which
 destination or NetworkPolicy rule needs attention. The indexed form cannot be combined with the
 single `COLLECTOR_<SIGNAL>_EXPORT_URL` form.
 
-Use the per-destination timeout, retry, compression and queue settings when endpoints have
-different latency or capacity. `gzip` requests are marked with `Content-Encoding: gzip`; a
+Use the per-destination timeout, retry, compression, sender and queue settings when endpoints have
+different latency or capacity. Retry 429, all 5xx responses and connection errors until the elapsed
+limit; `Retry-After` is honored up to `RETRY_MAX_INTERVAL`. A full memory queue refuses the newest
+batch and increments `items_dropped_total{reason="queue_full"}`. Shutdown drains for at most five
+seconds and counts remaining batches as canceled. `gzip` requests are marked with `Content-Encoding: gzip`; a
 destination configured as `none` receives the original body. Mutual TLS and header files are
 validated before workers start. Header values, authorization, tenant values and URLs are absent
 from logs and metrics; troubleshoot by signal and endpoint index and by the named startup setting.
+
+For a persistent queue, set `COLLECTOR_EXPORT_QUEUE_DIRECTORY` or a destination/signal override.
+The root and signal directories are mode 0700, segment files are mode 0600, and the root has an
+exclusive lock. Records use a length prefix and CRC-32C; acknowledged records are removed and
+unacknowledged records replay after restart. The example overlay uses an `emptyDir` with a 1Gi
+`sizeLimit` and keeps `readOnlyRootFilesystem: true`.
 
 For several clusters in one Grafana, set a distinct `COLLECTOR_CLUSTER_NAME` per cluster. Use
 separate tenants when isolation is required, or a shared tenant with dashboards and queries

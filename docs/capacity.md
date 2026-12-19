@@ -66,11 +66,14 @@ enabled; the export queues and central buffer can retain data during an outage.
 | 3,000 | 256 MiB | 512 MiB | Prefer a 1 CPU limit and watch queue gauges. |
 
 The collector's central buffer is bounded at 16 MiB compressed. Every export destination has its
-own `QUEUE_MAX_SIZE` queue (default 4 MiB, maximum 64 MiB); the worst configured case is
-3 signals x 4 destinations x 64 MiB = 768 MiB, in addition to the central buffer, encoded batch
+own `QUEUE_MAX_SIZE` queue (default 4 MiB, maximum 1 GiB) and `SENDERS` consumers (default 4,
+maximum 16). A disk queue configured with `QUEUE_DIRECTORY` uses the same bound on disk; the
+worst configured case is
+3 signals x 4 destinations x 1 GiB = 12 GiB on disk, in addition to the central buffer, encoded batch
 and active request bodies. At defaults the worst case is 48 MiB, and one destination per signal
 uses at most 12 MiB. Gzip queues are bounded by compressed bytes. Set alerts on
 `log_sentinel_collector_queue_items` by signal and endpoint, and size the pod for the configured
-sum before raising queue limits.
+sum before raising queue limits. For OpenShift, apply `deploy/openshift/disk-queue-patch.yaml` to
+mount a restricted-v2-compatible `emptyDir`; use a PVC when queued data must survive pod eviction.
 No numerical comparison with Grafana Alloy is known from this work; only the qualitative fact that
 this collector has explicit bounded queues and a Go process is established here.

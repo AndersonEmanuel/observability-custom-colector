@@ -2,8 +2,11 @@
 
 ## Unreleased
 
-- Added per-destination timeout, retries, gzip, bounded queue size, safe headers and mutual TLS,
-  with destination → signal → shared → default fallback.
+- Added Alloy-style time-based retries for 429, 5xx and connection errors, gzip and 30s timeout
+  defaults, parallel destination senders, newest-batch queue refusal, and destination → signal →
+  shared → default fallback. `MAX_RETRIES` was never released and is not accepted.
+- Added optional per-destination disk queues with bounded CRC-32C segments, replay after restart,
+  corruption accounting, secure permissions and an exclusive queue-root lock.
 
 ## 0.1.0 — Unreleased
 

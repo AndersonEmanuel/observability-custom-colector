@@ -41,11 +41,14 @@ type selfMetricsSink interface {
 type item struct {
 	body  []byte
 	count int
+	id    uint64
 }
 type queue struct {
 	items                []item
 	bytes, sent, dropped int
 	reason               string
+	disk                 *diskQueue
+	corrupt              int
 }
 
 type endpoint struct {
@@ -66,11 +69,20 @@ type Exporter struct {
 	closeOnce   sync.Once
 	selfMetrics *selfmetrics.Registry
 	cpu         cpuCounter
+	queueLocks  map[string]*queueLock
 }
 
 // SetSelfMetrics connects the exporter to the collector's local registry.
 func (exporter *Exporter) SetSelfMetrics(registry *selfmetrics.Registry) {
 	exporter.selfMetrics = registry
+	for signal, endpoints := range exporter.endpoints {
+		for index, destination := range endpoints {
+			if destination.queue.corrupt > 0 {
+				exporter.addDropped(signal, index, destination.queue.corrupt, "corrupt")
+				destination.queue.corrupt = 0
+			}
+		}
+	}
 }
 
 func (exporter *Exporter) setQueueMetric(signal, endpointIndex int, value int) {
@@ -111,10 +123,49 @@ func New(settings config.Export, log *slog.Logger) (*Exporter, error) {
 	exporter := &Exporter{client: httpClient, log: log, cancel: cancel}
 	for signal, configured := range destinations {
 		for index, destination := range configured {
-			state := &endpoint{configuration: destination, notify: make(chan struct{}, 1)}
+			if destination.QueueDirectory != "" {
+				if exporter.queueLocks == nil {
+					exporter.queueLocks = map[string]*queueLock{}
+				}
+				if _, locked := exporter.queueLocks[destination.QueueDirectory]; !locked {
+					var lock *queueLock
+					lock, err = acquireQueueLock(destination.QueueDirectory)
+					if err == nil {
+						exporter.queueLocks[destination.QueueDirectory] = lock
+					}
+				}
+				if err != nil {
+					cancel()
+					exporter.releaseQueueLocks()
+					return nil, err
+				}
+			}
+			senders := destination.Senders
+			if senders < 1 {
+				senders = 1
+			}
+			state := &endpoint{configuration: destination, notify: make(chan struct{}, senders)}
+			if destination.QueueDirectory != "" {
+				state.queue.disk, err = openDiskQueue(destination.QueueDirectory, signalName(signal), index, destination.QueueMaxSize)
+				if err != nil {
+					exporter.releaseQueueLocks()
+					cancel()
+					return nil, err
+				}
+				state.queue.corrupt = state.queue.disk.corrupt
+				for _, record := range state.queue.disk.records {
+					state.queue.items = append(state.queue.items, record.item)
+				}
+				state.queue.bytes = state.queue.disk.bytes
+			}
 			exporter.endpoints[signal] = append(exporter.endpoints[signal], state)
-			exporter.wg.Add(1)
-			go exporter.worker(shutdownContext, signal, index, state)
+			exporter.wg.Add(senders)
+			for range senders {
+				go exporter.worker(shutdownContext, signal, index, state)
+			}
+			if len(state.queue.items) > 0 {
+				exporter.notifySenders(state)
+			}
 		}
 	}
 	return exporter, nil
@@ -143,7 +194,26 @@ func (exporter *Exporter) Close() {
 			<-done
 		}
 		exporter.client.close()
+		exporter.syncDiskQueues()
+		exporter.releaseQueueLocks()
 	})
+}
+
+func (exporter *Exporter) releaseQueueLocks() {
+	for _, lock := range exporter.queueLocks {
+		lock.release()
+	}
+	exporter.queueLocks = nil
+}
+
+func (exporter *Exporter) syncDiskQueues() {
+	for _, endpoints := range exporter.endpoints {
+		for _, destination := range endpoints {
+			if destination.queue.disk != nil {
+				_ = destination.queue.disk.syncSegments()
+			}
+		}
+	}
 }
 
 // OfferLogs queues logs without blocking and without returning an error.
@@ -254,13 +324,19 @@ func (exporter *Exporter) offer(signal int, encode func() []byte, count int) {
 		if queueMaxSize == 0 {
 			queueMaxSize = maxQueueBytes
 		}
-		for destination.queue.bytes+len(queuedBody) > queueMaxSize && len(destination.queue.items) > 0 {
-			old := destination.queue.items[0]
-			destination.queue.items[0] = item{}
-			destination.queue.items = destination.queue.items[1:]
-			destination.queue.bytes -= len(old.body)
-			destination.queue.dropped += old.count
-			exporter.addDropped(signal, index, old.count, "queue_full")
+		if destination.queue.disk != nil {
+			queued, appendError := destination.queue.disk.append(queuedBody, count)
+			if appendError != nil {
+				destination.queue.dropped += count
+				destination.queue.reason = "queue full"
+				exporter.addDropped(signal, index, count, "queue_full")
+				continue
+			}
+			destination.queue.items = append(destination.queue.items, queued)
+			destination.queue.bytes = destination.queue.disk.bytes
+			exporter.setQueueMetric(signal, index, len(destination.queue.items))
+			exporter.notifySenders(destination)
+			continue
 		}
 		if destination.queue.bytes+len(queuedBody) > queueMaxSize {
 			destination.queue.dropped += count
@@ -269,12 +345,23 @@ func (exporter *Exporter) offer(signal int, encode func() []byte, count int) {
 			exporter.setQueueMetric(signal, index, len(destination.queue.items))
 			continue
 		}
-		destination.queue.items = append(destination.queue.items, item{queuedBody, count})
+		destination.queue.items = append(destination.queue.items, item{body: queuedBody, count: count})
 		destination.queue.bytes += len(queuedBody)
 		exporter.setQueueMetric(signal, index, len(destination.queue.items))
+		exporter.notifySenders(destination)
+	}
+}
+
+func (exporter *Exporter) notifySenders(destination *endpoint) {
+	senders := destination.configuration.Senders
+	if senders < 1 {
+		senders = 1
+	}
+	for range senders {
 		select {
 		case destination.notify <- struct{}{}:
 		default:
+			return
 		}
 	}
 }
@@ -290,10 +377,12 @@ func (exporter *Exporter) worker(workerContext context.Context, signal, endpoint
 	for {
 		select {
 		case <-destination.notify:
-			for {
-				if !exporter.deliverOne(workerContext, signal, endpointIndex, destination) {
-					break
-				}
+			exporter.deliverOne(workerContext, signal, endpointIndex, destination)
+			exporter.mu.Lock()
+			queueHasItems := len(destination.queue.items) > 0
+			exporter.mu.Unlock()
+			if queueHasItems {
+				exporter.notifySenders(destination)
 			}
 		case <-ticker.C:
 			exporter.report(signal, endpointIndex, destination)
@@ -323,9 +412,19 @@ func (exporter *Exporter) deliverOne(requestContext context.Context, signal, end
 	destination.queue.items = destination.queue.items[1:]
 	destination.queue.bytes -= len(current.body)
 	exporter.setQueueMetric(signal, endpointIndex, len(destination.queue.items))
+	if destination.queue.disk != nil {
+		destination.queue.disk.reserve(current.id)
+	}
 	exporter.mu.Unlock()
 	ok, reason := exporter.client.sendDestination(requestContext, destination.configuration, current.body)
 	exporter.mu.Lock()
+	if destination.queue.disk != nil && reason != "canceled" {
+		if err := destination.queue.disk.acknowledge(current.id); err != nil {
+			reason = "queue_ack_failed"
+			ok = false
+		}
+		destination.queue.bytes = destination.queue.disk.bytes
+	}
 	if ok {
 		destination.queue.sent += current.count
 		if exporter.selfMetrics != nil {
@@ -360,8 +459,10 @@ func (exporter *Exporter) dropAll(signal, endpointIndex int, destination *endpoi
 	for _, current := range destination.queue.items {
 		destination.queue.dropped += current.count
 	}
-	destination.queue.items = nil
-	destination.queue.bytes = 0
+	if destination.queue.disk == nil {
+		destination.queue.items = nil
+		destination.queue.bytes = 0
+	}
 	exporter.setQueueMetric(signal, endpointIndex, 0)
 	destination.queue.reason = reason
 	exporter.mu.Unlock()

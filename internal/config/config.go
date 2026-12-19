@@ -105,10 +105,15 @@ type Destination struct {
 	URL, AuthorizationPath, Tenant, CAPath            string
 	AuthorizationSetting                              string
 	ClientCertificatePath, ClientKeyPath, HeadersPath string
+	QueueDirectory                                    string
 	Timeout                                           time.Duration
-	MaxRetries                                        int
+	RetryEnabled                                      bool
+	RetryInitialInterval                              time.Duration
+	RetryMaxInterval                                  time.Duration
+	RetryMaxElapsedTime                               time.Duration
 	Compression                                       string
 	QueueMaxSize                                      int
+	Senders                                           int
 	AllowExternal                                     bool
 }
 
@@ -312,7 +317,7 @@ var knownNames = func() map[string]bool {
 	} {
 		result[name] = true
 	}
-	properties := []string{"AUTHORIZATION_FILE", "TENANT", "CA_FILE", "CLIENT_CERTIFICATE_FILE", "CLIENT_KEY_FILE", "HEADERS_FILE", "TIMEOUT", "MAX_RETRIES", "COMPRESSION", "QUEUE_MAX_SIZE", "ALLOW_EXTERNAL"}
+	properties := []string{"AUTHORIZATION_FILE", "TENANT", "CA_FILE", "CLIENT_CERTIFICATE_FILE", "CLIENT_KEY_FILE", "HEADERS_FILE", "QUEUE_DIRECTORY", "TIMEOUT", "RETRY_ENABLED", "RETRY_INITIAL_INTERVAL", "RETRY_MAX_INTERVAL", "RETRY_MAX_ELAPSED_TIME", "COMPRESSION", "QUEUE_MAX_SIZE", "SENDERS", "ALLOW_EXTERNAL"}
 	for _, signal := range []string{"LOGS", "TRACES", "METRICS"} {
 		for _, property := range properties {
 			result["COLLECTOR_"+signal+"_EXPORT_"+property] = true
@@ -414,7 +419,7 @@ func (environment lookup) export(settings *Settings) error {
 	result.CAPath = environment.text("COLLECTOR_EXPORT_CA_FILE", "")
 	result.Tenant = environment.text("COLLECTOR_EXPORT_TENANT", "")
 	configured := false
-	properties := []string{"AUTHORIZATION_FILE", "TENANT", "CA_FILE", "CLIENT_CERTIFICATE_FILE", "CLIENT_KEY_FILE", "HEADERS_FILE", "TIMEOUT", "MAX_RETRIES", "COMPRESSION", "QUEUE_MAX_SIZE", "ALLOW_EXTERNAL"}
+	properties := []string{"AUTHORIZATION_FILE", "TENANT", "CA_FILE", "CLIENT_CERTIFICATE_FILE", "CLIENT_KEY_FILE", "HEADERS_FILE", "QUEUE_DIRECTORY", "TIMEOUT", "RETRY_ENABLED", "RETRY_INITIAL_INTERVAL", "RETRY_MAX_INTERVAL", "RETRY_MAX_ELAPSED_TIME", "COMPRESSION", "QUEUE_MAX_SIZE", "SENDERS", "ALLOW_EXTERNAL"}
 	propertyValue := func(destinationName, signalName, sharedName, fallback string) (string, string) {
 		for _, name := range []string{destinationName, signalName, sharedName} {
 			if value, ok := environment(name); ok && strings.TrimSpace(value) != "" {
@@ -422,6 +427,93 @@ func (environment lookup) export(settings *Settings) error {
 			}
 		}
 		return fallback, ""
+	}
+	parseDestination := func(destination Destination, resolve func(string, string) (string, string), settingPrefix string) (Destination, error) {
+		var settingName string
+		timeoutRaw, timeoutName := resolve("TIMEOUT", "30s")
+		destination.Timeout, _ = time.ParseDuration(timeoutRaw)
+		if parsed, parseError := time.ParseDuration(timeoutRaw); parseError != nil || parsed < time.Second || parsed > time.Minute {
+			if timeoutName == "" {
+				timeoutName = settingPrefix + "TIMEOUT"
+			}
+			return Destination{}, fmt.Errorf("%s must be a duration from 1s to 1m", timeoutName)
+		}
+		destination.Timeout, _ = time.ParseDuration(timeoutRaw)
+		enabledRaw, enabledName := resolve("RETRY_ENABLED", "true")
+		if enabledRaw != "true" && enabledRaw != "false" {
+			if enabledName == "" {
+				enabledName = settingPrefix + "RETRY_ENABLED"
+			}
+			return Destination{}, fmt.Errorf("%s must be true or false", enabledName)
+		}
+		destination.RetryEnabled = enabledRaw == "true"
+		initialRaw, initialName := resolve("RETRY_INITIAL_INTERVAL", "5s")
+		maxRaw, maxName := resolve("RETRY_MAX_INTERVAL", "30s")
+		elapsedRaw, elapsedName := resolve("RETRY_MAX_ELAPSED_TIME", "5m")
+		initial, initialError := time.ParseDuration(initialRaw)
+		maximum, maximumError := time.ParseDuration(maxRaw)
+		elapsed, elapsedError := time.ParseDuration(elapsedRaw)
+		if initialError != nil || initial < time.Second || initial > time.Minute {
+			if initialName == "" {
+				initialName = settingPrefix + "RETRY_INITIAL_INTERVAL"
+			}
+			return Destination{}, fmt.Errorf("%s must be a duration from 1s to 1m", initialName)
+		}
+		if maximumError != nil || maximum < initial || maximum > 5*time.Minute {
+			if maxName == "" {
+				maxName = settingPrefix + "RETRY_MAX_INTERVAL"
+			}
+			return Destination{}, fmt.Errorf("%s must be at least the initial interval and at most 5m", maxName)
+		}
+		if elapsedError != nil || elapsed < 0 || elapsed > 24*time.Hour {
+			if elapsedName == "" {
+				elapsedName = settingPrefix + "RETRY_MAX_ELAPSED_TIME"
+			}
+			return Destination{}, fmt.Errorf("%s must be 0s or a duration up to 24h", elapsedName)
+		}
+		destination.RetryInitialInterval, destination.RetryMaxInterval, destination.RetryMaxElapsedTime = initial, maximum, elapsed
+		destination.Compression, settingName = resolve("COMPRESSION", "gzip")
+		if destination.Compression != "none" && destination.Compression != "gzip" {
+			if settingName == "" {
+				settingName = settingPrefix + "COMPRESSION"
+			}
+			return Destination{}, fmt.Errorf("%s must be none or gzip", settingName)
+		}
+		sendersRaw, sendersName := resolve("SENDERS", "4")
+		senders, sendersError := strconv.Atoi(sendersRaw)
+		if sendersError != nil || senders < 1 || senders > 16 {
+			if sendersName == "" {
+				sendersName = settingPrefix + "SENDERS"
+			}
+			return Destination{}, fmt.Errorf("%s must be from 1 to 16", sendersName)
+		}
+		destination.Senders = senders
+		queueRaw, queueName := resolve("QUEUE_MAX_SIZE", "4MB")
+		queueSize, parseError := parseSize(queueRaw)
+		if parseError != nil || queueSize < 256<<10 || queueSize > 1<<30 {
+			if queueName == "" {
+				queueName = "COLLECTOR_EXPORT_QUEUE_MAX_SIZE"
+			}
+			return Destination{}, fmt.Errorf("%s must be a size from 256KB to 1GB", queueName)
+		}
+		destination.QueueMaxSize = queueSize
+		queueDirectory, queueDirectoryName := resolve("QUEUE_DIRECTORY", "")
+		if len(queueDirectory) > 4096 || strings.IndexByte(queueDirectory, 0) >= 0 {
+			if queueDirectoryName == "" {
+				queueDirectoryName = settingPrefix + "QUEUE_DIRECTORY"
+			}
+			return Destination{}, fmt.Errorf("%s is invalid", queueDirectoryName)
+		}
+		destination.QueueDirectory = queueDirectory
+		allowRaw, allowName := resolve("ALLOW_EXTERNAL", "false")
+		if allowRaw != "true" && allowRaw != "false" {
+			if allowName == "" {
+				allowName = settingPrefix + "ALLOW_EXTERNAL"
+			}
+			return Destination{}, fmt.Errorf("%s must be true or false", allowName)
+		}
+		destination.AllowExternal = allowRaw == "true"
+		return destination, nil
 	}
 	signals := []struct {
 		word, singleURL, authorizationName, tenantName string
@@ -481,50 +573,12 @@ func (environment lookup) export(settings *Settings) error {
 			destination.ClientCertificatePath, _ = resolved("CLIENT_CERTIFICATE_FILE", "")
 			destination.ClientKeyPath, _ = resolved("CLIENT_KEY_FILE", "")
 			destination.HeadersPath, _ = resolved("HEADERS_FILE", "")
-			timeoutRaw, timeoutName := resolved("TIMEOUT", "10s")
-			if timeoutName != "" {
-				timeout, parseError := time.ParseDuration(timeoutRaw)
-				if parseError != nil || timeout < time.Second || timeout > time.Minute {
-					return fmt.Errorf("%s must be a duration from 1s to 1m", timeoutName)
-				}
-				destination.Timeout = timeout
-			} else {
-				destination.Timeout = 10 * time.Second
+			destination.QueueDirectory, _ = resolved("QUEUE_DIRECTORY", "")
+			var parseError error
+			destination, parseError = parseDestination(destination, resolved, prefix)
+			if parseError != nil {
+				return parseError
 			}
-			retriesRaw, retriesName := resolved("MAX_RETRIES", "2")
-			retries, parseError := strconv.Atoi(retriesRaw)
-			if parseError != nil || retries < 0 || retries > 5 {
-				if retriesName == "" {
-					retriesName = "COLLECTOR_EXPORT_MAX_RETRIES"
-				}
-				return fmt.Errorf("%s must be from 0 to 5", retriesName)
-			}
-			destination.MaxRetries = retries
-			var compressionName string
-			destination.Compression, compressionName = resolved("COMPRESSION", "none")
-			if destination.Compression != "none" && destination.Compression != "gzip" {
-				if compressionName == "" {
-					compressionName = "COLLECTOR_EXPORT_COMPRESSION"
-				}
-				return fmt.Errorf("%s must be none or gzip", compressionName)
-			}
-			queueRaw, queueName := resolved("QUEUE_MAX_SIZE", "4MB")
-			queueSize, parseError := parseSize(queueRaw)
-			if parseError != nil || queueSize < 256<<10 || queueSize > 64<<20 {
-				if queueName == "" {
-					queueName = "COLLECTOR_EXPORT_QUEUE_MAX_SIZE"
-				}
-				return fmt.Errorf("%s must be a size from 256KB to 64MB", queueName)
-			}
-			destination.QueueMaxSize = queueSize
-			allowRaw, allowName := resolved("ALLOW_EXTERNAL", "false")
-			if allowRaw != "true" && allowRaw != "false" {
-				if allowName == "" {
-					allowName = "COLLECTOR_EXPORT_ALLOW_EXTERNAL"
-				}
-				return fmt.Errorf("%s must be true or false", allowName)
-			}
-			destination.AllowExternal = allowRaw == "true"
 			if destination.ClientCertificatePath == "" && destination.ClientKeyPath != "" {
 				return errors.New(prefix + "CLIENT_KEY_FILE requires " + prefix + "CLIENT_CERTIFICATE_FILE")
 			}
@@ -552,42 +606,14 @@ func (environment lookup) export(settings *Settings) error {
 			destination.ClientCertificatePath = resolve("CLIENT_CERTIFICATE_FILE", "")
 			destination.ClientKeyPath = resolve("CLIENT_KEY_FILE", "")
 			destination.HeadersPath = resolve("HEADERS_FILE", "")
-			timeoutRaw, timeoutName := propertyValue("", "COLLECTOR_"+signal.word+"_EXPORT_TIMEOUT", "COLLECTOR_EXPORT_TIMEOUT", "10s")
-			destination.Timeout, err = time.ParseDuration(timeoutRaw)
-			if err != nil || destination.Timeout < time.Second || destination.Timeout > time.Minute {
-				if timeoutName == "" {
-					timeoutName = "COLLECTOR_EXPORT_TIMEOUT"
-				}
-				return fmt.Errorf("%s must be a duration from 1s to 1m", timeoutName)
+			destination.QueueDirectory = resolve("QUEUE_DIRECTORY", "")
+			var parseError error
+			destination, parseError = parseDestination(destination, func(property, fallback string) (string, string) {
+				return propertyValue("", "COLLECTOR_"+signal.word+"_EXPORT_"+property, "COLLECTOR_EXPORT_"+property, fallback)
+			}, "COLLECTOR_"+signal.word+"_EXPORT_")
+			if parseError != nil {
+				return parseError
 			}
-			retriesRaw, retriesName := propertyValue("", "COLLECTOR_"+signal.word+"_EXPORT_MAX_RETRIES", "COLLECTOR_EXPORT_MAX_RETRIES", "2")
-			destination.MaxRetries, err = strconv.Atoi(retriesRaw)
-			if err != nil || destination.MaxRetries < 0 || destination.MaxRetries > 5 {
-				if retriesName == "" {
-					retriesName = "COLLECTOR_EXPORT_MAX_RETRIES"
-				}
-				return fmt.Errorf("%s must be from 0 to 5", retriesName)
-			}
-			destination.Compression = resolve("COMPRESSION", "none")
-			if destination.Compression != "none" && destination.Compression != "gzip" {
-				return errors.New("COLLECTOR_" + signal.word + "_EXPORT_COMPRESSION must be none or gzip")
-			}
-			queueRaw, queueName := propertyValue("", "COLLECTOR_"+signal.word+"_EXPORT_QUEUE_MAX_SIZE", "COLLECTOR_EXPORT_QUEUE_MAX_SIZE", "4MB")
-			destination.QueueMaxSize, err = parseSize(queueRaw)
-			if err != nil || destination.QueueMaxSize < 256<<10 || destination.QueueMaxSize > 64<<20 {
-				if queueName == "" {
-					queueName = "COLLECTOR_EXPORT_QUEUE_MAX_SIZE"
-				}
-				return fmt.Errorf("%s must be a size from 256KB to 64MB", queueName)
-			}
-			allowRaw, allowName := propertyValue("", "COLLECTOR_"+signal.word+"_EXPORT_ALLOW_EXTERNAL", "COLLECTOR_EXPORT_ALLOW_EXTERNAL", "false")
-			if allowRaw != "true" && allowRaw != "false" {
-				if allowName == "" {
-					allowName = "COLLECTOR_EXPORT_ALLOW_EXTERNAL"
-				}
-				return fmt.Errorf("%s must be true or false", allowName)
-			}
-			destination.AllowExternal = allowRaw == "true"
 			if destination.ClientCertificatePath == "" && destination.ClientKeyPath != "" {
 				return errors.New("COLLECTOR_" + signal.word + "_EXPORT_CLIENT_KEY_FILE requires COLLECTOR_" + signal.word + "_EXPORT_CLIENT_CERTIFICATE_FILE")
 			}
@@ -630,7 +656,11 @@ func (environment lookup) export(settings *Settings) error {
 	if !configured {
 		if result.AuthPath != "" || result.CAPath != "" || result.Tenant != "" || result.AllowExternal ||
 			result.LogsAuthorizationPath != "" || result.TracesAuthorizationPath != "" || result.MetricsAuthorizationPath != "" ||
-			result.LogsTenant != "" || result.TracesTenant != "" || result.MetricsTenant != "" {
+			result.LogsTenant != "" || result.TracesTenant != "" || result.MetricsTenant != "" ||
+			environment.text("COLLECTOR_EXPORT_QUEUE_DIRECTORY", "") != "" ||
+			environment.text("COLLECTOR_LOGS_EXPORT_QUEUE_DIRECTORY", "") != "" ||
+			environment.text("COLLECTOR_TRACES_EXPORT_QUEUE_DIRECTORY", "") != "" ||
+			environment.text("COLLECTOR_METRICS_EXPORT_QUEUE_DIRECTORY", "") != "" {
 			return errors.New("export authentication, CA, tenant and external access settings have no " +
 				"effect without an export URL")
 		}
@@ -658,9 +688,9 @@ func (environment lookup) export(settings *Settings) error {
 }
 
 func parseSize(raw string) (int, error) {
-	digits := strings.TrimRight(raw, "KMB")
+	digits := strings.TrimRight(raw, "KMBG")
 	unit := raw[len(digits):]
-	multiplier := map[string]int{"KB": 1 << 10, "MB": 1 << 20}[unit]
+	multiplier := map[string]int{"KB": 1 << 10, "MB": 1 << 20, "GB": 1 << 30}[unit]
 	value, err := strconv.Atoi(digits)
 	if err != nil || multiplier == 0 {
 		return 0, errors.New("invalid size")

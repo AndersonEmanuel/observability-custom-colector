@@ -36,6 +36,37 @@ request with HTTP 400, and the self metrics had no timestamp, so Mimir rejected 
 1970. `internal/export/structure_test.go` now checks the OTLP structure and the timestamps of every
 encoder.
 
-What a destination outage means: the export queue retries a request three times and then drops it.
-Every log line written while Loki was down was lost; the loss is visible in
-`log_sentinel_collector_items_dropped_total{signal="logs"}`.
+The outage harness now asserts sequence continuity after recovery. With the default memory queue,
+the assertion is valid only while the queue bound is not reached; the disk-queue variant also
+restarts the collector container while Loki is unavailable and checks the replayed sequence range.
+
+## Benchmark against Grafana Alloy
+
+Run `bash test/e2e/benchmark/run.sh` from the collector module after the base kind e2e cluster is
+running. The harness loads the locally available `grafana/alloy:v1.23.0`, deploys Alloy beside the
+collector, and gives both readers the same `apps` namespace and the same sequence-numbered log
+generator. Alloy uses `discovery.kubernetes`, `loki.source.kubernetes`, `loki.write`,
+`otelcol.receiver.otlp`, and `otelcol.exporter.otlphttp` with Alloy defaults except for local
+addresses. The `delivery_tool` label and the collector cluster label keep the result sets separate.
+
+For each configured rate (default 200, 1,000 and 5,000 lines/s), the script samples CPU and memory
+every 10 seconds, calculates delivered lines/s and missing sequence numbers, runs a 90-second Loki
+outage, and writes `test/e2e/benchmark/results/benchmark.csv` and `benchmark.md`. It also attempts to
+read `apiserver_request_total`; `NA` means that the kind API server metrics endpoint was not
+available. Metrics-server is used for pod resource samples; it is not an Alloy built-in and is
+therefore an external measurement dependency, not an Alloy feature comparison.
+
+The numbers below are intentionally a placeholder. Fill them from the generated CSV after running
+on the target kind host. They are not a production capacity claim: kind, local storage, image
+cache state, Kubernetes version, CPU contention, Loki retention and the selected generator rates
+all affect the result. The outage comparison measures this topology's queues and recovery, not
+durability after node loss or a Loki data-store failure.
+
+| Tool | Rate (lines/s) | CPU (mCPU) | Memory (MiB) | Delivered/s | Lost sequences | 90 s outage loss | API requests | Notes |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| Log Sentinel collector | 200 | TBD | TBD | TBD | TBD | TBD | TBD | Fill from benchmark.csv |
+| Grafana Alloy | 200 | TBD | TBD | TBD | TBD | TBD | TBD | Fill from benchmark.csv |
+| Log Sentinel collector | 1,000 | TBD | TBD | TBD | TBD | TBD | TBD | Fill from benchmark.csv |
+| Grafana Alloy | 1,000 | TBD | TBD | TBD | TBD | TBD | TBD | Fill from benchmark.csv |
+| Log Sentinel collector | 5,000 | TBD | TBD | TBD | TBD | TBD | TBD | Fill from benchmark.csv |
+| Grafana Alloy | 5,000 | TBD | TBD | TBD | TBD | TBD | TBD | Fill from benchmark.csv |

@@ -1,0 +1,35 @@
+discovery.kubernetes "apps" {
+  role = "pod"
+  namespaces { names = ["apps"] }
+}
+discovery.relabel "benchmark_pods" {
+  targets = discovery.kubernetes.apps.targets
+  rule {
+    source_labels = ["__meta_kubernetes_pod_label_app"]
+    regex = "benchmark-generator"
+    action = "keep"
+  }
+}
+loki.process "benchmark" {
+  stage.static_labels { values = { delivery_tool = "alloy" } }
+  forward_to = [loki.write.benchmark.receiver]
+}
+loki.source.kubernetes "benchmark" {
+  targets = discovery.relabel.benchmark_pods.output
+  forward_to = [loki.process.benchmark.receiver]
+}
+loki.write "benchmark" {
+  endpoint {
+    url = "http://loki.monitoring.svc:3100/loki/api/v1/push"
+    headers = { "X-Scope-OrgID" = "alloy-benchmark" }
+  }
+}
+otelcol.receiver.otlp "benchmark" {
+  grpc { endpoint = "0.0.0.0:4317" }
+  http { endpoint = "0.0.0.0:4318" }
+  output { traces = [otelcol.exporter.otlphttp.tempo.input] }
+}
+otelcol.exporter.otlphttp "tempo" {
+  client { endpoint = "http://tempo.monitoring.svc:4318" }
+}
+

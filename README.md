@@ -18,6 +18,10 @@ The public OpenShift starting point is `deploy/openshift/`; replace its `REPLACE
 applying. `scripts/namespaces.sh` prints validated RoleBinding YAML and trace-label commands for
 namespace onboarding without contacting the cluster.
 
+For an optional persistent queue, review and apply the restricted-v2-compatible
+`deploy/openshift/disk-queue-patch.yaml`; it mounts a bounded `emptyDir` at
+`/var/lib/log-sentinel-collector/queue` and sets `COLLECTOR_EXPORT_QUEUE_DIRECTORY`.
+
 When enabled, `/metrics` on the health port serves Prometheus text format 0.0.4. The metrics
 signal also includes container resource requests, pod phase, last termination reason, and
 Deployment and StatefulSet replica families. OTLP/gRPC traces use port 4317 by default; the
@@ -129,6 +133,10 @@ Supported kinds are `persistentvolumeclaims`, `ingresses`, `routes`, `services`,
 | `COLLECTOR_TRACES_EXPORT_TENANT` | `traces.export.tenant` | shared value | At most 256 printable ASCII characters | Traces-only Mimir tenant; overrides the shared value. |
 | `COLLECTOR_METRICS_EXPORT_TENANT` | `metrics.export.tenant` | shared value | At most 256 printable ASCII characters | Metrics-only Mimir tenant; overrides the shared value. |
 | `COLLECTOR_EXPORT_ALLOW_EXTERNAL` | `export.allow-external` | `false` | `true`, `false` | Allow public destinations, only with HTTPS. |
+| `COLLECTOR_EXPORT_QUEUE_DIRECTORY` | `export.queue-directory` | none | Directory path | Optional persistent queue root; use an emptyDir or PVC. |
+| `COLLECTOR_LOGS_EXPORT_QUEUE_DIRECTORY` | `logs.export.queue-directory` | shared value | Directory path | Logs persistent queue root. |
+| `COLLECTOR_TRACES_EXPORT_QUEUE_DIRECTORY` | `traces.export.queue-directory` | shared value | Directory path | Traces persistent queue root. |
+| `COLLECTOR_METRICS_EXPORT_QUEUE_DIRECTORY` | `metrics.export.queue-directory` | shared value | Directory path | Metrics persistent queue root. |
 
 Indexed fan-out settings use the same row for each signal and destination index (0 through 3):
 
@@ -182,6 +190,33 @@ Indexed fan-out settings use the same row for each signal and destination index 
 | `COLLECTOR_METRICS_EXPORT_3_AUTHORIZATION_FILE` | `metrics.export[3].authorization-file` | signal/shared value | File path | Fourth metrics destination authorization. |
 | `COLLECTOR_METRICS_EXPORT_3_TENANT` | `metrics.export[3].tenant` | signal/shared value | Printable ASCII | Fourth metrics destination tenant. |
 | `COLLECTOR_METRICS_EXPORT_3_CA_FILE` | `metrics.export[3].ca-file` | shared value | File path | Fourth metrics destination CA bundle. |
+| `COLLECTOR_LOGS_EXPORT_0_QUEUE_DIRECTORY` | `logs.export[0].queue-directory` | signal/shared value | Directory path | First logs persistent queue root. |
+| `COLLECTOR_LOGS_EXPORT_1_QUEUE_DIRECTORY` | `logs.export[1].queue-directory` | signal/shared value | Directory path | Second logs persistent queue root. |
+| `COLLECTOR_LOGS_EXPORT_2_QUEUE_DIRECTORY` | `logs.export[2].queue-directory` | signal/shared value | Directory path | Third logs persistent queue root. |
+| `COLLECTOR_LOGS_EXPORT_3_QUEUE_DIRECTORY` | `logs.export[3].queue-directory` | signal/shared value | Directory path | Fourth logs persistent queue root. |
+| `COLLECTOR_TRACES_EXPORT_0_QUEUE_DIRECTORY` | `traces.export[0].queue-directory` | signal/shared value | Directory path | First traces persistent queue root. |
+| `COLLECTOR_TRACES_EXPORT_1_QUEUE_DIRECTORY` | `traces.export[1].queue-directory` | signal/shared value | Directory path | Second traces persistent queue root. |
+| `COLLECTOR_TRACES_EXPORT_2_QUEUE_DIRECTORY` | `traces.export[2].queue-directory` | signal/shared value | Directory path | Third traces persistent queue root. |
+| `COLLECTOR_TRACES_EXPORT_3_QUEUE_DIRECTORY` | `traces.export[3].queue-directory` | signal/shared value | Directory path | Fourth traces persistent queue root. |
+| `COLLECTOR_METRICS_EXPORT_0_QUEUE_DIRECTORY` | `metrics.export[0].queue-directory` | signal/shared value | Directory path | First metrics persistent queue root. |
+| `COLLECTOR_METRICS_EXPORT_1_QUEUE_DIRECTORY` | `metrics.export[1].queue-directory` | signal/shared value | Directory path | Second metrics persistent queue root. |
+| `COLLECTOR_METRICS_EXPORT_2_QUEUE_DIRECTORY` | `metrics.export[2].queue-directory` | signal/shared value | Directory path | Third metrics persistent queue root. |
+| `COLLECTOR_METRICS_EXPORT_3_QUEUE_DIRECTORY` | `metrics.export[3].queue-directory` | signal/shared value | Directory path | Fourth metrics persistent queue root. |
+
+Each indexed destination also accepts `COLLECTOR_<SIGNAL>_EXPORT_<N>_QUEUE_DIRECTORY`.
+`QUEUE_DIRECTORY` follows destination, signal, shared and default fallback order. When set, the
+collector creates `<signal>-<index>` directories below it, persists length-prefixed CRC-32C
+records, replays them after restart, and refuses a second collector using the same root. The
+directory is mode 0700 and queue files are mode 0600. `COLLECTOR_EXPORT_QUEUE_MAX_SIZE` (or its
+destination/signal override) is 256KB to 1GB and bounds on-disk records.
+
+Concrete indexed setting names are `COLLECTOR_LOGS_EXPORT_0_QUEUE_DIRECTORY`,
+`COLLECTOR_LOGS_EXPORT_1_QUEUE_DIRECTORY`, `COLLECTOR_LOGS_EXPORT_2_QUEUE_DIRECTORY`,
+`COLLECTOR_LOGS_EXPORT_3_QUEUE_DIRECTORY`, `COLLECTOR_TRACES_EXPORT_0_QUEUE_DIRECTORY`,
+`COLLECTOR_TRACES_EXPORT_1_QUEUE_DIRECTORY`, `COLLECTOR_TRACES_EXPORT_2_QUEUE_DIRECTORY`,
+`COLLECTOR_TRACES_EXPORT_3_QUEUE_DIRECTORY`, `COLLECTOR_METRICS_EXPORT_0_QUEUE_DIRECTORY`,
+`COLLECTOR_METRICS_EXPORT_1_QUEUE_DIRECTORY`, `COLLECTOR_METRICS_EXPORT_2_QUEUE_DIRECTORY`, and
+`COLLECTOR_METRICS_EXPORT_3_QUEUE_DIRECTORY`.
 
 ### Central instance (REST)
 
@@ -209,6 +244,11 @@ Indexed fan-out settings use the same row for each signal and destination index 
 | --- | --- | --- | --- | --- |
 | `COLLECTOR_DELIVERY_BATCH_SIZE` | `delivery.batch-size` | `1000` | `1` to `10000` | Maximum items in a central delivery batch. |
 | `COLLECTOR_DELIVERY_MAX_AGE` | `delivery.max-age` | `15m` | `1m` to `24h` | Maximum age of an undelivered batch. |
+
+The optional queue setting is also accepted on each legacy signal destination as
+`COLLECTOR_LOGS_EXPORT_QUEUE_DIRECTORY`, `COLLECTOR_TRACES_EXPORT_QUEUE_DIRECTORY`, or
+`COLLECTOR_METRICS_EXPORT_QUEUE_DIRECTORY`. Indexed names are
+`COLLECTOR_LOGS_EXPORT_0_QUEUE_DIRECTORY` through `_3_`, and equivalently for traces and metrics.
 
 ## Sending traces
 
@@ -301,13 +341,184 @@ uses the signal and shared values. The first matching value wins.
 | `CA_FILE` | system roots | PEM file, at most 64 KiB | Additional server CA bundle. |
 | `CLIENT_CERTIFICATE_FILE` + `CLIENT_KEY_FILE` | none | PEM files, each at most 64 KiB; both or neither | Mutual TLS client identity. |
 | `HEADERS_FILE` | none | up to 16 `Name: value` lines, 8 KiB total | Additional safe request headers. |
-| `TIMEOUT` | `10s` | duration from `1s` to `60s` | Per-request timeout. |
-| `MAX_RETRIES` | `2` | integer `0` to `5` | Retries after the first attempt. |
-| `COMPRESSION` | `none` | `none` or `gzip` | Body encoding; gzip sets `Content-Encoding: gzip`. |
+| `TIMEOUT` | `30s` | duration from `1s` to `60s` | Per-request timeout. |
+| `RETRY_ENABLED` | `true` | `true` or `false` | Retry 429, 5xx and connection errors. |
+| `RETRY_INITIAL_INTERVAL` | `5s` | duration from `1s` to `1m` | Initial exponential-backoff interval. |
+| `RETRY_MAX_INTERVAL` | `30s` | initial interval to `5m` | Backoff cap; Retry-After is capped here. |
+| `RETRY_MAX_ELAPSED_TIME` | `5m` | `0s` or up to `24h` | Maximum retry time; `0s` means forever. |
+| `COMPRESSION` | `gzip` | `none` or `gzip` | Body encoding; gzip sets `Content-Encoding: gzip`. |
 | `QUEUE_MAX_SIZE` | `4MB` | `256KB` to `64MB` | Bounded bytes retained by this queue. |
+| `SENDERS` | `4` | integer `1` to `16` | Parallel consumers; ordering is not guaranteed. |
 | `ALLOW_EXTERNAL` | `false` | `true` or `false` | Allow HTTPS public destinations. |
 
 The concrete shared, signal and indexed variable names are listed here so deployments can copy them directly:
+
+### Delivery reliability settings
+| `COLLECTOR_EXPORT_RETRY_INITIAL_INTERVAL` | `export.retry-initial-interval` | 5s | configured destination value | Delivery setting. |
+| `COLLECTOR_EXPORT_RETRY_MAX_INTERVAL` | `export.retry-max-interval` | 30s | configured destination value | Delivery setting. |
+| `COLLECTOR_EXPORT_RETRY_MAX_ELAPSED_TIME` | `export.retry-max-elapsed-time` | 5m | configured destination value | Delivery setting. |
+| `COLLECTOR_EXPORT_SENDERS` | `export.senders` | 4 | configured destination value | Delivery setting. |
+| `COLLECTOR_LOGS_EXPORT_RETRY_ENABLED` | `logs.retry-enabled` | true | configured destination value | Delivery setting. |
+| `COLLECTOR_LOGS_EXPORT_RETRY_INITIAL_INTERVAL` | `logs.retry-initial-interval` | 5s | configured destination value | Delivery setting. |
+| `COLLECTOR_LOGS_EXPORT_RETRY_MAX_INTERVAL` | `logs.retry-max-interval` | 30s | configured destination value | Delivery setting. |
+| `COLLECTOR_LOGS_EXPORT_RETRY_MAX_ELAPSED_TIME` | `logs.retry-max-elapsed-time` | 5m | configured destination value | Delivery setting. |
+| `COLLECTOR_LOGS_EXPORT_SENDERS` | `logs.senders` | 4 | configured destination value | Delivery setting. |
+| `COLLECTOR_LOGS_EXPORT_0_RETRY_ENABLED` | `logs.export[0].retry-enabled` | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_LOGS_EXPORT_0_RETRY_INITIAL_INTERVAL` | `logs.export[0].retry-initial-interval` | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_LOGS_EXPORT_0_RETRY_MAX_INTERVAL` | `logs.export[0].retry-max-interval` | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_LOGS_EXPORT_0_RETRY_MAX_ELAPSED_TIME` | `logs.export[0].retry-max-elapsed-time` | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_LOGS_EXPORT_0_SENDERS` | `logs.export[0].senders` | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_LOGS_EXPORT_1_RETRY_ENABLED` | `logs.export[1].retry-enabled` | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_LOGS_EXPORT_1_RETRY_INITIAL_INTERVAL` | `logs.export[1].retry-initial-interval` | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_LOGS_EXPORT_1_RETRY_MAX_INTERVAL` | `logs.export[1].retry-max-interval` | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_LOGS_EXPORT_1_RETRY_MAX_ELAPSED_TIME` | `logs.export[1].retry-max-elapsed-time` | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_LOGS_EXPORT_1_SENDERS` | `logs.export[1].senders` | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_LOGS_EXPORT_2_RETRY_ENABLED` | `logs.export[2].retry-enabled` | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_LOGS_EXPORT_2_RETRY_INITIAL_INTERVAL` | `logs.export[2].retry-initial-interval` | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_LOGS_EXPORT_2_RETRY_MAX_INTERVAL` | `logs.export[2].retry-max-interval` | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_LOGS_EXPORT_2_RETRY_MAX_ELAPSED_TIME` | `logs.export[2].retry-max-elapsed-time` | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_LOGS_EXPORT_2_SENDERS` | `logs.export[2].senders` | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_LOGS_EXPORT_3_RETRY_ENABLED` | `logs.export[3].retry-enabled` | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_LOGS_EXPORT_3_RETRY_INITIAL_INTERVAL` | `logs.export[3].retry-initial-interval` | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_LOGS_EXPORT_3_RETRY_MAX_INTERVAL` | `logs.export[3].retry-max-interval` | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_LOGS_EXPORT_3_RETRY_MAX_ELAPSED_TIME` | `logs.export[3].retry-max-elapsed-time` | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_LOGS_EXPORT_3_SENDERS` | `logs.export[3].senders` | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_TRACES_EXPORT_RETRY_ENABLED` | `traces.retry-enabled` | true | configured destination value | Delivery setting. |
+| `COLLECTOR_TRACES_EXPORT_RETRY_INITIAL_INTERVAL` | `traces.retry-initial-interval` | 5s | configured destination value | Delivery setting. |
+| `COLLECTOR_TRACES_EXPORT_RETRY_MAX_INTERVAL` | `traces.retry-max-interval` | 30s | configured destination value | Delivery setting. |
+| `COLLECTOR_TRACES_EXPORT_RETRY_MAX_ELAPSED_TIME` | `traces.retry-max-elapsed-time` | 5m | configured destination value | Delivery setting. |
+| `COLLECTOR_TRACES_EXPORT_SENDERS` | `traces.senders` | 4 | configured destination value | Delivery setting. |
+| `COLLECTOR_TRACES_EXPORT_0_RETRY_ENABLED` | `traces.export[0].retry-enabled` | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_TRACES_EXPORT_0_RETRY_INITIAL_INTERVAL` | `traces.export[0].retry-initial-interval` | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_TRACES_EXPORT_0_RETRY_MAX_INTERVAL` | `traces.export[0].retry-max-interval` | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_TRACES_EXPORT_0_RETRY_MAX_ELAPSED_TIME` | `traces.export[0].retry-max-elapsed-time` | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_TRACES_EXPORT_0_SENDERS` | `traces.export[0].senders` | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_TRACES_EXPORT_1_RETRY_ENABLED` | `traces.export[1].retry-enabled` | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_TRACES_EXPORT_1_RETRY_INITIAL_INTERVAL` | `traces.export[1].retry-initial-interval` | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_TRACES_EXPORT_1_RETRY_MAX_INTERVAL` | `traces.export[1].retry-max-interval` | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_TRACES_EXPORT_1_RETRY_MAX_ELAPSED_TIME` | `traces.export[1].retry-max-elapsed-time` | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_TRACES_EXPORT_1_SENDERS` | `traces.export[1].senders` | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_TRACES_EXPORT_2_RETRY_ENABLED` | `traces.export[2].retry-enabled` | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_TRACES_EXPORT_2_RETRY_INITIAL_INTERVAL` | `traces.export[2].retry-initial-interval` | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_TRACES_EXPORT_2_RETRY_MAX_INTERVAL` | `traces.export[2].retry-max-interval` | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_TRACES_EXPORT_2_RETRY_MAX_ELAPSED_TIME` | `traces.export[2].retry-max-elapsed-time` | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_TRACES_EXPORT_2_SENDERS` | `traces.export[2].senders` | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_TRACES_EXPORT_3_RETRY_ENABLED` | `traces.export[3].retry-enabled` | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_TRACES_EXPORT_3_RETRY_INITIAL_INTERVAL` | `traces.export[3].retry-initial-interval` | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_TRACES_EXPORT_3_RETRY_MAX_INTERVAL` | `traces.export[3].retry-max-interval` | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_TRACES_EXPORT_3_RETRY_MAX_ELAPSED_TIME` | `traces.export[3].retry-max-elapsed-time` | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_TRACES_EXPORT_3_SENDERS` | `traces.export[3].senders` | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_METRICS_EXPORT_RETRY_ENABLED` | `metrics.retry-enabled` | true | configured destination value | Delivery setting. |
+| `COLLECTOR_METRICS_EXPORT_RETRY_INITIAL_INTERVAL` | `metrics.retry-initial-interval` | 5s | configured destination value | Delivery setting. |
+| `COLLECTOR_METRICS_EXPORT_RETRY_MAX_INTERVAL` | `metrics.retry-max-interval` | 30s | configured destination value | Delivery setting. |
+| `COLLECTOR_METRICS_EXPORT_RETRY_MAX_ELAPSED_TIME` | `metrics.retry-max-elapsed-time` | 5m | configured destination value | Delivery setting. |
+| `COLLECTOR_METRICS_EXPORT_SENDERS` | `metrics.senders` | 4 | configured destination value | Delivery setting. |
+| `COLLECTOR_METRICS_EXPORT_0_RETRY_ENABLED` | `metrics.export[0].retry-enabled` | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_METRICS_EXPORT_0_RETRY_INITIAL_INTERVAL` | `metrics.export[0].retry-initial-interval` | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_METRICS_EXPORT_0_RETRY_MAX_INTERVAL` | `metrics.export[0].retry-max-interval` | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_METRICS_EXPORT_0_RETRY_MAX_ELAPSED_TIME` | `metrics.export[0].retry-max-elapsed-time` | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_METRICS_EXPORT_0_SENDERS` | `metrics.export[0].senders` | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_METRICS_EXPORT_1_RETRY_ENABLED` | `metrics.export[1].retry-enabled` | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_METRICS_EXPORT_1_RETRY_INITIAL_INTERVAL` | `metrics.export[1].retry-initial-interval` | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_METRICS_EXPORT_1_RETRY_MAX_INTERVAL` | `metrics.export[1].retry-max-interval` | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_METRICS_EXPORT_1_RETRY_MAX_ELAPSED_TIME` | `metrics.export[1].retry-max-elapsed-time` | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_METRICS_EXPORT_1_SENDERS` | `metrics.export[1].senders` | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_METRICS_EXPORT_2_RETRY_ENABLED` | `metrics.export[2].retry-enabled` | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_METRICS_EXPORT_2_RETRY_INITIAL_INTERVAL` | `metrics.export[2].retry-initial-interval` | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_METRICS_EXPORT_2_RETRY_MAX_INTERVAL` | `metrics.export[2].retry-max-interval` | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_METRICS_EXPORT_2_RETRY_MAX_ELAPSED_TIME` | `metrics.export[2].retry-max-elapsed-time` | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_METRICS_EXPORT_2_SENDERS` | `metrics.export[2].senders` | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_METRICS_EXPORT_3_RETRY_ENABLED` | `metrics.export[3].retry-enabled` | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_METRICS_EXPORT_3_RETRY_INITIAL_INTERVAL` | `metrics.export[3].retry-initial-interval` | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_METRICS_EXPORT_3_RETRY_MAX_INTERVAL` | `metrics.export[3].retry-max-interval` | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_METRICS_EXPORT_3_RETRY_MAX_ELAPSED_TIME` | `metrics.export[3].retry-max-elapsed-time` | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_METRICS_EXPORT_3_SENDERS` | `metrics.export[3].senders` | fallback/default | configured destination value | Delivery setting. |
+
+Retry settings use destination to signal to shared fallback. Durations use units such as 5s; RETRY_MAX_ELAPSED_TIME=0s retries forever.
+
+| Variable | Property | Default | Allowed values | Meaning |
+| --- | --- | --- | --- | --- |
+| `COLLECTOR_EXPORT_RETRY_ENABLED` | `export.retry-enabled` | true | configured destination value | Delivery setting. |
+| `COLLECTOR_EXPORT_RETRY_INITIAL_INTERVAL` | export.retry-initial-interval | 5s | configured destination value | Delivery setting. |
+| `COLLECTOR_EXPORT_RETRY_MAX_INTERVAL` | export.retry-max-interval | 30s | configured destination value | Delivery setting. |
+| `COLLECTOR_EXPORT_RETRY_MAX_ELAPSED_TIME` | export.retry-max-elapsed-time | 5m | configured destination value | Delivery setting. |
+| `COLLECTOR_EXPORT_SENDERS` | export.senders | 4 | configured destination value | Delivery setting. |
+| `COLLECTOR_LOGS_EXPORT_RETRY_ENABLED` | logs.retry-enabled | true | configured destination value | Delivery setting. |
+| `COLLECTOR_LOGS_EXPORT_RETRY_INITIAL_INTERVAL` | logs.retry-initial-interval | 5s | configured destination value | Delivery setting. |
+| `COLLECTOR_LOGS_EXPORT_RETRY_MAX_INTERVAL` | logs.retry-max-interval | 30s | configured destination value | Delivery setting. |
+| `COLLECTOR_LOGS_EXPORT_RETRY_MAX_ELAPSED_TIME` | logs.retry-max-elapsed-time | 5m | configured destination value | Delivery setting. |
+| `COLLECTOR_LOGS_EXPORT_SENDERS` | logs.senders | 4 | configured destination value | Delivery setting. |
+| `COLLECTOR_LOGS_EXPORT_0_RETRY_ENABLED` | logs.export[0].retry-enabled | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_LOGS_EXPORT_0_RETRY_INITIAL_INTERVAL` | logs.export[0].retry-initial-interval | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_LOGS_EXPORT_0_RETRY_MAX_INTERVAL` | logs.export[0].retry-max-interval | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_LOGS_EXPORT_0_RETRY_MAX_ELAPSED_TIME` | logs.export[0].retry-max-elapsed-time | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_LOGS_EXPORT_0_SENDERS` | logs.export[0].senders | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_LOGS_EXPORT_1_RETRY_ENABLED` | logs.export[1].retry-enabled | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_LOGS_EXPORT_1_RETRY_INITIAL_INTERVAL` | logs.export[1].retry-initial-interval | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_LOGS_EXPORT_1_RETRY_MAX_INTERVAL` | logs.export[1].retry-max-interval | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_LOGS_EXPORT_1_RETRY_MAX_ELAPSED_TIME` | logs.export[1].retry-max-elapsed-time | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_LOGS_EXPORT_1_SENDERS` | logs.export[1].senders | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_LOGS_EXPORT_2_RETRY_ENABLED` | logs.export[2].retry-enabled | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_LOGS_EXPORT_2_RETRY_INITIAL_INTERVAL` | logs.export[2].retry-initial-interval | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_LOGS_EXPORT_2_RETRY_MAX_INTERVAL` | logs.export[2].retry-max-interval | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_LOGS_EXPORT_2_RETRY_MAX_ELAPSED_TIME` | logs.export[2].retry-max-elapsed-time | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_LOGS_EXPORT_2_SENDERS` | logs.export[2].senders | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_LOGS_EXPORT_3_RETRY_ENABLED` | logs.export[3].retry-enabled | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_LOGS_EXPORT_3_RETRY_INITIAL_INTERVAL` | logs.export[3].retry-initial-interval | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_LOGS_EXPORT_3_RETRY_MAX_INTERVAL` | logs.export[3].retry-max-interval | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_LOGS_EXPORT_3_RETRY_MAX_ELAPSED_TIME` | logs.export[3].retry-max-elapsed-time | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_LOGS_EXPORT_3_SENDERS` | logs.export[3].senders | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_TRACES_EXPORT_RETRY_ENABLED` | traces.retry-enabled | true | configured destination value | Delivery setting. |
+| `COLLECTOR_TRACES_EXPORT_RETRY_INITIAL_INTERVAL` | traces.retry-initial-interval | 5s | configured destination value | Delivery setting. |
+| `COLLECTOR_TRACES_EXPORT_RETRY_MAX_INTERVAL` | traces.retry-max-interval | 30s | configured destination value | Delivery setting. |
+| `COLLECTOR_TRACES_EXPORT_RETRY_MAX_ELAPSED_TIME` | traces.retry-max-elapsed-time | 5m | configured destination value | Delivery setting. |
+| `COLLECTOR_TRACES_EXPORT_SENDERS` | traces.senders | 4 | configured destination value | Delivery setting. |
+| `COLLECTOR_TRACES_EXPORT_0_RETRY_ENABLED` | traces.export[0].retry-enabled | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_TRACES_EXPORT_0_RETRY_INITIAL_INTERVAL` | traces.export[0].retry-initial-interval | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_TRACES_EXPORT_0_RETRY_MAX_INTERVAL` | traces.export[0].retry-max-interval | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_TRACES_EXPORT_0_RETRY_MAX_ELAPSED_TIME` | traces.export[0].retry-max-elapsed-time | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_TRACES_EXPORT_0_SENDERS` | traces.export[0].senders | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_TRACES_EXPORT_1_RETRY_ENABLED` | traces.export[1].retry-enabled | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_TRACES_EXPORT_1_RETRY_INITIAL_INTERVAL` | traces.export[1].retry-initial-interval | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_TRACES_EXPORT_1_RETRY_MAX_INTERVAL` | traces.export[1].retry-max-interval | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_TRACES_EXPORT_1_RETRY_MAX_ELAPSED_TIME` | traces.export[1].retry-max-elapsed-time | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_TRACES_EXPORT_1_SENDERS` | traces.export[1].senders | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_TRACES_EXPORT_2_RETRY_ENABLED` | traces.export[2].retry-enabled | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_TRACES_EXPORT_2_RETRY_INITIAL_INTERVAL` | traces.export[2].retry-initial-interval | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_TRACES_EXPORT_2_RETRY_MAX_INTERVAL` | traces.export[2].retry-max-interval | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_TRACES_EXPORT_2_RETRY_MAX_ELAPSED_TIME` | traces.export[2].retry-max-elapsed-time | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_TRACES_EXPORT_2_SENDERS` | traces.export[2].senders | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_TRACES_EXPORT_3_RETRY_ENABLED` | traces.export[3].retry-enabled | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_TRACES_EXPORT_3_RETRY_INITIAL_INTERVAL` | traces.export[3].retry-initial-interval | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_TRACES_EXPORT_3_RETRY_MAX_INTERVAL` | traces.export[3].retry-max-interval | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_TRACES_EXPORT_3_RETRY_MAX_ELAPSED_TIME` | traces.export[3].retry-max-elapsed-time | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_TRACES_EXPORT_3_SENDERS` | traces.export[3].senders | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_METRICS_EXPORT_RETRY_ENABLED` | metrics.retry-enabled | true | configured destination value | Delivery setting. |
+| `COLLECTOR_METRICS_EXPORT_RETRY_INITIAL_INTERVAL` | metrics.retry-initial-interval | 5s | configured destination value | Delivery setting. |
+| `COLLECTOR_METRICS_EXPORT_RETRY_MAX_INTERVAL` | metrics.retry-max-interval | 30s | configured destination value | Delivery setting. |
+| `COLLECTOR_METRICS_EXPORT_RETRY_MAX_ELAPSED_TIME` | metrics.retry-max-elapsed-time | 5m | configured destination value | Delivery setting. |
+| `COLLECTOR_METRICS_EXPORT_SENDERS` | metrics.senders | 4 | configured destination value | Delivery setting. |
+| `COLLECTOR_METRICS_EXPORT_0_RETRY_ENABLED` | metrics.export[0].retry-enabled | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_METRICS_EXPORT_0_RETRY_INITIAL_INTERVAL` | metrics.export[0].retry-initial-interval | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_METRICS_EXPORT_0_RETRY_MAX_INTERVAL` | metrics.export[0].retry-max-interval | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_METRICS_EXPORT_0_RETRY_MAX_ELAPSED_TIME` | metrics.export[0].retry-max-elapsed-time | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_METRICS_EXPORT_0_SENDERS` | metrics.export[0].senders | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_METRICS_EXPORT_1_RETRY_ENABLED` | metrics.export[1].retry-enabled | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_METRICS_EXPORT_1_RETRY_INITIAL_INTERVAL` | metrics.export[1].retry-initial-interval | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_METRICS_EXPORT_1_RETRY_MAX_INTERVAL` | metrics.export[1].retry-max-interval | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_METRICS_EXPORT_1_RETRY_MAX_ELAPSED_TIME` | metrics.export[1].retry-max-elapsed-time | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_METRICS_EXPORT_1_SENDERS` | metrics.export[1].senders | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_METRICS_EXPORT_2_RETRY_ENABLED` | metrics.export[2].retry-enabled | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_METRICS_EXPORT_2_RETRY_INITIAL_INTERVAL` | metrics.export[2].retry-initial-interval | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_METRICS_EXPORT_2_RETRY_MAX_INTERVAL` | metrics.export[2].retry-max-interval | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_METRICS_EXPORT_2_RETRY_MAX_ELAPSED_TIME` | metrics.export[2].retry-max-elapsed-time | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_METRICS_EXPORT_2_SENDERS` | metrics.export[2].senders | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_METRICS_EXPORT_3_RETRY_ENABLED` | metrics.export[3].retry-enabled | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_METRICS_EXPORT_3_RETRY_INITIAL_INTERVAL` | metrics.export[3].retry-initial-interval | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_METRICS_EXPORT_3_RETRY_MAX_INTERVAL` | metrics.export[3].retry-max-interval | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_METRICS_EXPORT_3_RETRY_MAX_ELAPSED_TIME` | metrics.export[3].retry-max-elapsed-time | fallback/default | configured destination value | Delivery setting. |
+| `COLLECTOR_METRICS_EXPORT_3_SENDERS` | metrics.export[3].senders | fallback/default | configured destination value | Delivery setting. |
+
 
 | `COLLECTOR_LOGS_EXPORT_CA_FILE` | `logs.export.ca-file` | shared value | File path | Logs CA bundle. |
 | `COLLECTOR_TRACES_EXPORT_CA_FILE` | `traces.export.ca-file` | shared value | File path | Traces CA bundle. |
@@ -319,7 +530,6 @@ The concrete shared, signal and indexed variable names are listed here so deploy
 | `COLLECTOR_EXPORT_CLIENT_KEY_FILE` | `export.client-key-file` | fallback/default | See per-destination table | Shared export default. |
 | `COLLECTOR_EXPORT_HEADERS_FILE` | `export.headers-file` | fallback/default | See per-destination table | Shared export default. |
 | `COLLECTOR_EXPORT_TIMEOUT` | `export.timeout` | fallback/default | See per-destination table | Shared export default. |
-| `COLLECTOR_EXPORT_MAX_RETRIES` | `export.max-retries` | fallback/default | See per-destination table | Shared export default. |
 | `COLLECTOR_EXPORT_COMPRESSION` | `export.compression` | fallback/default | See per-destination table | Shared export default. |
 | `COLLECTOR_EXPORT_QUEUE_MAX_SIZE` | `export.queue-max-size` | fallback/default | See per-destination table | Shared export default. |
 | `COLLECTOR_EXPORT_ALLOW_EXTERNAL` | `export.allow-external` | fallback/default | See per-destination table | Shared export default. |
@@ -327,7 +537,6 @@ The concrete shared, signal and indexed variable names are listed here so deploy
 | `COLLECTOR_LOGS_EXPORT_CLIENT_KEY_FILE` | `logs.export.client-key-file` | fallback/default | See per-destination table | Signal export default. |
 | `COLLECTOR_LOGS_EXPORT_HEADERS_FILE` | `logs.export.headers-file` | fallback/default | See per-destination table | Signal export default. |
 | `COLLECTOR_LOGS_EXPORT_TIMEOUT` | `logs.export.timeout` | fallback/default | See per-destination table | Signal export default. |
-| `COLLECTOR_LOGS_EXPORT_MAX_RETRIES` | `logs.export.max-retries` | fallback/default | See per-destination table | Signal export default. |
 | `COLLECTOR_LOGS_EXPORT_COMPRESSION` | `logs.export.compression` | fallback/default | See per-destination table | Signal export default. |
 | `COLLECTOR_LOGS_EXPORT_QUEUE_MAX_SIZE` | `logs.export.queue-max-size` | fallback/default | See per-destination table | Signal export default. |
 | `COLLECTOR_LOGS_EXPORT_ALLOW_EXTERNAL` | `logs.export.allow-external` | fallback/default | See per-destination table | Signal export default. |
@@ -335,7 +544,6 @@ The concrete shared, signal and indexed variable names are listed here so deploy
 | `COLLECTOR_LOGS_EXPORT_0_CLIENT_KEY_FILE` | `logs.export[0].client-key-file` | fallback/default | See per-destination table | Destination 0 client-key-file. |
 | `COLLECTOR_LOGS_EXPORT_0_HEADERS_FILE` | `logs.export[0].headers-file` | fallback/default | See per-destination table | Destination 0 headers-file. |
 | `COLLECTOR_LOGS_EXPORT_0_TIMEOUT` | `logs.export[0].timeout` | fallback/default | See per-destination table | Destination 0 timeout. |
-| `COLLECTOR_LOGS_EXPORT_0_MAX_RETRIES` | `logs.export[0].max-retries` | fallback/default | See per-destination table | Destination 0 max-retries. |
 | `COLLECTOR_LOGS_EXPORT_0_COMPRESSION` | `logs.export[0].compression` | fallback/default | See per-destination table | Destination 0 compression. |
 | `COLLECTOR_LOGS_EXPORT_0_QUEUE_MAX_SIZE` | `logs.export[0].queue-max-size` | fallback/default | See per-destination table | Destination 0 queue-max-size. |
 | `COLLECTOR_LOGS_EXPORT_0_ALLOW_EXTERNAL` | `logs.export[0].allow-external` | fallback/default | See per-destination table | Destination 0 allow-external. |
@@ -343,7 +551,6 @@ The concrete shared, signal and indexed variable names are listed here so deploy
 | `COLLECTOR_LOGS_EXPORT_1_CLIENT_KEY_FILE` | `logs.export[1].client-key-file` | fallback/default | See per-destination table | Destination 1 client-key-file. |
 | `COLLECTOR_LOGS_EXPORT_1_HEADERS_FILE` | `logs.export[1].headers-file` | fallback/default | See per-destination table | Destination 1 headers-file. |
 | `COLLECTOR_LOGS_EXPORT_1_TIMEOUT` | `logs.export[1].timeout` | fallback/default | See per-destination table | Destination 1 timeout. |
-| `COLLECTOR_LOGS_EXPORT_1_MAX_RETRIES` | `logs.export[1].max-retries` | fallback/default | See per-destination table | Destination 1 max-retries. |
 | `COLLECTOR_LOGS_EXPORT_1_COMPRESSION` | `logs.export[1].compression` | fallback/default | See per-destination table | Destination 1 compression. |
 | `COLLECTOR_LOGS_EXPORT_1_QUEUE_MAX_SIZE` | `logs.export[1].queue-max-size` | fallback/default | See per-destination table | Destination 1 queue-max-size. |
 | `COLLECTOR_LOGS_EXPORT_1_ALLOW_EXTERNAL` | `logs.export[1].allow-external` | fallback/default | See per-destination table | Destination 1 allow-external. |
@@ -351,7 +558,6 @@ The concrete shared, signal and indexed variable names are listed here so deploy
 | `COLLECTOR_LOGS_EXPORT_2_CLIENT_KEY_FILE` | `logs.export[2].client-key-file` | fallback/default | See per-destination table | Destination 2 client-key-file. |
 | `COLLECTOR_LOGS_EXPORT_2_HEADERS_FILE` | `logs.export[2].headers-file` | fallback/default | See per-destination table | Destination 2 headers-file. |
 | `COLLECTOR_LOGS_EXPORT_2_TIMEOUT` | `logs.export[2].timeout` | fallback/default | See per-destination table | Destination 2 timeout. |
-| `COLLECTOR_LOGS_EXPORT_2_MAX_RETRIES` | `logs.export[2].max-retries` | fallback/default | See per-destination table | Destination 2 max-retries. |
 | `COLLECTOR_LOGS_EXPORT_2_COMPRESSION` | `logs.export[2].compression` | fallback/default | See per-destination table | Destination 2 compression. |
 | `COLLECTOR_LOGS_EXPORT_2_QUEUE_MAX_SIZE` | `logs.export[2].queue-max-size` | fallback/default | See per-destination table | Destination 2 queue-max-size. |
 | `COLLECTOR_LOGS_EXPORT_2_ALLOW_EXTERNAL` | `logs.export[2].allow-external` | fallback/default | See per-destination table | Destination 2 allow-external. |
@@ -359,7 +565,6 @@ The concrete shared, signal and indexed variable names are listed here so deploy
 | `COLLECTOR_LOGS_EXPORT_3_CLIENT_KEY_FILE` | `logs.export[3].client-key-file` | fallback/default | See per-destination table | Destination 3 client-key-file. |
 | `COLLECTOR_LOGS_EXPORT_3_HEADERS_FILE` | `logs.export[3].headers-file` | fallback/default | See per-destination table | Destination 3 headers-file. |
 | `COLLECTOR_LOGS_EXPORT_3_TIMEOUT` | `logs.export[3].timeout` | fallback/default | See per-destination table | Destination 3 timeout. |
-| `COLLECTOR_LOGS_EXPORT_3_MAX_RETRIES` | `logs.export[3].max-retries` | fallback/default | See per-destination table | Destination 3 max-retries. |
 | `COLLECTOR_LOGS_EXPORT_3_COMPRESSION` | `logs.export[3].compression` | fallback/default | See per-destination table | Destination 3 compression. |
 | `COLLECTOR_LOGS_EXPORT_3_QUEUE_MAX_SIZE` | `logs.export[3].queue-max-size` | fallback/default | See per-destination table | Destination 3 queue-max-size. |
 | `COLLECTOR_LOGS_EXPORT_3_ALLOW_EXTERNAL` | `logs.export[3].allow-external` | fallback/default | See per-destination table | Destination 3 allow-external. |
@@ -367,7 +572,6 @@ The concrete shared, signal and indexed variable names are listed here so deploy
 | `COLLECTOR_TRACES_EXPORT_CLIENT_KEY_FILE` | `traces.export.client-key-file` | fallback/default | See per-destination table | Signal export default. |
 | `COLLECTOR_TRACES_EXPORT_HEADERS_FILE` | `traces.export.headers-file` | fallback/default | See per-destination table | Signal export default. |
 | `COLLECTOR_TRACES_EXPORT_TIMEOUT` | `traces.export.timeout` | fallback/default | See per-destination table | Signal export default. |
-| `COLLECTOR_TRACES_EXPORT_MAX_RETRIES` | `traces.export.max-retries` | fallback/default | See per-destination table | Signal export default. |
 | `COLLECTOR_TRACES_EXPORT_COMPRESSION` | `traces.export.compression` | fallback/default | See per-destination table | Signal export default. |
 | `COLLECTOR_TRACES_EXPORT_QUEUE_MAX_SIZE` | `traces.export.queue-max-size` | fallback/default | See per-destination table | Signal export default. |
 | `COLLECTOR_TRACES_EXPORT_ALLOW_EXTERNAL` | `traces.export.allow-external` | fallback/default | See per-destination table | Signal export default. |
@@ -375,7 +579,6 @@ The concrete shared, signal and indexed variable names are listed here so deploy
 | `COLLECTOR_TRACES_EXPORT_0_CLIENT_KEY_FILE` | `traces.export[0].client-key-file` | fallback/default | See per-destination table | Destination 0 client-key-file. |
 | `COLLECTOR_TRACES_EXPORT_0_HEADERS_FILE` | `traces.export[0].headers-file` | fallback/default | See per-destination table | Destination 0 headers-file. |
 | `COLLECTOR_TRACES_EXPORT_0_TIMEOUT` | `traces.export[0].timeout` | fallback/default | See per-destination table | Destination 0 timeout. |
-| `COLLECTOR_TRACES_EXPORT_0_MAX_RETRIES` | `traces.export[0].max-retries` | fallback/default | See per-destination table | Destination 0 max-retries. |
 | `COLLECTOR_TRACES_EXPORT_0_COMPRESSION` | `traces.export[0].compression` | fallback/default | See per-destination table | Destination 0 compression. |
 | `COLLECTOR_TRACES_EXPORT_0_QUEUE_MAX_SIZE` | `traces.export[0].queue-max-size` | fallback/default | See per-destination table | Destination 0 queue-max-size. |
 | `COLLECTOR_TRACES_EXPORT_0_ALLOW_EXTERNAL` | `traces.export[0].allow-external` | fallback/default | See per-destination table | Destination 0 allow-external. |
@@ -383,7 +586,6 @@ The concrete shared, signal and indexed variable names are listed here so deploy
 | `COLLECTOR_TRACES_EXPORT_1_CLIENT_KEY_FILE` | `traces.export[1].client-key-file` | fallback/default | See per-destination table | Destination 1 client-key-file. |
 | `COLLECTOR_TRACES_EXPORT_1_HEADERS_FILE` | `traces.export[1].headers-file` | fallback/default | See per-destination table | Destination 1 headers-file. |
 | `COLLECTOR_TRACES_EXPORT_1_TIMEOUT` | `traces.export[1].timeout` | fallback/default | See per-destination table | Destination 1 timeout. |
-| `COLLECTOR_TRACES_EXPORT_1_MAX_RETRIES` | `traces.export[1].max-retries` | fallback/default | See per-destination table | Destination 1 max-retries. |
 | `COLLECTOR_TRACES_EXPORT_1_COMPRESSION` | `traces.export[1].compression` | fallback/default | See per-destination table | Destination 1 compression. |
 | `COLLECTOR_TRACES_EXPORT_1_QUEUE_MAX_SIZE` | `traces.export[1].queue-max-size` | fallback/default | See per-destination table | Destination 1 queue-max-size. |
 | `COLLECTOR_TRACES_EXPORT_1_ALLOW_EXTERNAL` | `traces.export[1].allow-external` | fallback/default | See per-destination table | Destination 1 allow-external. |
@@ -391,7 +593,6 @@ The concrete shared, signal and indexed variable names are listed here so deploy
 | `COLLECTOR_TRACES_EXPORT_2_CLIENT_KEY_FILE` | `traces.export[2].client-key-file` | fallback/default | See per-destination table | Destination 2 client-key-file. |
 | `COLLECTOR_TRACES_EXPORT_2_HEADERS_FILE` | `traces.export[2].headers-file` | fallback/default | See per-destination table | Destination 2 headers-file. |
 | `COLLECTOR_TRACES_EXPORT_2_TIMEOUT` | `traces.export[2].timeout` | fallback/default | See per-destination table | Destination 2 timeout. |
-| `COLLECTOR_TRACES_EXPORT_2_MAX_RETRIES` | `traces.export[2].max-retries` | fallback/default | See per-destination table | Destination 2 max-retries. |
 | `COLLECTOR_TRACES_EXPORT_2_COMPRESSION` | `traces.export[2].compression` | fallback/default | See per-destination table | Destination 2 compression. |
 | `COLLECTOR_TRACES_EXPORT_2_QUEUE_MAX_SIZE` | `traces.export[2].queue-max-size` | fallback/default | See per-destination table | Destination 2 queue-max-size. |
 | `COLLECTOR_TRACES_EXPORT_2_ALLOW_EXTERNAL` | `traces.export[2].allow-external` | fallback/default | See per-destination table | Destination 2 allow-external. |
@@ -399,7 +600,6 @@ The concrete shared, signal and indexed variable names are listed here so deploy
 | `COLLECTOR_TRACES_EXPORT_3_CLIENT_KEY_FILE` | `traces.export[3].client-key-file` | fallback/default | See per-destination table | Destination 3 client-key-file. |
 | `COLLECTOR_TRACES_EXPORT_3_HEADERS_FILE` | `traces.export[3].headers-file` | fallback/default | See per-destination table | Destination 3 headers-file. |
 | `COLLECTOR_TRACES_EXPORT_3_TIMEOUT` | `traces.export[3].timeout` | fallback/default | See per-destination table | Destination 3 timeout. |
-| `COLLECTOR_TRACES_EXPORT_3_MAX_RETRIES` | `traces.export[3].max-retries` | fallback/default | See per-destination table | Destination 3 max-retries. |
 | `COLLECTOR_TRACES_EXPORT_3_COMPRESSION` | `traces.export[3].compression` | fallback/default | See per-destination table | Destination 3 compression. |
 | `COLLECTOR_TRACES_EXPORT_3_QUEUE_MAX_SIZE` | `traces.export[3].queue-max-size` | fallback/default | See per-destination table | Destination 3 queue-max-size. |
 | `COLLECTOR_TRACES_EXPORT_3_ALLOW_EXTERNAL` | `traces.export[3].allow-external` | fallback/default | See per-destination table | Destination 3 allow-external. |
@@ -407,7 +607,6 @@ The concrete shared, signal and indexed variable names are listed here so deploy
 | `COLLECTOR_METRICS_EXPORT_CLIENT_KEY_FILE` | `metrics.export.client-key-file` | fallback/default | See per-destination table | Signal export default. |
 | `COLLECTOR_METRICS_EXPORT_HEADERS_FILE` | `metrics.export.headers-file` | fallback/default | See per-destination table | Signal export default. |
 | `COLLECTOR_METRICS_EXPORT_TIMEOUT` | `metrics.export.timeout` | fallback/default | See per-destination table | Signal export default. |
-| `COLLECTOR_METRICS_EXPORT_MAX_RETRIES` | `metrics.export.max-retries` | fallback/default | See per-destination table | Signal export default. |
 | `COLLECTOR_METRICS_EXPORT_COMPRESSION` | `metrics.export.compression` | fallback/default | See per-destination table | Signal export default. |
 | `COLLECTOR_METRICS_EXPORT_QUEUE_MAX_SIZE` | `metrics.export.queue-max-size` | fallback/default | See per-destination table | Signal export default. |
 | `COLLECTOR_METRICS_EXPORT_ALLOW_EXTERNAL` | `metrics.export.allow-external` | fallback/default | See per-destination table | Signal export default. |
@@ -415,7 +614,6 @@ The concrete shared, signal and indexed variable names are listed here so deploy
 | `COLLECTOR_METRICS_EXPORT_0_CLIENT_KEY_FILE` | `metrics.export[0].client-key-file` | fallback/default | See per-destination table | Destination 0 client-key-file. |
 | `COLLECTOR_METRICS_EXPORT_0_HEADERS_FILE` | `metrics.export[0].headers-file` | fallback/default | See per-destination table | Destination 0 headers-file. |
 | `COLLECTOR_METRICS_EXPORT_0_TIMEOUT` | `metrics.export[0].timeout` | fallback/default | See per-destination table | Destination 0 timeout. |
-| `COLLECTOR_METRICS_EXPORT_0_MAX_RETRIES` | `metrics.export[0].max-retries` | fallback/default | See per-destination table | Destination 0 max-retries. |
 | `COLLECTOR_METRICS_EXPORT_0_COMPRESSION` | `metrics.export[0].compression` | fallback/default | See per-destination table | Destination 0 compression. |
 | `COLLECTOR_METRICS_EXPORT_0_QUEUE_MAX_SIZE` | `metrics.export[0].queue-max-size` | fallback/default | See per-destination table | Destination 0 queue-max-size. |
 | `COLLECTOR_METRICS_EXPORT_0_ALLOW_EXTERNAL` | `metrics.export[0].allow-external` | fallback/default | See per-destination table | Destination 0 allow-external. |
@@ -423,7 +621,6 @@ The concrete shared, signal and indexed variable names are listed here so deploy
 | `COLLECTOR_METRICS_EXPORT_1_CLIENT_KEY_FILE` | `metrics.export[1].client-key-file` | fallback/default | See per-destination table | Destination 1 client-key-file. |
 | `COLLECTOR_METRICS_EXPORT_1_HEADERS_FILE` | `metrics.export[1].headers-file` | fallback/default | See per-destination table | Destination 1 headers-file. |
 | `COLLECTOR_METRICS_EXPORT_1_TIMEOUT` | `metrics.export[1].timeout` | fallback/default | See per-destination table | Destination 1 timeout. |
-| `COLLECTOR_METRICS_EXPORT_1_MAX_RETRIES` | `metrics.export[1].max-retries` | fallback/default | See per-destination table | Destination 1 max-retries. |
 | `COLLECTOR_METRICS_EXPORT_1_COMPRESSION` | `metrics.export[1].compression` | fallback/default | See per-destination table | Destination 1 compression. |
 | `COLLECTOR_METRICS_EXPORT_1_QUEUE_MAX_SIZE` | `metrics.export[1].queue-max-size` | fallback/default | See per-destination table | Destination 1 queue-max-size. |
 | `COLLECTOR_METRICS_EXPORT_1_ALLOW_EXTERNAL` | `metrics.export[1].allow-external` | fallback/default | See per-destination table | Destination 1 allow-external. |
@@ -431,7 +628,6 @@ The concrete shared, signal and indexed variable names are listed here so deploy
 | `COLLECTOR_METRICS_EXPORT_2_CLIENT_KEY_FILE` | `metrics.export[2].client-key-file` | fallback/default | See per-destination table | Destination 2 client-key-file. |
 | `COLLECTOR_METRICS_EXPORT_2_HEADERS_FILE` | `metrics.export[2].headers-file` | fallback/default | See per-destination table | Destination 2 headers-file. |
 | `COLLECTOR_METRICS_EXPORT_2_TIMEOUT` | `metrics.export[2].timeout` | fallback/default | See per-destination table | Destination 2 timeout. |
-| `COLLECTOR_METRICS_EXPORT_2_MAX_RETRIES` | `metrics.export[2].max-retries` | fallback/default | See per-destination table | Destination 2 max-retries. |
 | `COLLECTOR_METRICS_EXPORT_2_COMPRESSION` | `metrics.export[2].compression` | fallback/default | See per-destination table | Destination 2 compression. |
 | `COLLECTOR_METRICS_EXPORT_2_QUEUE_MAX_SIZE` | `metrics.export[2].queue-max-size` | fallback/default | See per-destination table | Destination 2 queue-max-size. |
 | `COLLECTOR_METRICS_EXPORT_2_ALLOW_EXTERNAL` | `metrics.export[2].allow-external` | fallback/default | See per-destination table | Destination 2 allow-external. |
@@ -439,7 +635,6 @@ The concrete shared, signal and indexed variable names are listed here so deploy
 | `COLLECTOR_METRICS_EXPORT_3_CLIENT_KEY_FILE` | `metrics.export[3].client-key-file` | fallback/default | See per-destination table | Destination 3 client-key-file. |
 | `COLLECTOR_METRICS_EXPORT_3_HEADERS_FILE` | `metrics.export[3].headers-file` | fallback/default | See per-destination table | Destination 3 headers-file. |
 | `COLLECTOR_METRICS_EXPORT_3_TIMEOUT` | `metrics.export[3].timeout` | fallback/default | See per-destination table | Destination 3 timeout. |
-| `COLLECTOR_METRICS_EXPORT_3_MAX_RETRIES` | `metrics.export[3].max-retries` | fallback/default | See per-destination table | Destination 3 max-retries. |
 | `COLLECTOR_METRICS_EXPORT_3_COMPRESSION` | `metrics.export[3].compression` | fallback/default | See per-destination table | Destination 3 compression. |
 | `COLLECTOR_METRICS_EXPORT_3_QUEUE_MAX_SIZE` | `metrics.export[3].queue-max-size` | fallback/default | See per-destination table | Destination 3 queue-max-size. |
 | `COLLECTOR_METRICS_EXPORT_3_ALLOW_EXTERNAL` | `metrics.export[3].allow-external` | fallback/default | See per-destination table | Destination 3 allow-external. |

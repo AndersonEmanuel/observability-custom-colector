@@ -1,0 +1,19 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: log-sentinel-collector
+spec:
+  template:
+    spec:
+      containers:
+        - name: collector
+          env:
+            - name: COLLECTOR_EXPORT_QUEUE_DIRECTORY
+              value: /var/lib/log-sentinel-collector/queue
+          volumeMounts:
+            - name: disk-queue
+              mountPath: /var/lib/log-sentinel-collector/queue
+      volumes:
+        - name: disk-queue
+          emptyDir:
+            sizeLimit: 1Gi

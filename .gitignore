@@ -20,3 +20,4 @@ kubeconfig*
 
 # End-to-end test
 /test/e2e/*.log
+/.gocache/
