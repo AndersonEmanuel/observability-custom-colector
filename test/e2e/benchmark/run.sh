@@ -2,7 +2,7 @@
 set -eu
 
 cluster_name=log-sentinel-e2e
-root_directory=$(cd "$(dirname "$0")/../.." && pwd)
+root_directory=$(cd "$(dirname "$0")/../../.." && pwd)
 benchmark_directory=$root_directory/test/e2e/benchmark
 output_directory=${OUTPUT_DIRECTORY:-$benchmark_directory/results}
 mkdir -p "$output_directory"
@@ -27,6 +27,19 @@ kind load docker-image grafana/alloy:v1.23.0 --name "$cluster_name"
 kubectl apply -f "$benchmark_directory/manifests.yaml"
 kubectl -n apps rollout status deployment/benchmark-generator --timeout=300s
 kubectl -n apps rollout status deployment/alloy-benchmark --timeout=300s
+
+# Prints the sample values (instant query) or the log lines (range query) of a Loki response.
+json_values() {
+    "${PYTHON:-python}" -I -c '
+import json, sys
+kind = sys.argv[1]
+for result in json.load(sys.stdin).get("data", {}).get("result", []):
+    if kind == "value" and len(result.get("value", [])) > 1:
+        print(result["value"][1])
+    for entry in result.get("values", []) if kind == "values" else []:
+        print(entry[1])
+' "$1"
+}
 
 tool_selector() {
     local tool=$1 pod=$2
@@ -76,7 +89,7 @@ measure_tool() {
             --data-urlencode "time=${end}000000000") || {
             measure_reason="$tool delivered-lines metric query failed for pod $pod"; return 1;
         }
-        value=$(printf '%s' "$response" | jq -r '.data.result[]?.value[1] // empty' | \
+        value=$(printf '%s' "$response" | json_values value | \
             awk 'NF {sum += $1; seen=1} END {if (!seen) exit 1; print sum+0}') || {
             measure_reason="$tool delivered-lines metric was absent for pod $pod"; return 1;
         }
@@ -88,7 +101,7 @@ measure_tool() {
             --data-urlencode limit=1) || {
             measure_reason="$tool lowest-sequence query failed for pod $pod"; return 1;
         }
-        minimum=$(printf '%s' "$response" | jq -r '.data.result[]?.values[]?[1] // empty' | \
+        minimum=$(printf '%s' "$response" | json_values values | \
             sed -n 's/.*sequence=\([0-9][0-9]*\).*/\1/p' | head -n 1)
         [ -n "$minimum" ] || { measure_reason="$tool has no lowest sequence for pod $pod"; return 1; }
 
@@ -98,7 +111,7 @@ measure_tool() {
             --data-urlencode limit=1) || {
             measure_reason="$tool highest-sequence query failed for pod $pod"; return 1;
         }
-        maximum=$(printf '%s' "$response" | jq -r '.data.result[]?.values[]?[1] // empty' | \
+        maximum=$(printf '%s' "$response" | json_values values | \
             sed -n 's/.*sequence=\([0-9][0-9]*\).*/\1/p' | head -n 1)
         [ -n "$maximum" ] || { measure_reason="$tool has no highest sequence for pod $pod"; return 1; }
         span=$(awk -v total="$span" -v minimum="$minimum" -v maximum="$maximum" \
@@ -141,6 +154,8 @@ for rate in $rates; do
         if curl -fsS http://127.0.0.1:13100/ready >/dev/null 2>&1; then break; fi
         sleep 5
     done
+    # Both tools retry for minutes: let the retried batches land before counting the gaps.
+    sleep "${SETTLE_SECONDS:-90}"
     for tool in collector alloy; do
         if measure_tool "$tool" "$outage_start" "$outage_end" "$outage_duration"; then
             printf '%s,%s,outage,NA,NA,NA,%s\n' "$tool" "$rate" "$MEASURE_LOST" >> "$csv_file"

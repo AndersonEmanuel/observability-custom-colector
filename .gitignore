@@ -21,3 +21,5 @@ kubeconfig*
 # End-to-end test
 /test/e2e/*.log
 /.gocache/
+/test/e2e/benchmark/results/
+/test/e2e/benchmark/*.log
