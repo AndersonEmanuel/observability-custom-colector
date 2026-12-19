@@ -5,6 +5,8 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -14,7 +16,7 @@ import (
 	"andersonemanuel/log-sentinel-collector/internal/telemetry"
 )
 
-const maxQueueBytes = 8 << 20
+const maxQueueBytes = 4 << 20
 
 // Sink is the optional fan-out accepted by the collector signal packages.
 type Sink interface {
@@ -46,23 +48,24 @@ type queue struct {
 	reason               string
 }
 
+type endpoint struct {
+	configuration config.Destination
+	queue         queue
+	notify        chan struct{}
+}
+
 // Exporter owns one independent worker queue per configured signal.
 type Exporter struct {
-	mu                 sync.Mutex
-	queues             [3]queue
-	inflight           int
-	urls               [3]string
-	authorizationPaths [3]string
-	tenants            [3]string
-	client             *client
-	log                *slog.Logger
-	cancel             context.CancelFunc
-	closing            bool
-	wg                 sync.WaitGroup
-	closeOnce          sync.Once
-	selfMetrics        *selfmetrics.Registry
-	notify             [3]chan struct{}
-	cpu                cpuCounter
+	mu          sync.Mutex
+	endpoints   [3][]*endpoint
+	client      *client
+	log         *slog.Logger
+	cancel      context.CancelFunc
+	closing     bool
+	wg          sync.WaitGroup
+	closeOnce   sync.Once
+	selfMetrics *selfmetrics.Registry
+	cpu         cpuCounter
 }
 
 // SetSelfMetrics connects the exporter to the collector's local registry.
@@ -70,13 +73,14 @@ func (exporter *Exporter) SetSelfMetrics(registry *selfmetrics.Registry) {
 	exporter.selfMetrics = registry
 }
 
-func (exporter *Exporter) setQueueMetric(signal int) {
+func (exporter *Exporter) setQueueMetric(signal, endpointIndex int, value int) {
 	if exporter.selfMetrics == nil {
 		return
 	}
-	exporter.selfMetrics.Set("queue_items", float64(len(exporter.queues[signal].items)),
+	exporter.selfMetrics.Set("queue_items", float64(value),
 		selfmetrics.Label{Name: "destination", Value: "export"},
-		selfmetrics.Label{Name: "signal", Value: signalName(signal)})
+		selfmetrics.Label{Name: "signal", Value: signalName(signal)},
+		selfmetrics.Label{Name: "endpoint", Value: strconv.Itoa(endpointIndex)})
 }
 
 // New validates credentials and starts workers for configured signals.
@@ -84,41 +88,34 @@ func New(settings config.Export, log *slog.Logger) (*Exporter, error) {
 	if log == nil {
 		log = slog.Default()
 	}
-	for _, credential := range []struct{ name, path string }{
-		{"COLLECTOR_EXPORT_AUTHORIZATION_FILE", settings.AuthPath},
-		{"COLLECTOR_LOGS_EXPORT_AUTHORIZATION_FILE", settings.LogsAuthorizationPath},
-		{"COLLECTOR_TRACES_EXPORT_AUTHORIZATION_FILE", settings.TracesAuthorizationPath},
-		{"COLLECTOR_METRICS_EXPORT_AUTHORIZATION_FILE", settings.MetricsAuthorizationPath},
-	} {
-		if credential.path != "" {
-			if _, err := config.ReadSecret(credential.path); err != nil {
-				return nil, fmt.Errorf("%s: %w", credential.name, err)
+	destinations := settings.Destinations
+	for signal := range destinations {
+		for index, destination := range destinations[signal] {
+			if destination.AuthorizationPath != "" {
+				if _, err := config.ReadSecret(destination.AuthorizationPath); err != nil {
+					authorizationSetting := destination.AuthorizationSetting
+					if authorizationSetting == "" {
+						authorizationSetting = fmt.Sprintf("COLLECTOR_%s_EXPORT_%d_AUTHORIZATION_FILE", strings.ToUpper(signalName(signal)), index)
+					}
+					return nil, fmt.Errorf("%s cannot be read", authorizationSetting)
+				}
 			}
 		}
 	}
+	settings.Destinations = destinations
 	httpClient, err := newClient(settings)
 	if err != nil {
 		return nil, err
 	}
 	shutdownContext, cancel := context.WithCancel(context.Background())
-	authorizationPaths := [3]string{settings.LogsAuthorizationPath, settings.TracesAuthorizationPath, settings.MetricsAuthorizationPath}
-	tenantValues := [3]string{settings.LogsTenant, settings.TracesTenant, settings.MetricsTenant}
-	for signal := range authorizationPaths {
-		if authorizationPaths[signal] == "" {
-			authorizationPaths[signal] = settings.AuthPath
+	exporter := &Exporter{client: httpClient, log: log, cancel: cancel}
+	for signal, configured := range destinations {
+		for index, destination := range configured {
+			state := &endpoint{configuration: destination, notify: make(chan struct{}, 1)}
+			exporter.endpoints[signal] = append(exporter.endpoints[signal], state)
+			exporter.wg.Add(1)
+			go exporter.worker(shutdownContext, signal, index, state)
 		}
-		if tenantValues[signal] == "" {
-			tenantValues[signal] = settings.Tenant
-		}
-	}
-	exporter := &Exporter{urls: [3]string{settings.LogsURL, settings.TracesURL, settings.MetricsURL}, authorizationPaths: authorizationPaths, tenants: tenantValues, client: httpClient, log: log, cancel: cancel}
-	for signal, endpoint := range exporter.urls {
-		if endpoint == "" {
-			continue
-		}
-		exporter.notify[signal] = make(chan struct{}, 1)
-		exporter.wg.Add(1)
-		go exporter.worker(shutdownContext, signal)
 	}
 	return exporter, nil
 }
@@ -128,10 +125,10 @@ func (exporter *Exporter) Close() {
 	exporter.closeOnce.Do(func() {
 		exporter.mu.Lock()
 		exporter.closing = true
-		for _, notify := range exporter.notify {
-			if notify != nil {
+		for _, endpoints := range exporter.endpoints {
+			for _, destination := range endpoints {
 				select {
-				case notify <- struct{}{}:
+				case destination.notify <- struct{}{}:
 				default:
 				}
 			}
@@ -162,7 +159,7 @@ func (exporter *Exporter) OfferTraces(value otlp.TracesRequest) {
 // OfferMetrics queues metrics without blocking and without returning an error.
 func (exporter *Exporter) OfferMetrics(value []telemetry.MetricSample) {
 	exporter.mu.Lock()
-	if exporter.urls[2] == "" {
+	if !exporter.hasDestination(2) {
 		exporter.mu.Unlock()
 		return
 	}
@@ -181,7 +178,7 @@ func (exporter *Exporter) OfferMetrics(value []telemetry.MetricSample) {
 // OfferMetricsAndWorkloads queues all metric families in one bounded OTLP request.
 func (exporter *Exporter) OfferMetricsAndWorkloads(samples []telemetry.MetricSample, workloads []telemetry.WorkloadMetric) {
 	exporter.mu.Lock()
-	if exporter.urls[2] == "" {
+	if !exporter.hasDestination(2) {
 		exporter.mu.Unlock()
 		return
 	}
@@ -214,14 +211,14 @@ func (exporter *Exporter) OfferSelfMetrics(value []selfmetrics.Sample) {
 
 func (exporter *Exporter) offer(signal int, encode func() []byte, count int) {
 	exporter.mu.Lock()
-	if exporter.urls[signal] == "" {
+	if !exporter.hasDestination(signal) {
 		exporter.mu.Unlock()
 		return
 	}
 	if exporter.closing {
-		exporter.queues[signal].dropped += count
-		if exporter.selfMetrics != nil {
-			exporter.selfMetrics.Add("items_dropped_total", uint64(count), selfmetrics.Label{Name: "signal", Value: signalName(signal)}, selfmetrics.Label{Name: "destination", Value: "export"}, selfmetrics.Label{Name: "reason", Value: "closed"})
+		for index, destination := range exporter.endpoints[signal] {
+			destination.queue.dropped += count
+			exporter.addDropped(signal, index, count, "closed")
 		}
 		exporter.mu.Unlock()
 		exporter.log.Warn("collector export dropped", "signal", signalName(signal), "reason", "closed")
@@ -235,133 +232,150 @@ func (exporter *Exporter) offer(signal int, encode func() []byte, count int) {
 	exporter.mu.Lock()
 	defer exporter.mu.Unlock()
 	if exporter.closing {
-		exporter.queues[signal].dropped += count
-		if exporter.selfMetrics != nil {
-			exporter.selfMetrics.Add("items_dropped_total", uint64(count), selfmetrics.Label{Name: "signal", Value: signalName(signal)}, selfmetrics.Label{Name: "destination", Value: "export"}, selfmetrics.Label{Name: "reason", Value: "closed"})
+		for index, destination := range exporter.endpoints[signal] {
+			destination.queue.dropped += count
+			exporter.addDropped(signal, index, count, "closed")
 		}
-		exporter.queues[signal].reason = "closed"
 		exporter.log.Warn("collector export dropped", "signal", signalName(signal), "reason", "closed")
 		return
 	}
-	for exporter.totalBytes()+len(body) > maxQueueBytes && len(exporter.queues[signal].items) > 0 {
-		old := exporter.queues[signal].items[0]
-		exporter.queues[signal].items[0] = item{}
-		exporter.queues[signal].items = exporter.queues[signal].items[1:]
-		exporter.queues[signal].bytes -= len(old.body)
-		exporter.queues[signal].dropped += old.count
-		exporter.queues[signal].reason = "queue full"
-	}
-	if exporter.totalBytes()+len(body) > maxQueueBytes {
-		exporter.queues[signal].dropped += count
-		exporter.queues[signal].reason = "queue full"
-		return
-	}
-	exporter.queues[signal].items = append(exporter.queues[signal].items, item{body, count})
-	exporter.queues[signal].bytes += len(body)
-	exporter.setQueueMetric(signal)
-	select {
-	case exporter.notify[signal] <- struct{}{}:
-	default:
+	for index, destination := range exporter.endpoints[signal] {
+		queuedBody := body
+		if destination.configuration.Compression == "gzip" {
+			compressed, compressionError := gzipBody(body, destination.configuration.QueueMaxSize)
+			if compressionError != nil {
+				destination.queue.dropped += count
+				exporter.addDropped(signal, index, count, "queue_full")
+				continue
+			}
+			queuedBody = compressed
+		}
+		queueMaxSize := destination.configuration.QueueMaxSize
+		if queueMaxSize == 0 {
+			queueMaxSize = maxQueueBytes
+		}
+		for destination.queue.bytes+len(queuedBody) > queueMaxSize && len(destination.queue.items) > 0 {
+			old := destination.queue.items[0]
+			destination.queue.items[0] = item{}
+			destination.queue.items = destination.queue.items[1:]
+			destination.queue.bytes -= len(old.body)
+			destination.queue.dropped += old.count
+			exporter.addDropped(signal, index, old.count, "queue_full")
+		}
+		if destination.queue.bytes+len(queuedBody) > queueMaxSize {
+			destination.queue.dropped += count
+			destination.queue.reason = "queue full"
+			exporter.addDropped(signal, index, count, "queue_full")
+			exporter.setQueueMetric(signal, index, len(destination.queue.items))
+			continue
+		}
+		destination.queue.items = append(destination.queue.items, item{queuedBody, count})
+		destination.queue.bytes += len(queuedBody)
+		exporter.setQueueMetric(signal, index, len(destination.queue.items))
+		select {
+		case destination.notify <- struct{}{}:
+		default:
+		}
 	}
 }
 
-func (exporter *Exporter) totalBytes() int {
-	total := exporter.inflight
-	for _, queue := range exporter.queues {
-		total += queue.bytes
-	}
-	return total
+func (exporter *Exporter) hasDestination(signal int) bool {
+	return len(exporter.endpoints[signal]) > 0
 }
 
-func (exporter *Exporter) worker(workerContext context.Context, signal int) {
+func (exporter *Exporter) worker(workerContext context.Context, signal, endpointIndex int, destination *endpoint) {
 	defer exporter.wg.Done()
 	ticker := time.NewTicker(time.Minute)
 	defer ticker.Stop()
 	for {
 		select {
-		case <-exporter.notify[signal]:
+		case <-destination.notify:
 			for {
-				if !exporter.deliverOne(workerContext, signal) {
+				if !exporter.deliverOne(workerContext, signal, endpointIndex, destination) {
 					break
 				}
 			}
 		case <-ticker.C:
-			exporter.report(signal)
+			exporter.report(signal, endpointIndex, destination)
 		case <-workerContext.Done():
-			exporter.dropAll(signal, "canceled")
-			exporter.report(signal)
+			exporter.dropAll(signal, endpointIndex, destination, "canceled")
+			exporter.report(signal, endpointIndex, destination)
 			return
 		}
 		exporter.mu.Lock()
-		closing, empty := exporter.closing, len(exporter.queues[signal].items) == 0
+		closing, empty := exporter.closing, len(destination.queue.items) == 0
 		exporter.mu.Unlock()
 		if closing && empty {
-			exporter.report(signal)
+			exporter.report(signal, endpointIndex, destination)
 			return
 		}
 	}
 }
 
-func (exporter *Exporter) deliverOne(requestContext context.Context, signal int) bool {
+func (exporter *Exporter) deliverOne(requestContext context.Context, signal, endpointIndex int, destination *endpoint) bool {
 	exporter.mu.Lock()
-	if len(exporter.queues[signal].items) == 0 {
+	if len(destination.queue.items) == 0 {
 		exporter.mu.Unlock()
 		return false
 	}
-	current := exporter.queues[signal].items[0]
-	exporter.queues[signal].items[0] = item{}
-	exporter.queues[signal].items = exporter.queues[signal].items[1:]
-	exporter.queues[signal].bytes -= len(current.body)
-	exporter.setQueueMetric(signal)
-	exporter.inflight += len(current.body)
+	current := destination.queue.items[0]
+	destination.queue.items[0] = item{}
+	destination.queue.items = destination.queue.items[1:]
+	destination.queue.bytes -= len(current.body)
+	exporter.setQueueMetric(signal, endpointIndex, len(destination.queue.items))
 	exporter.mu.Unlock()
-	authorizationPath, tenant := exporter.credentials(signal)
-	ok, reason := exporter.client.send(requestContext, exporter.urls[signal], authorizationPath, tenant, current.body)
+	ok, reason := exporter.client.sendDestination(requestContext, destination.configuration, current.body)
 	exporter.mu.Lock()
-	exporter.inflight -= len(current.body)
 	if ok {
-		exporter.queues[signal].sent += current.count
+		destination.queue.sent += current.count
 		if exporter.selfMetrics != nil {
-			exporter.selfMetrics.Add("items_sent_total", uint64(current.count), selfmetrics.Label{Name: "signal", Value: signalName(signal)}, selfmetrics.Label{Name: "destination", Value: "export"})
-			exporter.selfMetrics.Add("export_requests_total", 1, selfmetrics.Label{Name: "signal", Value: signalName(signal)}, selfmetrics.Label{Name: "destination", Value: "export"}, selfmetrics.Label{Name: "result", Value: "success"})
-			exporter.selfMetrics.SetTimestamp("last_success_timestamp_seconds", time.Now(), selfmetrics.Label{Name: "signal", Value: signalName(signal)}, selfmetrics.Label{Name: "destination", Value: "export"})
+			exporter.selfMetrics.Add("items_sent_total", uint64(current.count), exporter.labels(signal, endpointIndex)...)
+			exporter.selfMetrics.Add("export_requests_total", 1, append(exporter.labels(signal, endpointIndex), selfmetrics.Label{Name: "result", Value: "success"})...)
+			exporter.selfMetrics.SetTimestamp("last_success_timestamp_seconds", time.Now(), exporter.labels(signal, endpointIndex)...)
 		}
 	} else {
-		exporter.queues[signal].dropped += current.count
-		exporter.queues[signal].reason = reason
+		destination.queue.dropped += current.count
+		destination.queue.reason = reason
 		if exporter.selfMetrics != nil {
-			exporter.selfMetrics.Add("items_dropped_total", uint64(current.count), selfmetrics.Label{Name: "signal", Value: signalName(signal)}, selfmetrics.Label{Name: "destination", Value: "export"}, selfmetrics.Label{Name: "reason", Value: "request_failed"})
-			exporter.selfMetrics.Add("export_requests_total", 1, selfmetrics.Label{Name: "signal", Value: signalName(signal)}, selfmetrics.Label{Name: "destination", Value: "export"}, selfmetrics.Label{Name: "result", Value: "failure"})
+			exporter.selfMetrics.Add("items_dropped_total", uint64(current.count), append(exporter.labels(signal, endpointIndex), selfmetrics.Label{Name: "reason", Value: "request_failed"})...)
+			exporter.selfMetrics.Add("export_requests_total", 1, append(exporter.labels(signal, endpointIndex), selfmetrics.Label{Name: "result", Value: "failure"})...)
 		}
 	}
 	exporter.mu.Unlock()
 	return true
 }
 
-func (exporter *Exporter) credentials(signal int) (string, string) {
-	return exporter.authorizationPaths[signal], exporter.tenants[signal]
+func (exporter *Exporter) labels(signal, endpointIndex int) []selfmetrics.Label {
+	return []selfmetrics.Label{{Name: "signal", Value: signalName(signal)}, {Name: "destination", Value: "export"}, {Name: "endpoint", Value: strconv.Itoa(endpointIndex)}}
 }
 
-func (exporter *Exporter) dropAll(signal int, reason string) {
-	exporter.mu.Lock()
-	for _, current := range exporter.queues[signal].items {
-		exporter.queues[signal].dropped += current.count
+func (exporter *Exporter) addDropped(signal, endpointIndex, count int, reason string) {
+	if exporter.selfMetrics != nil {
+		exporter.selfMetrics.Add("items_dropped_total", uint64(count), append(exporter.labels(signal, endpointIndex), selfmetrics.Label{Name: "reason", Value: reason})...)
 	}
-	exporter.queues[signal].items = nil
-	exporter.queues[signal].bytes = 0
-	exporter.setQueueMetric(signal)
-	exporter.queues[signal].reason = reason
+}
+
+func (exporter *Exporter) dropAll(signal, endpointIndex int, destination *endpoint, reason string) {
+	exporter.mu.Lock()
+	for _, current := range destination.queue.items {
+		destination.queue.dropped += current.count
+	}
+	destination.queue.items = nil
+	destination.queue.bytes = 0
+	exporter.setQueueMetric(signal, endpointIndex, 0)
+	destination.queue.reason = reason
 	exporter.mu.Unlock()
 }
-func (exporter *Exporter) report(signal int) {
+func (exporter *Exporter) report(signal, endpointIndex int, destination *endpoint) {
 	exporter.mu.Lock()
-	sent, dropped, reason := exporter.queues[signal].sent, exporter.queues[signal].dropped, exporter.queues[signal].reason
-	exporter.queues[signal].sent, exporter.queues[signal].dropped, exporter.queues[signal].reason = 0, 0, ""
+	sent, dropped, reason := destination.queue.sent, destination.queue.dropped, destination.queue.reason
+	destination.queue.sent, destination.queue.dropped, destination.queue.reason = 0, 0, ""
 	exporter.mu.Unlock()
 	if sent > 0 || dropped > 0 {
-		exporter.log.Info("collector export", "signal", signalName(signal), "sent", sent, "dropped", dropped, "reason", reason)
+		exporter.log.Info("collector export", "signal", signalName(signal), "endpoint", endpointIndex, "sent", sent, "dropped", dropped, "reason", reason)
 	}
 }
+
 func signalName(signal int) string {
 	if signal == 0 {
 		return "logs"

@@ -17,9 +17,9 @@ The optional rule file is `deploy/openshift/alerts.yaml`; apply it separately be
 kustomization does not require the Prometheus Operator CRD. In plain Prometheus form the rules are:
 
 ```promql
-sum by (signal, destination) (rate(log_sentinel_collector_items_dropped_total[10m])) > 0
-log_sentinel_collector_queue_items > 100
-time() - log_sentinel_collector_last_success_timestamp_seconds > 600
+sum by (signal, destination, endpoint) (rate(log_sentinel_collector_items_dropped_total[10m])) > 0
+log_sentinel_collector_queue_items{destination="export"} > 100
+time() - log_sentinel_collector_last_success_timestamp_seconds{destination="export"} > 600
 rate(log_sentinel_collector_trace_spans_received_total{result="invalid"}[10m]) > 0 or rate(log_sentinel_collector_export_requests_total{result="failure"}[10m]) > 0
 up{job="log-sentinel-collector"} == 0
 increase(kube_pod_container_status_restarts_total{container="collector"}[15m]) > 2
@@ -42,6 +42,18 @@ ignore only that known field and review it explicitly.
 In an air-gapped cluster, mirror the image with `oc image mirror` or `skopeo copy`, pin the mirror
 digest, and mount a private CA through `COLLECTOR_EXPORT_CA_FILE` (or the signal-specific setting
 when only one destination needs it). Confirm the setting name in `internal/config` before rollout.
+
+With several destinations, configure contiguous indexes from 0 for each signal. Every destination
+receives every batch and has an independent queue, worker and retry loop. A slow endpoint therefore
+does not delay its siblings; inspect `endpoint="0"` through `endpoint="3"` when deciding which
+destination or NetworkPolicy rule needs attention. The indexed form cannot be combined with the
+single `COLLECTOR_<SIGNAL>_EXPORT_URL` form.
+
+Use the per-destination timeout, retry, compression and queue settings when endpoints have
+different latency or capacity. `gzip` requests are marked with `Content-Encoding: gzip`; a
+destination configured as `none` receives the original body. Mutual TLS and header files are
+validated before workers start. Header values, authorization, tenant values and URLs are absent
+from logs and metrics; troubleshoot by signal and endpoint index and by the named startup setting.
 
 For several clusters in one Grafana, set a distinct `COLLECTOR_CLUSTER_NAME` per cluster. Use
 separate tenants when isolation is required, or a shared tenant with dashboards and queries

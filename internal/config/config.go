@@ -96,7 +96,20 @@ type Export struct {
 	AuthPath, Tenant, CAPath                                                 string
 	LogsAuthorizationPath, TracesAuthorizationPath, MetricsAuthorizationPath string
 	LogsTenant, TracesTenant, MetricsTenant                                  string
+	Destinations                                                             [3][]Destination
 	AllowExternal                                                            bool
+}
+
+// Destination is one independently queued export destination.
+type Destination struct {
+	URL, AuthorizationPath, Tenant, CAPath            string
+	AuthorizationSetting                              string
+	ClientCertificatePath, ClientKeyPath, HeadersPath string
+	Timeout                                           time.Duration
+	MaxRetries                                        int
+	Compression                                       string
+	QueueMaxSize                                      int
+	AllowExternal                                     bool
 }
 
 // REST delivers to the Log Sentinel API.
@@ -134,6 +147,9 @@ func load(environment lookup, names []string) (Settings, error) {
 	var settings Settings
 	var err error
 	if err = refuseLegacy(environment); err != nil {
+		return Settings{}, err
+	}
+	if err = refuseInvalidIndexedNames(environment, names); err != nil {
 		return Settings{}, err
 	}
 	if settings.Cluster, err = environment.required("COLLECTOR_CLUSTER_NAME"); err != nil {
@@ -296,6 +312,20 @@ var knownNames = func() map[string]bool {
 	} {
 		result[name] = true
 	}
+	properties := []string{"AUTHORIZATION_FILE", "TENANT", "CA_FILE", "CLIENT_CERTIFICATE_FILE", "CLIENT_KEY_FILE", "HEADERS_FILE", "TIMEOUT", "MAX_RETRIES", "COMPRESSION", "QUEUE_MAX_SIZE", "ALLOW_EXTERNAL"}
+	for _, signal := range []string{"LOGS", "TRACES", "METRICS"} {
+		for _, property := range properties {
+			result["COLLECTOR_"+signal+"_EXPORT_"+property] = true
+		}
+		for index := 0; index < 4; index++ {
+			for _, property := range append([]string{"URL"}, properties...) {
+				result["COLLECTOR_"+signal+"_EXPORT_"+strconv.Itoa(index)+"_"+property] = true
+			}
+		}
+	}
+	for _, property := range properties {
+		result["COLLECTOR_EXPORT_"+property] = true
+	}
 	return result
 }()
 
@@ -380,48 +410,215 @@ func (environment lookup) volumeUsage(resources *Resources) error {
 }
 func (environment lookup) export(settings *Settings) error {
 	var result Export
-	configured := false
-	for _, signal := range []struct {
-		name, needs string
-		enabled     bool
-		target      *string
-	}{
-		{"COLLECTOR_LOGS_EXPORT_URL", "COLLECTOR_LOGS_ENABLED", settings.Logs != nil, &result.LogsURL},
-		{"COLLECTOR_TRACES_EXPORT_URL", "COLLECTOR_TRACES_ENABLED", settings.Traces != nil, &result.TracesURL},
-		{"COLLECTOR_METRICS_EXPORT_URL", "COLLECTOR_METRICS_ENABLED", settings.MetricsEnabled, &result.MetricsURL},
-	} {
-		if _, present := environment(signal.name); present && !signal.enabled {
-			return fmt.Errorf("%s has no effect without %s", signal.name, signal.needs)
-		}
-		raw := environment.text(signal.name, "")
-		if raw == "" {
-			continue
-		}
-		var err error
-		if *signal.target, err = baseURL(signal.name, raw); err != nil {
-			return err
-		}
-		configured = true
-	}
 	result.AuthPath = environment.text("COLLECTOR_EXPORT_AUTHORIZATION_FILE", "")
 	result.CAPath = environment.text("COLLECTOR_EXPORT_CA_FILE", "")
 	result.Tenant = environment.text("COLLECTOR_EXPORT_TENANT", "")
-	for _, signal := range []struct {
-		exportURL, authorizationName, tenantName string
-		authorization, tenant                    *string
-	}{
-		{"COLLECTOR_LOGS_EXPORT_URL", "COLLECTOR_LOGS_EXPORT_AUTHORIZATION_FILE", "COLLECTOR_LOGS_EXPORT_TENANT", &result.LogsAuthorizationPath, &result.LogsTenant},
-		{"COLLECTOR_TRACES_EXPORT_URL", "COLLECTOR_TRACES_EXPORT_AUTHORIZATION_FILE", "COLLECTOR_TRACES_EXPORT_TENANT", &result.TracesAuthorizationPath, &result.TracesTenant},
-		{"COLLECTOR_METRICS_EXPORT_URL", "COLLECTOR_METRICS_EXPORT_AUTHORIZATION_FILE", "COLLECTOR_METRICS_EXPORT_TENANT", &result.MetricsAuthorizationPath, &result.MetricsTenant},
-	} {
-		*signal.authorization = environment.text(signal.authorizationName, "")
-		*signal.tenant = environment.text(signal.tenantName, "")
-		if signalURL := environment.text(signal.exportURL, ""); signalURL == "" {
-			if _, present := environment(signal.authorizationName); present {
-				return fmt.Errorf("%s has no effect without %s", signal.authorizationName, signal.exportURL)
+	configured := false
+	properties := []string{"AUTHORIZATION_FILE", "TENANT", "CA_FILE", "CLIENT_CERTIFICATE_FILE", "CLIENT_KEY_FILE", "HEADERS_FILE", "TIMEOUT", "MAX_RETRIES", "COMPRESSION", "QUEUE_MAX_SIZE", "ALLOW_EXTERNAL"}
+	propertyValue := func(destinationName, signalName, sharedName, fallback string) (string, string) {
+		for _, name := range []string{destinationName, signalName, sharedName} {
+			if value, ok := environment(name); ok && strings.TrimSpace(value) != "" {
+				return strings.TrimSpace(value), name
 			}
-			if _, present := environment(signal.tenantName); present {
-				return fmt.Errorf("%s has no effect without %s", signal.tenantName, signal.exportURL)
+		}
+		return fallback, ""
+	}
+	signals := []struct {
+		word, singleURL, authorizationName, tenantName string
+		enabled                                        bool
+		legacyURL, legacyAuthorization, legacyTenant   *string
+	}{
+		{"LOGS", "COLLECTOR_LOGS_EXPORT_URL", "COLLECTOR_LOGS_EXPORT_AUTHORIZATION_FILE", "COLLECTOR_LOGS_EXPORT_TENANT", settings.Logs != nil, &result.LogsURL, &result.LogsAuthorizationPath, &result.LogsTenant},
+		{"TRACES", "COLLECTOR_TRACES_EXPORT_URL", "COLLECTOR_TRACES_EXPORT_AUTHORIZATION_FILE", "COLLECTOR_TRACES_EXPORT_TENANT", settings.Traces != nil, &result.TracesURL, &result.TracesAuthorizationPath, &result.TracesTenant},
+		{"METRICS", "COLLECTOR_METRICS_EXPORT_URL", "COLLECTOR_METRICS_EXPORT_AUTHORIZATION_FILE", "COLLECTOR_METRICS_EXPORT_TENANT", settings.MetricsEnabled, &result.MetricsURL, &result.MetricsAuthorizationPath, &result.MetricsTenant},
+	}
+	for signalIndex, signal := range signals {
+		*signal.legacyAuthorization = environment.text(signal.authorizationName, "")
+		*signal.legacyTenant = environment.text(signal.tenantName, "")
+		singlePresent := false
+		if _, singlePresent = environment(signal.singleURL); singlePresent {
+			if !signal.enabled {
+				return fmt.Errorf("%s has no effect without %s", signal.singleURL, strings.Replace(signal.singleURL, "_EXPORT_URL", "_ENABLED", 1))
+			}
+		}
+		indexed := make([]Destination, 0, 4)
+		indexedNames := []string{}
+		for index := 0; index < 4; index++ {
+			prefix := "COLLECTOR_" + signal.word + "_EXPORT_" + strconv.Itoa(index) + "_"
+			urlName := prefix + "URL"
+			urlValue, urlPresent := environment(urlName)
+			for _, property := range properties {
+				name := prefix + property
+				if _, present := environment(name); present && !urlPresent {
+					return fmt.Errorf("%s has no effect without %s", name, urlName)
+				}
+			}
+			if !urlPresent {
+				continue
+			}
+			if !signal.enabled {
+				return fmt.Errorf("%s has no effect without %s", urlName, strings.Replace(signal.singleURL, "_EXPORT_URL", "_ENABLED", 1))
+			}
+			if len(indexed) != index {
+				return fmt.Errorf("%s requires contiguous destination indexes starting at 0", urlName)
+			}
+			if singlePresent {
+				return fmt.Errorf("%s and %s cannot be used together", signal.singleURL, urlName)
+			}
+			parsed, err := baseURL(urlName, urlValue)
+			if err != nil {
+				return err
+			}
+			destination := Destination{URL: parsed}
+			resolved := func(property, fallback string) (string, string) {
+				return propertyValue(prefix+property, "COLLECTOR_"+signal.word+"_EXPORT_"+property, "COLLECTOR_EXPORT_"+property, fallback)
+			}
+			var authorizationSetting string
+			destination.AuthorizationPath, authorizationSetting = resolved("AUTHORIZATION_FILE", "")
+			destination.AuthorizationSetting = authorizationSetting
+			destination.Tenant, _ = resolved("TENANT", "")
+			destination.CAPath, _ = resolved("CA_FILE", "")
+			destination.ClientCertificatePath, _ = resolved("CLIENT_CERTIFICATE_FILE", "")
+			destination.ClientKeyPath, _ = resolved("CLIENT_KEY_FILE", "")
+			destination.HeadersPath, _ = resolved("HEADERS_FILE", "")
+			timeoutRaw, timeoutName := resolved("TIMEOUT", "10s")
+			if timeoutName != "" {
+				timeout, parseError := time.ParseDuration(timeoutRaw)
+				if parseError != nil || timeout < time.Second || timeout > time.Minute {
+					return fmt.Errorf("%s must be a duration from 1s to 1m", timeoutName)
+				}
+				destination.Timeout = timeout
+			} else {
+				destination.Timeout = 10 * time.Second
+			}
+			retriesRaw, retriesName := resolved("MAX_RETRIES", "2")
+			retries, parseError := strconv.Atoi(retriesRaw)
+			if parseError != nil || retries < 0 || retries > 5 {
+				if retriesName == "" {
+					retriesName = "COLLECTOR_EXPORT_MAX_RETRIES"
+				}
+				return fmt.Errorf("%s must be from 0 to 5", retriesName)
+			}
+			destination.MaxRetries = retries
+			var compressionName string
+			destination.Compression, compressionName = resolved("COMPRESSION", "none")
+			if destination.Compression != "none" && destination.Compression != "gzip" {
+				if compressionName == "" {
+					compressionName = "COLLECTOR_EXPORT_COMPRESSION"
+				}
+				return fmt.Errorf("%s must be none or gzip", compressionName)
+			}
+			queueRaw, queueName := resolved("QUEUE_MAX_SIZE", "4MB")
+			queueSize, parseError := parseSize(queueRaw)
+			if parseError != nil || queueSize < 256<<10 || queueSize > 64<<20 {
+				if queueName == "" {
+					queueName = "COLLECTOR_EXPORT_QUEUE_MAX_SIZE"
+				}
+				return fmt.Errorf("%s must be a size from 256KB to 64MB", queueName)
+			}
+			destination.QueueMaxSize = queueSize
+			allowRaw, allowName := resolved("ALLOW_EXTERNAL", "false")
+			if allowRaw != "true" && allowRaw != "false" {
+				if allowName == "" {
+					allowName = "COLLECTOR_EXPORT_ALLOW_EXTERNAL"
+				}
+				return fmt.Errorf("%s must be true or false", allowName)
+			}
+			destination.AllowExternal = allowRaw == "true"
+			if destination.ClientCertificatePath == "" && destination.ClientKeyPath != "" {
+				return errors.New(prefix + "CLIENT_KEY_FILE requires " + prefix + "CLIENT_CERTIFICATE_FILE")
+			}
+			if destination.ClientCertificatePath != "" && destination.ClientKeyPath == "" {
+				return errors.New(prefix + "CLIENT_CERTIFICATE_FILE requires " + prefix + "CLIENT_KEY_FILE")
+			}
+			indexed = append(indexed, destination)
+			indexedNames = append(indexedNames, urlName)
+		}
+		if singlePresent {
+			raw := environment.text(signal.singleURL, "")
+			var err error
+			*signal.legacyURL, err = baseURL(signal.singleURL, raw)
+			if err != nil {
+				return err
+			}
+			destination := Destination{URL: *signal.legacyURL}
+			resolve := func(property, fallback string) string {
+				value, _ := propertyValue("", "COLLECTOR_"+signal.word+"_EXPORT_"+property, "COLLECTOR_EXPORT_"+property, fallback)
+				return value
+			}
+			destination.AuthorizationPath, destination.AuthorizationSetting = propertyValue("", "COLLECTOR_"+signal.word+"_EXPORT_AUTHORIZATION_FILE", "COLLECTOR_EXPORT_AUTHORIZATION_FILE", "")
+			destination.Tenant = resolve("TENANT", "")
+			destination.CAPath = resolve("CA_FILE", "")
+			destination.ClientCertificatePath = resolve("CLIENT_CERTIFICATE_FILE", "")
+			destination.ClientKeyPath = resolve("CLIENT_KEY_FILE", "")
+			destination.HeadersPath = resolve("HEADERS_FILE", "")
+			timeoutRaw, timeoutName := propertyValue("", "COLLECTOR_"+signal.word+"_EXPORT_TIMEOUT", "COLLECTOR_EXPORT_TIMEOUT", "10s")
+			destination.Timeout, err = time.ParseDuration(timeoutRaw)
+			if err != nil || destination.Timeout < time.Second || destination.Timeout > time.Minute {
+				if timeoutName == "" {
+					timeoutName = "COLLECTOR_EXPORT_TIMEOUT"
+				}
+				return fmt.Errorf("%s must be a duration from 1s to 1m", timeoutName)
+			}
+			retriesRaw, retriesName := propertyValue("", "COLLECTOR_"+signal.word+"_EXPORT_MAX_RETRIES", "COLLECTOR_EXPORT_MAX_RETRIES", "2")
+			destination.MaxRetries, err = strconv.Atoi(retriesRaw)
+			if err != nil || destination.MaxRetries < 0 || destination.MaxRetries > 5 {
+				if retriesName == "" {
+					retriesName = "COLLECTOR_EXPORT_MAX_RETRIES"
+				}
+				return fmt.Errorf("%s must be from 0 to 5", retriesName)
+			}
+			destination.Compression = resolve("COMPRESSION", "none")
+			if destination.Compression != "none" && destination.Compression != "gzip" {
+				return errors.New("COLLECTOR_" + signal.word + "_EXPORT_COMPRESSION must be none or gzip")
+			}
+			queueRaw, queueName := propertyValue("", "COLLECTOR_"+signal.word+"_EXPORT_QUEUE_MAX_SIZE", "COLLECTOR_EXPORT_QUEUE_MAX_SIZE", "4MB")
+			destination.QueueMaxSize, err = parseSize(queueRaw)
+			if err != nil || destination.QueueMaxSize < 256<<10 || destination.QueueMaxSize > 64<<20 {
+				if queueName == "" {
+					queueName = "COLLECTOR_EXPORT_QUEUE_MAX_SIZE"
+				}
+				return fmt.Errorf("%s must be a size from 256KB to 64MB", queueName)
+			}
+			allowRaw, allowName := propertyValue("", "COLLECTOR_"+signal.word+"_EXPORT_ALLOW_EXTERNAL", "COLLECTOR_EXPORT_ALLOW_EXTERNAL", "false")
+			if allowRaw != "true" && allowRaw != "false" {
+				if allowName == "" {
+					allowName = "COLLECTOR_EXPORT_ALLOW_EXTERNAL"
+				}
+				return fmt.Errorf("%s must be true or false", allowName)
+			}
+			destination.AllowExternal = allowRaw == "true"
+			if destination.ClientCertificatePath == "" && destination.ClientKeyPath != "" {
+				return errors.New("COLLECTOR_" + signal.word + "_EXPORT_CLIENT_KEY_FILE requires COLLECTOR_" + signal.word + "_EXPORT_CLIENT_CERTIFICATE_FILE")
+			}
+			if destination.ClientCertificatePath != "" && destination.ClientKeyPath == "" {
+				return errors.New("COLLECTOR_" + signal.word + "_EXPORT_CLIENT_CERTIFICATE_FILE requires COLLECTOR_" + signal.word + "_EXPORT_CLIENT_KEY_FILE")
+			}
+			indexed = []Destination{destination}
+			indexedNames = []string{signal.singleURL}
+			configured = true
+		} else if len(indexed) > 0 {
+			if len(indexed) != len(indexedNames) || len(indexed) > 4 {
+				return fmt.Errorf("invalid indexed export settings for %s", signal.word)
+			}
+			configured = true
+		}
+		if len(indexed) > 0 {
+			seen := map[string]string{}
+			for destinationIndex, destination := range indexed {
+				key := destination.URL + "\x00" + destination.Tenant
+				if previousName, ok := seen[key]; ok {
+					return fmt.Errorf("duplicate URL and tenant in %s and %s", indexedNames[destinationIndex], previousName)
+				}
+				seen[key] = indexedNames[destinationIndex]
+			}
+			result.Destinations[signalIndex] = indexed
+		} else {
+			for _, property := range properties {
+				name := "COLLECTOR_" + signal.word + "_EXPORT_" + property
+				if _, present := environment(name); present {
+					return fmt.Errorf("%s has no effect without an export URL", name)
+				}
 			}
 		}
 	}
@@ -431,10 +628,11 @@ func (environment lookup) export(settings *Settings) error {
 	}
 	result.AllowExternal = allow
 	if !configured {
-		if result != (Export{}) {
+		if result.AuthPath != "" || result.CAPath != "" || result.Tenant != "" || result.AllowExternal ||
+			result.LogsAuthorizationPath != "" || result.TracesAuthorizationPath != "" || result.MetricsAuthorizationPath != "" ||
+			result.LogsTenant != "" || result.TracesTenant != "" || result.MetricsTenant != "" {
 			return errors.New("export authentication, CA, tenant and external access settings have no " +
-				"effect without COLLECTOR_LOGS_EXPORT_URL, COLLECTOR_TRACES_EXPORT_URL or " +
-				"COLLECTOR_METRICS_EXPORT_URL")
+				"effect without an export URL")
 		}
 		return nil
 	}
@@ -448,7 +646,48 @@ func (environment lookup) export(settings *Settings) error {
 			return fmt.Errorf("%s must be at most 256 printable ASCII characters", name)
 		}
 	}
+	for signalIndex, destinations := range result.Destinations {
+		for _, destination := range destinations {
+			if len(destination.Tenant) > 256 || strings.ContainsFunc(destination.Tenant, func(runeValue rune) bool { return runeValue < 0x20 || runeValue > 0x7e }) {
+				return fmt.Errorf("COLLECTOR_%s_EXPORT destination tenant must be at most 256 printable ASCII characters", []string{"LOGS", "TRACES", "METRICS"}[signalIndex])
+			}
+		}
+	}
 	settings.Export = &result
+	return nil
+}
+
+func parseSize(raw string) (int, error) {
+	digits := strings.TrimRight(raw, "KMB")
+	unit := raw[len(digits):]
+	multiplier := map[string]int{"KB": 1 << 10, "MB": 1 << 20}[unit]
+	value, err := strconv.Atoi(digits)
+	if err != nil || multiplier == 0 {
+		return 0, errors.New("invalid size")
+	}
+	return value * multiplier, nil
+}
+
+func refuseInvalidIndexedNames(environment lookup, names []string) error {
+	for _, name := range names {
+		for _, signal := range []string{"LOGS", "TRACES", "METRICS"} {
+			prefix := "COLLECTOR_" + signal + "_EXPORT_"
+			if !strings.HasPrefix(name, prefix) {
+				continue
+			}
+			remainder := strings.TrimPrefix(name, prefix)
+			indexText, _, hasProperty := strings.Cut(remainder, "_")
+			if !hasProperty {
+				continue
+			}
+			index, parseError := strconv.Atoi(indexText)
+			if parseError == nil && index > 3 {
+				if _, present := environment(name); present {
+					return fmt.Errorf("%s is unsupported: destination indexes stop at 3", name)
+				}
+			}
+		}
+	}
 	return nil
 }
 

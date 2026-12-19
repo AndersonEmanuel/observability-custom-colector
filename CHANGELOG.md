@@ -1,6 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- Added per-destination timeout, retries, gzip, bounded queue size, safe headers and mutual TLS,
+  with destination → signal → shared → default fallback.
+
 ## 0.1.0 — Unreleased
+
+- Added fan-out to up to four independent Loki, Tempo or Mimir destinations per signal, with
+  per-destination credentials, CA bundles, bounded queues and endpoint-labelled self metrics.
 
 - Fixed the OTLP metrics that Mimir rejected: workload metrics now have the ScopeMetrics level, and
   self metrics have timestamps. Found by the new end-to-end test with real Loki, Tempo and Mimir.

@@ -540,7 +540,7 @@ func TestSecurityDestinationGetsCleanedTraceAfterCentral503(t *testing.T) {
 		writer.WriteHeader(http.StatusAccepted)
 	}))
 	defer destination.Close()
-	exporter, err := export.New(config.Export{TracesURL: destination.URL}, slog.Default())
+	exporter, err := export.New(config.Export{Destinations: [3][]config.Destination{{}, {{URL: destination.URL}}}}, slog.Default())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -574,7 +574,7 @@ func TestSecurityStandaloneExportGetsCleanedTrace(t *testing.T) {
 		writer.WriteHeader(http.StatusAccepted)
 	}))
 	defer destination.Close()
-	exporter, err := export.New(config.Export{TracesURL: destination.URL}, slog.Default())
+	exporter, err := export.New(config.Export{Destinations: [3][]config.Destination{{}, {{URL: destination.URL}}}}, slog.Default())
 	if err != nil {
 		t.Fatal(err)
 	}

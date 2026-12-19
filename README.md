@@ -130,6 +130,59 @@ Supported kinds are `persistentvolumeclaims`, `ingresses`, `routes`, `services`,
 | `COLLECTOR_METRICS_EXPORT_TENANT` | `metrics.export.tenant` | shared value | At most 256 printable ASCII characters | Metrics-only Mimir tenant; overrides the shared value. |
 | `COLLECTOR_EXPORT_ALLOW_EXTERNAL` | `export.allow-external` | `false` | `true`, `false` | Allow public destinations, only with HTTPS. |
 
+Indexed fan-out settings use the same row for each signal and destination index (0 through 3):
+
+| Variable | Property | Default | Allowed values | Meaning |
+| --- | --- | --- | --- | --- |
+| `COLLECTOR_LOGS_EXPORT_0_URL` | `logs.export[0].url` | none | HTTP or HTTPS URL | First logs destination. |
+| `COLLECTOR_LOGS_EXPORT_0_AUTHORIZATION_FILE` | `logs.export[0].authorization-file` | signal/shared value | File path | First logs destination authorization. |
+| `COLLECTOR_LOGS_EXPORT_0_TENANT` | `logs.export[0].tenant` | signal/shared value | Printable ASCII | First logs destination tenant. |
+| `COLLECTOR_LOGS_EXPORT_0_CA_FILE` | `logs.export[0].ca-file` | shared value | File path | First logs destination CA bundle. |
+| `COLLECTOR_LOGS_EXPORT_1_URL` | `logs.export[1].url` | none | HTTP or HTTPS URL | Second logs destination. |
+| `COLLECTOR_LOGS_EXPORT_1_AUTHORIZATION_FILE` | `logs.export[1].authorization-file` | signal/shared value | File path | Second logs destination authorization. |
+| `COLLECTOR_LOGS_EXPORT_1_TENANT` | `logs.export[1].tenant` | signal/shared value | Printable ASCII | Second logs destination tenant. |
+| `COLLECTOR_LOGS_EXPORT_1_CA_FILE` | `logs.export[1].ca-file` | shared value | File path | Second logs destination CA bundle. |
+| `COLLECTOR_LOGS_EXPORT_2_URL` | `logs.export[2].url` | none | HTTP or HTTPS URL | Third logs destination. |
+| `COLLECTOR_LOGS_EXPORT_2_AUTHORIZATION_FILE` | `logs.export[2].authorization-file` | signal/shared value | File path | Third logs destination authorization. |
+| `COLLECTOR_LOGS_EXPORT_2_TENANT` | `logs.export[2].tenant` | signal/shared value | Printable ASCII | Third logs destination tenant. |
+| `COLLECTOR_LOGS_EXPORT_2_CA_FILE` | `logs.export[2].ca-file` | shared value | File path | Third logs destination CA bundle. |
+| `COLLECTOR_LOGS_EXPORT_3_URL` | `logs.export[3].url` | none | HTTP or HTTPS URL | Fourth logs destination. |
+| `COLLECTOR_LOGS_EXPORT_3_AUTHORIZATION_FILE` | `logs.export[3].authorization-file` | signal/shared value | File path | Fourth logs destination authorization. |
+| `COLLECTOR_LOGS_EXPORT_3_TENANT` | `logs.export[3].tenant` | signal/shared value | Printable ASCII | Fourth logs destination tenant. |
+| `COLLECTOR_LOGS_EXPORT_3_CA_FILE` | `logs.export[3].ca-file` | shared value | File path | Fourth logs destination CA bundle. |
+| `COLLECTOR_TRACES_EXPORT_0_URL` | `traces.export[0].url` | none | HTTP or HTTPS URL | First traces destination. |
+| `COLLECTOR_TRACES_EXPORT_0_AUTHORIZATION_FILE` | `traces.export[0].authorization-file` | signal/shared value | File path | First traces destination authorization. |
+| `COLLECTOR_TRACES_EXPORT_0_TENANT` | `traces.export[0].tenant` | signal/shared value | Printable ASCII | First traces destination tenant. |
+| `COLLECTOR_TRACES_EXPORT_0_CA_FILE` | `traces.export[0].ca-file` | shared value | File path | First traces destination CA bundle. |
+| `COLLECTOR_TRACES_EXPORT_1_URL` | `traces.export[1].url` | none | HTTP or HTTPS URL | Second traces destination. |
+| `COLLECTOR_TRACES_EXPORT_1_AUTHORIZATION_FILE` | `traces.export[1].authorization-file` | signal/shared value | File path | Second traces destination authorization. |
+| `COLLECTOR_TRACES_EXPORT_1_TENANT` | `traces.export[1].tenant` | signal/shared value | Printable ASCII | Second traces destination tenant. |
+| `COLLECTOR_TRACES_EXPORT_1_CA_FILE` | `traces.export[1].ca-file` | shared value | File path | Second traces destination CA bundle. |
+| `COLLECTOR_TRACES_EXPORT_2_URL` | `traces.export[2].url` | none | HTTP or HTTPS URL | Third traces destination. |
+| `COLLECTOR_TRACES_EXPORT_2_AUTHORIZATION_FILE` | `traces.export[2].authorization-file` | signal/shared value | File path | Third traces destination authorization. |
+| `COLLECTOR_TRACES_EXPORT_2_TENANT` | `traces.export[2].tenant` | signal/shared value | Printable ASCII | Third traces destination tenant. |
+| `COLLECTOR_TRACES_EXPORT_2_CA_FILE` | `traces.export[2].ca-file` | shared value | File path | Third traces destination CA bundle. |
+| `COLLECTOR_TRACES_EXPORT_3_URL` | `traces.export[3].url` | none | HTTP or HTTPS URL | Fourth traces destination. |
+| `COLLECTOR_TRACES_EXPORT_3_AUTHORIZATION_FILE` | `traces.export[3].authorization-file` | signal/shared value | File path | Fourth traces destination authorization. |
+| `COLLECTOR_TRACES_EXPORT_3_TENANT` | `traces.export[3].tenant` | signal/shared value | Printable ASCII | Fourth traces destination tenant. |
+| `COLLECTOR_TRACES_EXPORT_3_CA_FILE` | `traces.export[3].ca-file` | shared value | File path | Fourth traces destination CA bundle. |
+| `COLLECTOR_METRICS_EXPORT_0_URL` | `metrics.export[0].url` | none | HTTP or HTTPS URL | First metrics destination. |
+| `COLLECTOR_METRICS_EXPORT_0_AUTHORIZATION_FILE` | `metrics.export[0].authorization-file` | signal/shared value | File path | First metrics destination authorization. |
+| `COLLECTOR_METRICS_EXPORT_0_TENANT` | `metrics.export[0].tenant` | signal/shared value | Printable ASCII | First metrics destination tenant. |
+| `COLLECTOR_METRICS_EXPORT_0_CA_FILE` | `metrics.export[0].ca-file` | shared value | File path | First metrics destination CA bundle. |
+| `COLLECTOR_METRICS_EXPORT_1_URL` | `metrics.export[1].url` | none | HTTP or HTTPS URL | Second metrics destination. |
+| `COLLECTOR_METRICS_EXPORT_1_AUTHORIZATION_FILE` | `metrics.export[1].authorization-file` | signal/shared value | File path | Second metrics destination authorization. |
+| `COLLECTOR_METRICS_EXPORT_1_TENANT` | `metrics.export[1].tenant` | signal/shared value | Printable ASCII | Second metrics destination tenant. |
+| `COLLECTOR_METRICS_EXPORT_1_CA_FILE` | `metrics.export[1].ca-file` | shared value | File path | Second metrics destination CA bundle. |
+| `COLLECTOR_METRICS_EXPORT_2_URL` | `metrics.export[2].url` | none | HTTP or HTTPS URL | Third metrics destination. |
+| `COLLECTOR_METRICS_EXPORT_2_AUTHORIZATION_FILE` | `metrics.export[2].authorization-file` | signal/shared value | File path | Third metrics destination authorization. |
+| `COLLECTOR_METRICS_EXPORT_2_TENANT` | `metrics.export[2].tenant` | signal/shared value | Printable ASCII | Third metrics destination tenant. |
+| `COLLECTOR_METRICS_EXPORT_2_CA_FILE` | `metrics.export[2].ca-file` | shared value | File path | Third metrics destination CA bundle. |
+| `COLLECTOR_METRICS_EXPORT_3_URL` | `metrics.export[3].url` | none | HTTP or HTTPS URL | Fourth metrics destination. |
+| `COLLECTOR_METRICS_EXPORT_3_AUTHORIZATION_FILE` | `metrics.export[3].authorization-file` | signal/shared value | File path | Fourth metrics destination authorization. |
+| `COLLECTOR_METRICS_EXPORT_3_TENANT` | `metrics.export[3].tenant` | signal/shared value | Printable ASCII | Fourth metrics destination tenant. |
+| `COLLECTOR_METRICS_EXPORT_3_CA_FILE` | `metrics.export[3].ca-file` | shared value | File path | Fourth metrics destination CA bundle. |
+
 ### Central instance (REST)
 
 | Variable | Property | Default | Allowed values | Meaning |
@@ -212,6 +265,205 @@ COLLECTOR_EXPORT_TENANT=anonymous
 Needs namespace read permissions and no Secret. Plain HTTP is for private service addresses only.
 Mimir answers 401 without a tenant unless its multitenancy is off; use the tenant your Grafana
 data sources read.
+
+### Two Loki, Tempo and Mimir destinations
+
+```text
+COLLECTOR_LOGS_ENABLED=true
+COLLECTOR_LOGS_EXPORT_0_URL=http://loki-team.monitoring.svc:3100/otlp/v1/logs
+COLLECTOR_LOGS_EXPORT_1_URL=http://loki-central.monitoring.svc:3100/otlp/v1/logs
+COLLECTOR_TRACES_ENABLED=true
+COLLECTOR_TRACES_EXPORT_0_URL=http://tempo-team.monitoring.svc:4318/v1/traces
+COLLECTOR_TRACES_EXPORT_1_URL=http://tempo-central.monitoring.svc:4318/v1/traces
+COLLECTOR_METRICS_EXPORT_0_URL=http://mimir-team.monitoring.svc:8080/otlp/v1/metrics
+COLLECTOR_METRICS_EXPORT_1_URL=http://mimir-central.monitoring.svc:8080/otlp/v1/metrics
+COLLECTOR_LOGS_EXPORT_0_TENANT=team
+COLLECTOR_LOGS_EXPORT_1_TENANT=central
+COLLECTOR_TRACES_EXPORT_0_TENANT=team
+COLLECTOR_TRACES_EXPORT_1_TENANT=central
+COLLECTOR_METRICS_EXPORT_0_TENANT=team
+COLLECTOR_METRICS_EXPORT_1_TENANT=central
+```
+
+Each batch is sent to both destinations. Configure indexes contiguously from 0; each destination
+has its own 4 MiB queue and endpoint-labelled metrics.
+
+#### Per-destination sub-settings
+
+Every setting below is accepted as `COLLECTOR_<SIGNAL>_EXPORT_<N>_<NAME>`, with the same
+`COLLECTOR_<SIGNAL>_EXPORT_<NAME>` and `COLLECTOR_EXPORT_<NAME>` fallbacks. The single URL form
+uses the signal and shared values. The first matching value wins.
+
+| Name | Default | Allowed values/range | Meaning |
+| --- | --- | --- | --- |
+| `AUTHORIZATION_FILE` | none | file path, at most 64 KiB | Authorization header value. |
+| `TENANT` | none | printable ASCII, at most 256 characters | `X-Scope-OrgID`. |
+| `CA_FILE` | system roots | PEM file, at most 64 KiB | Additional server CA bundle. |
+| `CLIENT_CERTIFICATE_FILE` + `CLIENT_KEY_FILE` | none | PEM files, each at most 64 KiB; both or neither | Mutual TLS client identity. |
+| `HEADERS_FILE` | none | up to 16 `Name: value` lines, 8 KiB total | Additional safe request headers. |
+| `TIMEOUT` | `10s` | duration from `1s` to `60s` | Per-request timeout. |
+| `MAX_RETRIES` | `2` | integer `0` to `5` | Retries after the first attempt. |
+| `COMPRESSION` | `none` | `none` or `gzip` | Body encoding; gzip sets `Content-Encoding: gzip`. |
+| `QUEUE_MAX_SIZE` | `4MB` | `256KB` to `64MB` | Bounded bytes retained by this queue. |
+| `ALLOW_EXTERNAL` | `false` | `true` or `false` | Allow HTTPS public destinations. |
+
+The concrete shared, signal and indexed variable names are listed here so deployments can copy them directly:
+
+| `COLLECTOR_LOGS_EXPORT_CA_FILE` | `logs.export.ca-file` | shared value | File path | Logs CA bundle. |
+| `COLLECTOR_TRACES_EXPORT_CA_FILE` | `traces.export.ca-file` | shared value | File path | Traces CA bundle. |
+| `COLLECTOR_METRICS_EXPORT_CA_FILE` | `metrics.export.ca-file` | shared value | File path | Metrics CA bundle. |
+
+| Variable | Property | Default | Allowed values | Meaning |
+| --- | --- | --- | --- | --- |
+| `COLLECTOR_EXPORT_CLIENT_CERTIFICATE_FILE` | `export.client-certificate-file` | fallback/default | See per-destination table | Shared export default. |
+| `COLLECTOR_EXPORT_CLIENT_KEY_FILE` | `export.client-key-file` | fallback/default | See per-destination table | Shared export default. |
+| `COLLECTOR_EXPORT_HEADERS_FILE` | `export.headers-file` | fallback/default | See per-destination table | Shared export default. |
+| `COLLECTOR_EXPORT_TIMEOUT` | `export.timeout` | fallback/default | See per-destination table | Shared export default. |
+| `COLLECTOR_EXPORT_MAX_RETRIES` | `export.max-retries` | fallback/default | See per-destination table | Shared export default. |
+| `COLLECTOR_EXPORT_COMPRESSION` | `export.compression` | fallback/default | See per-destination table | Shared export default. |
+| `COLLECTOR_EXPORT_QUEUE_MAX_SIZE` | `export.queue-max-size` | fallback/default | See per-destination table | Shared export default. |
+| `COLLECTOR_EXPORT_ALLOW_EXTERNAL` | `export.allow-external` | fallback/default | See per-destination table | Shared export default. |
+| `COLLECTOR_LOGS_EXPORT_CLIENT_CERTIFICATE_FILE` | `logs.export.client-certificate-file` | fallback/default | See per-destination table | Signal export default. |
+| `COLLECTOR_LOGS_EXPORT_CLIENT_KEY_FILE` | `logs.export.client-key-file` | fallback/default | See per-destination table | Signal export default. |
+| `COLLECTOR_LOGS_EXPORT_HEADERS_FILE` | `logs.export.headers-file` | fallback/default | See per-destination table | Signal export default. |
+| `COLLECTOR_LOGS_EXPORT_TIMEOUT` | `logs.export.timeout` | fallback/default | See per-destination table | Signal export default. |
+| `COLLECTOR_LOGS_EXPORT_MAX_RETRIES` | `logs.export.max-retries` | fallback/default | See per-destination table | Signal export default. |
+| `COLLECTOR_LOGS_EXPORT_COMPRESSION` | `logs.export.compression` | fallback/default | See per-destination table | Signal export default. |
+| `COLLECTOR_LOGS_EXPORT_QUEUE_MAX_SIZE` | `logs.export.queue-max-size` | fallback/default | See per-destination table | Signal export default. |
+| `COLLECTOR_LOGS_EXPORT_ALLOW_EXTERNAL` | `logs.export.allow-external` | fallback/default | See per-destination table | Signal export default. |
+| `COLLECTOR_LOGS_EXPORT_0_CLIENT_CERTIFICATE_FILE` | `logs.export[0].client-certificate-file` | fallback/default | See per-destination table | Destination 0 client-certificate-file. |
+| `COLLECTOR_LOGS_EXPORT_0_CLIENT_KEY_FILE` | `logs.export[0].client-key-file` | fallback/default | See per-destination table | Destination 0 client-key-file. |
+| `COLLECTOR_LOGS_EXPORT_0_HEADERS_FILE` | `logs.export[0].headers-file` | fallback/default | See per-destination table | Destination 0 headers-file. |
+| `COLLECTOR_LOGS_EXPORT_0_TIMEOUT` | `logs.export[0].timeout` | fallback/default | See per-destination table | Destination 0 timeout. |
+| `COLLECTOR_LOGS_EXPORT_0_MAX_RETRIES` | `logs.export[0].max-retries` | fallback/default | See per-destination table | Destination 0 max-retries. |
+| `COLLECTOR_LOGS_EXPORT_0_COMPRESSION` | `logs.export[0].compression` | fallback/default | See per-destination table | Destination 0 compression. |
+| `COLLECTOR_LOGS_EXPORT_0_QUEUE_MAX_SIZE` | `logs.export[0].queue-max-size` | fallback/default | See per-destination table | Destination 0 queue-max-size. |
+| `COLLECTOR_LOGS_EXPORT_0_ALLOW_EXTERNAL` | `logs.export[0].allow-external` | fallback/default | See per-destination table | Destination 0 allow-external. |
+| `COLLECTOR_LOGS_EXPORT_1_CLIENT_CERTIFICATE_FILE` | `logs.export[1].client-certificate-file` | fallback/default | See per-destination table | Destination 1 client-certificate-file. |
+| `COLLECTOR_LOGS_EXPORT_1_CLIENT_KEY_FILE` | `logs.export[1].client-key-file` | fallback/default | See per-destination table | Destination 1 client-key-file. |
+| `COLLECTOR_LOGS_EXPORT_1_HEADERS_FILE` | `logs.export[1].headers-file` | fallback/default | See per-destination table | Destination 1 headers-file. |
+| `COLLECTOR_LOGS_EXPORT_1_TIMEOUT` | `logs.export[1].timeout` | fallback/default | See per-destination table | Destination 1 timeout. |
+| `COLLECTOR_LOGS_EXPORT_1_MAX_RETRIES` | `logs.export[1].max-retries` | fallback/default | See per-destination table | Destination 1 max-retries. |
+| `COLLECTOR_LOGS_EXPORT_1_COMPRESSION` | `logs.export[1].compression` | fallback/default | See per-destination table | Destination 1 compression. |
+| `COLLECTOR_LOGS_EXPORT_1_QUEUE_MAX_SIZE` | `logs.export[1].queue-max-size` | fallback/default | See per-destination table | Destination 1 queue-max-size. |
+| `COLLECTOR_LOGS_EXPORT_1_ALLOW_EXTERNAL` | `logs.export[1].allow-external` | fallback/default | See per-destination table | Destination 1 allow-external. |
+| `COLLECTOR_LOGS_EXPORT_2_CLIENT_CERTIFICATE_FILE` | `logs.export[2].client-certificate-file` | fallback/default | See per-destination table | Destination 2 client-certificate-file. |
+| `COLLECTOR_LOGS_EXPORT_2_CLIENT_KEY_FILE` | `logs.export[2].client-key-file` | fallback/default | See per-destination table | Destination 2 client-key-file. |
+| `COLLECTOR_LOGS_EXPORT_2_HEADERS_FILE` | `logs.export[2].headers-file` | fallback/default | See per-destination table | Destination 2 headers-file. |
+| `COLLECTOR_LOGS_EXPORT_2_TIMEOUT` | `logs.export[2].timeout` | fallback/default | See per-destination table | Destination 2 timeout. |
+| `COLLECTOR_LOGS_EXPORT_2_MAX_RETRIES` | `logs.export[2].max-retries` | fallback/default | See per-destination table | Destination 2 max-retries. |
+| `COLLECTOR_LOGS_EXPORT_2_COMPRESSION` | `logs.export[2].compression` | fallback/default | See per-destination table | Destination 2 compression. |
+| `COLLECTOR_LOGS_EXPORT_2_QUEUE_MAX_SIZE` | `logs.export[2].queue-max-size` | fallback/default | See per-destination table | Destination 2 queue-max-size. |
+| `COLLECTOR_LOGS_EXPORT_2_ALLOW_EXTERNAL` | `logs.export[2].allow-external` | fallback/default | See per-destination table | Destination 2 allow-external. |
+| `COLLECTOR_LOGS_EXPORT_3_CLIENT_CERTIFICATE_FILE` | `logs.export[3].client-certificate-file` | fallback/default | See per-destination table | Destination 3 client-certificate-file. |
+| `COLLECTOR_LOGS_EXPORT_3_CLIENT_KEY_FILE` | `logs.export[3].client-key-file` | fallback/default | See per-destination table | Destination 3 client-key-file. |
+| `COLLECTOR_LOGS_EXPORT_3_HEADERS_FILE` | `logs.export[3].headers-file` | fallback/default | See per-destination table | Destination 3 headers-file. |
+| `COLLECTOR_LOGS_EXPORT_3_TIMEOUT` | `logs.export[3].timeout` | fallback/default | See per-destination table | Destination 3 timeout. |
+| `COLLECTOR_LOGS_EXPORT_3_MAX_RETRIES` | `logs.export[3].max-retries` | fallback/default | See per-destination table | Destination 3 max-retries. |
+| `COLLECTOR_LOGS_EXPORT_3_COMPRESSION` | `logs.export[3].compression` | fallback/default | See per-destination table | Destination 3 compression. |
+| `COLLECTOR_LOGS_EXPORT_3_QUEUE_MAX_SIZE` | `logs.export[3].queue-max-size` | fallback/default | See per-destination table | Destination 3 queue-max-size. |
+| `COLLECTOR_LOGS_EXPORT_3_ALLOW_EXTERNAL` | `logs.export[3].allow-external` | fallback/default | See per-destination table | Destination 3 allow-external. |
+| `COLLECTOR_TRACES_EXPORT_CLIENT_CERTIFICATE_FILE` | `traces.export.client-certificate-file` | fallback/default | See per-destination table | Signal export default. |
+| `COLLECTOR_TRACES_EXPORT_CLIENT_KEY_FILE` | `traces.export.client-key-file` | fallback/default | See per-destination table | Signal export default. |
+| `COLLECTOR_TRACES_EXPORT_HEADERS_FILE` | `traces.export.headers-file` | fallback/default | See per-destination table | Signal export default. |
+| `COLLECTOR_TRACES_EXPORT_TIMEOUT` | `traces.export.timeout` | fallback/default | See per-destination table | Signal export default. |
+| `COLLECTOR_TRACES_EXPORT_MAX_RETRIES` | `traces.export.max-retries` | fallback/default | See per-destination table | Signal export default. |
+| `COLLECTOR_TRACES_EXPORT_COMPRESSION` | `traces.export.compression` | fallback/default | See per-destination table | Signal export default. |
+| `COLLECTOR_TRACES_EXPORT_QUEUE_MAX_SIZE` | `traces.export.queue-max-size` | fallback/default | See per-destination table | Signal export default. |
+| `COLLECTOR_TRACES_EXPORT_ALLOW_EXTERNAL` | `traces.export.allow-external` | fallback/default | See per-destination table | Signal export default. |
+| `COLLECTOR_TRACES_EXPORT_0_CLIENT_CERTIFICATE_FILE` | `traces.export[0].client-certificate-file` | fallback/default | See per-destination table | Destination 0 client-certificate-file. |
+| `COLLECTOR_TRACES_EXPORT_0_CLIENT_KEY_FILE` | `traces.export[0].client-key-file` | fallback/default | See per-destination table | Destination 0 client-key-file. |
+| `COLLECTOR_TRACES_EXPORT_0_HEADERS_FILE` | `traces.export[0].headers-file` | fallback/default | See per-destination table | Destination 0 headers-file. |
+| `COLLECTOR_TRACES_EXPORT_0_TIMEOUT` | `traces.export[0].timeout` | fallback/default | See per-destination table | Destination 0 timeout. |
+| `COLLECTOR_TRACES_EXPORT_0_MAX_RETRIES` | `traces.export[0].max-retries` | fallback/default | See per-destination table | Destination 0 max-retries. |
+| `COLLECTOR_TRACES_EXPORT_0_COMPRESSION` | `traces.export[0].compression` | fallback/default | See per-destination table | Destination 0 compression. |
+| `COLLECTOR_TRACES_EXPORT_0_QUEUE_MAX_SIZE` | `traces.export[0].queue-max-size` | fallback/default | See per-destination table | Destination 0 queue-max-size. |
+| `COLLECTOR_TRACES_EXPORT_0_ALLOW_EXTERNAL` | `traces.export[0].allow-external` | fallback/default | See per-destination table | Destination 0 allow-external. |
+| `COLLECTOR_TRACES_EXPORT_1_CLIENT_CERTIFICATE_FILE` | `traces.export[1].client-certificate-file` | fallback/default | See per-destination table | Destination 1 client-certificate-file. |
+| `COLLECTOR_TRACES_EXPORT_1_CLIENT_KEY_FILE` | `traces.export[1].client-key-file` | fallback/default | See per-destination table | Destination 1 client-key-file. |
+| `COLLECTOR_TRACES_EXPORT_1_HEADERS_FILE` | `traces.export[1].headers-file` | fallback/default | See per-destination table | Destination 1 headers-file. |
+| `COLLECTOR_TRACES_EXPORT_1_TIMEOUT` | `traces.export[1].timeout` | fallback/default | See per-destination table | Destination 1 timeout. |
+| `COLLECTOR_TRACES_EXPORT_1_MAX_RETRIES` | `traces.export[1].max-retries` | fallback/default | See per-destination table | Destination 1 max-retries. |
+| `COLLECTOR_TRACES_EXPORT_1_COMPRESSION` | `traces.export[1].compression` | fallback/default | See per-destination table | Destination 1 compression. |
+| `COLLECTOR_TRACES_EXPORT_1_QUEUE_MAX_SIZE` | `traces.export[1].queue-max-size` | fallback/default | See per-destination table | Destination 1 queue-max-size. |
+| `COLLECTOR_TRACES_EXPORT_1_ALLOW_EXTERNAL` | `traces.export[1].allow-external` | fallback/default | See per-destination table | Destination 1 allow-external. |
+| `COLLECTOR_TRACES_EXPORT_2_CLIENT_CERTIFICATE_FILE` | `traces.export[2].client-certificate-file` | fallback/default | See per-destination table | Destination 2 client-certificate-file. |
+| `COLLECTOR_TRACES_EXPORT_2_CLIENT_KEY_FILE` | `traces.export[2].client-key-file` | fallback/default | See per-destination table | Destination 2 client-key-file. |
+| `COLLECTOR_TRACES_EXPORT_2_HEADERS_FILE` | `traces.export[2].headers-file` | fallback/default | See per-destination table | Destination 2 headers-file. |
+| `COLLECTOR_TRACES_EXPORT_2_TIMEOUT` | `traces.export[2].timeout` | fallback/default | See per-destination table | Destination 2 timeout. |
+| `COLLECTOR_TRACES_EXPORT_2_MAX_RETRIES` | `traces.export[2].max-retries` | fallback/default | See per-destination table | Destination 2 max-retries. |
+| `COLLECTOR_TRACES_EXPORT_2_COMPRESSION` | `traces.export[2].compression` | fallback/default | See per-destination table | Destination 2 compression. |
+| `COLLECTOR_TRACES_EXPORT_2_QUEUE_MAX_SIZE` | `traces.export[2].queue-max-size` | fallback/default | See per-destination table | Destination 2 queue-max-size. |
+| `COLLECTOR_TRACES_EXPORT_2_ALLOW_EXTERNAL` | `traces.export[2].allow-external` | fallback/default | See per-destination table | Destination 2 allow-external. |
+| `COLLECTOR_TRACES_EXPORT_3_CLIENT_CERTIFICATE_FILE` | `traces.export[3].client-certificate-file` | fallback/default | See per-destination table | Destination 3 client-certificate-file. |
+| `COLLECTOR_TRACES_EXPORT_3_CLIENT_KEY_FILE` | `traces.export[3].client-key-file` | fallback/default | See per-destination table | Destination 3 client-key-file. |
+| `COLLECTOR_TRACES_EXPORT_3_HEADERS_FILE` | `traces.export[3].headers-file` | fallback/default | See per-destination table | Destination 3 headers-file. |
+| `COLLECTOR_TRACES_EXPORT_3_TIMEOUT` | `traces.export[3].timeout` | fallback/default | See per-destination table | Destination 3 timeout. |
+| `COLLECTOR_TRACES_EXPORT_3_MAX_RETRIES` | `traces.export[3].max-retries` | fallback/default | See per-destination table | Destination 3 max-retries. |
+| `COLLECTOR_TRACES_EXPORT_3_COMPRESSION` | `traces.export[3].compression` | fallback/default | See per-destination table | Destination 3 compression. |
+| `COLLECTOR_TRACES_EXPORT_3_QUEUE_MAX_SIZE` | `traces.export[3].queue-max-size` | fallback/default | See per-destination table | Destination 3 queue-max-size. |
+| `COLLECTOR_TRACES_EXPORT_3_ALLOW_EXTERNAL` | `traces.export[3].allow-external` | fallback/default | See per-destination table | Destination 3 allow-external. |
+| `COLLECTOR_METRICS_EXPORT_CLIENT_CERTIFICATE_FILE` | `metrics.export.client-certificate-file` | fallback/default | See per-destination table | Signal export default. |
+| `COLLECTOR_METRICS_EXPORT_CLIENT_KEY_FILE` | `metrics.export.client-key-file` | fallback/default | See per-destination table | Signal export default. |
+| `COLLECTOR_METRICS_EXPORT_HEADERS_FILE` | `metrics.export.headers-file` | fallback/default | See per-destination table | Signal export default. |
+| `COLLECTOR_METRICS_EXPORT_TIMEOUT` | `metrics.export.timeout` | fallback/default | See per-destination table | Signal export default. |
+| `COLLECTOR_METRICS_EXPORT_MAX_RETRIES` | `metrics.export.max-retries` | fallback/default | See per-destination table | Signal export default. |
+| `COLLECTOR_METRICS_EXPORT_COMPRESSION` | `metrics.export.compression` | fallback/default | See per-destination table | Signal export default. |
+| `COLLECTOR_METRICS_EXPORT_QUEUE_MAX_SIZE` | `metrics.export.queue-max-size` | fallback/default | See per-destination table | Signal export default. |
+| `COLLECTOR_METRICS_EXPORT_ALLOW_EXTERNAL` | `metrics.export.allow-external` | fallback/default | See per-destination table | Signal export default. |
+| `COLLECTOR_METRICS_EXPORT_0_CLIENT_CERTIFICATE_FILE` | `metrics.export[0].client-certificate-file` | fallback/default | See per-destination table | Destination 0 client-certificate-file. |
+| `COLLECTOR_METRICS_EXPORT_0_CLIENT_KEY_FILE` | `metrics.export[0].client-key-file` | fallback/default | See per-destination table | Destination 0 client-key-file. |
+| `COLLECTOR_METRICS_EXPORT_0_HEADERS_FILE` | `metrics.export[0].headers-file` | fallback/default | See per-destination table | Destination 0 headers-file. |
+| `COLLECTOR_METRICS_EXPORT_0_TIMEOUT` | `metrics.export[0].timeout` | fallback/default | See per-destination table | Destination 0 timeout. |
+| `COLLECTOR_METRICS_EXPORT_0_MAX_RETRIES` | `metrics.export[0].max-retries` | fallback/default | See per-destination table | Destination 0 max-retries. |
+| `COLLECTOR_METRICS_EXPORT_0_COMPRESSION` | `metrics.export[0].compression` | fallback/default | See per-destination table | Destination 0 compression. |
+| `COLLECTOR_METRICS_EXPORT_0_QUEUE_MAX_SIZE` | `metrics.export[0].queue-max-size` | fallback/default | See per-destination table | Destination 0 queue-max-size. |
+| `COLLECTOR_METRICS_EXPORT_0_ALLOW_EXTERNAL` | `metrics.export[0].allow-external` | fallback/default | See per-destination table | Destination 0 allow-external. |
+| `COLLECTOR_METRICS_EXPORT_1_CLIENT_CERTIFICATE_FILE` | `metrics.export[1].client-certificate-file` | fallback/default | See per-destination table | Destination 1 client-certificate-file. |
+| `COLLECTOR_METRICS_EXPORT_1_CLIENT_KEY_FILE` | `metrics.export[1].client-key-file` | fallback/default | See per-destination table | Destination 1 client-key-file. |
+| `COLLECTOR_METRICS_EXPORT_1_HEADERS_FILE` | `metrics.export[1].headers-file` | fallback/default | See per-destination table | Destination 1 headers-file. |
+| `COLLECTOR_METRICS_EXPORT_1_TIMEOUT` | `metrics.export[1].timeout` | fallback/default | See per-destination table | Destination 1 timeout. |
+| `COLLECTOR_METRICS_EXPORT_1_MAX_RETRIES` | `metrics.export[1].max-retries` | fallback/default | See per-destination table | Destination 1 max-retries. |
+| `COLLECTOR_METRICS_EXPORT_1_COMPRESSION` | `metrics.export[1].compression` | fallback/default | See per-destination table | Destination 1 compression. |
+| `COLLECTOR_METRICS_EXPORT_1_QUEUE_MAX_SIZE` | `metrics.export[1].queue-max-size` | fallback/default | See per-destination table | Destination 1 queue-max-size. |
+| `COLLECTOR_METRICS_EXPORT_1_ALLOW_EXTERNAL` | `metrics.export[1].allow-external` | fallback/default | See per-destination table | Destination 1 allow-external. |
+| `COLLECTOR_METRICS_EXPORT_2_CLIENT_CERTIFICATE_FILE` | `metrics.export[2].client-certificate-file` | fallback/default | See per-destination table | Destination 2 client-certificate-file. |
+| `COLLECTOR_METRICS_EXPORT_2_CLIENT_KEY_FILE` | `metrics.export[2].client-key-file` | fallback/default | See per-destination table | Destination 2 client-key-file. |
+| `COLLECTOR_METRICS_EXPORT_2_HEADERS_FILE` | `metrics.export[2].headers-file` | fallback/default | See per-destination table | Destination 2 headers-file. |
+| `COLLECTOR_METRICS_EXPORT_2_TIMEOUT` | `metrics.export[2].timeout` | fallback/default | See per-destination table | Destination 2 timeout. |
+| `COLLECTOR_METRICS_EXPORT_2_MAX_RETRIES` | `metrics.export[2].max-retries` | fallback/default | See per-destination table | Destination 2 max-retries. |
+| `COLLECTOR_METRICS_EXPORT_2_COMPRESSION` | `metrics.export[2].compression` | fallback/default | See per-destination table | Destination 2 compression. |
+| `COLLECTOR_METRICS_EXPORT_2_QUEUE_MAX_SIZE` | `metrics.export[2].queue-max-size` | fallback/default | See per-destination table | Destination 2 queue-max-size. |
+| `COLLECTOR_METRICS_EXPORT_2_ALLOW_EXTERNAL` | `metrics.export[2].allow-external` | fallback/default | See per-destination table | Destination 2 allow-external. |
+| `COLLECTOR_METRICS_EXPORT_3_CLIENT_CERTIFICATE_FILE` | `metrics.export[3].client-certificate-file` | fallback/default | See per-destination table | Destination 3 client-certificate-file. |
+| `COLLECTOR_METRICS_EXPORT_3_CLIENT_KEY_FILE` | `metrics.export[3].client-key-file` | fallback/default | See per-destination table | Destination 3 client-key-file. |
+| `COLLECTOR_METRICS_EXPORT_3_HEADERS_FILE` | `metrics.export[3].headers-file` | fallback/default | See per-destination table | Destination 3 headers-file. |
+| `COLLECTOR_METRICS_EXPORT_3_TIMEOUT` | `metrics.export[3].timeout` | fallback/default | See per-destination table | Destination 3 timeout. |
+| `COLLECTOR_METRICS_EXPORT_3_MAX_RETRIES` | `metrics.export[3].max-retries` | fallback/default | See per-destination table | Destination 3 max-retries. |
+| `COLLECTOR_METRICS_EXPORT_3_COMPRESSION` | `metrics.export[3].compression` | fallback/default | See per-destination table | Destination 3 compression. |
+| `COLLECTOR_METRICS_EXPORT_3_QUEUE_MAX_SIZE` | `metrics.export[3].queue-max-size` | fallback/default | See per-destination table | Destination 3 queue-max-size. |
+| `COLLECTOR_METRICS_EXPORT_3_ALLOW_EXTERNAL` | `metrics.export[3].allow-external` | fallback/default | See per-destination table | Destination 3 allow-external. |
+
+For example, the second Loki uses mutual TLS and a headers file while the other destinations use
+their own settings:
+
+```text
+COLLECTOR_LOGS_ENABLED=true
+COLLECTOR_LOGS_EXPORT_0_URL=http://loki-team.monitoring.svc:3100/otlp/v1/logs
+COLLECTOR_LOGS_EXPORT_1_URL=https://loki-central.example/otlp/v1/logs
+COLLECTOR_LOGS_EXPORT_1_CLIENT_CERTIFICATE_FILE=/var/run/secrets/grafana/client.crt
+COLLECTOR_LOGS_EXPORT_1_CLIENT_KEY_FILE=/var/run/secrets/grafana/client.key
+COLLECTOR_LOGS_EXPORT_1_HEADERS_FILE=/var/run/secrets/grafana/headers.txt
+COLLECTOR_LOGS_EXPORT_1_ALLOW_EXTERNAL=true
+COLLECTOR_TRACES_ENABLED=true
+COLLECTOR_TRACES_EXPORT_0_URL=http://tempo-team.monitoring.svc:4318/v1/traces
+COLLECTOR_TRACES_EXPORT_1_URL=https://tempo-central.example/v1/traces
+COLLECTOR_METRICS_EXPORT_0_URL=http://mimir-team.monitoring.svc:8080/otlp/v1/metrics
+COLLECTOR_METRICS_EXPORT_1_URL=https://mimir-central.example/otlp/v1/metrics
+COLLECTOR_EXPORT_COMPRESSION=gzip
+COLLECTOR_METRICS_EXPORT_1_COMPRESSION=none
+COLLECTOR_EXPORT_ALLOW_EXTERNAL=true
+```
 
 ### Grafana with an Authorization file and a private CA
 

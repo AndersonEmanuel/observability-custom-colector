@@ -2,7 +2,12 @@ package export
 
 import (
 	"bytes"
+	"compress/gzip"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/binary"
+	"encoding/pem"
+	"io"
 	"log/slog"
 	"math"
 	"net/http"
@@ -21,6 +26,46 @@ import (
 	"andersonemanuel/log-sentinel-collector/internal/selfmetrics"
 	"andersonemanuel/log-sentinel-collector/internal/telemetry"
 )
+
+func newTestExporter(settings config.Export, logger *slog.Logger) (*Exporter, error) {
+	legacyURLs := [3]string{settings.LogsURL, settings.TracesURL, settings.MetricsURL}
+	legacyAuthorizationPaths := [3]string{settings.LogsAuthorizationPath, settings.TracesAuthorizationPath, settings.MetricsAuthorizationPath}
+	legacyTenants := [3]string{settings.LogsTenant, settings.TracesTenant, settings.MetricsTenant}
+	for signalIndex, legacyURL := range legacyURLs {
+		if legacyURL != "" && len(settings.Destinations[signalIndex]) == 0 {
+			authorizationPath, tenant := legacyAuthorizationPaths[signalIndex], legacyTenants[signalIndex]
+			if authorizationPath == "" {
+				authorizationPath = settings.AuthPath
+			}
+			if tenant == "" {
+				tenant = settings.Tenant
+			}
+			settings.Destinations[signalIndex] = []config.Destination{{
+				URL:               legacyURL,
+				AuthorizationPath: authorizationPath,
+				Tenant:            tenant,
+				CAPath:            settings.CAPath,
+				AllowExternal:     settings.AllowExternal,
+				Timeout:           10 * time.Second,
+				MaxRetries:        2,
+				Compression:       "none",
+				QueueMaxSize:      4 << 20,
+			}}
+		}
+	}
+	return New(settings, logger)
+}
+
+func TestSecurityUnreadableAuthorizationNamesSetting(t *testing.T) {
+	_, err := New(config.Export{Destinations: [3][]config.Destination{{{
+		URL:                  "http://127.0.0.1:1",
+		AuthorizationPath:    filepath.Join(t.TempDir(), "secret"),
+		AuthorizationSetting: "COLLECTOR_LOGS_EXPORT_AUTHORIZATION_FILE",
+	}}}}, slog.Default())
+	if err == nil || !strings.Contains(err.Error(), "COLLECTOR_LOGS_EXPORT_AUTHORIZATION_FILE") || strings.Contains(err.Error(), "secret") {
+		t.Fatalf("authorization error=%v", err)
+	}
+}
 
 // readWire is deliberately independent from the encoder helpers above.
 type wireField struct {
@@ -354,7 +399,7 @@ func TestSecurityOfferDoesNotUseCentralToken(t *testing.T) {
 		writer.WriteHeader(http.StatusAccepted)
 	}))
 	defer server.Close()
-	exporter, err := New(config.Export{LogsURL: server.URL, AuthPath: path}, slog.Default())
+	exporter, err := newTestExporter(config.Export{LogsURL: server.URL, AuthPath: path}, slog.Default())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -385,7 +430,7 @@ func TestSecurityOfferReturnsWhenDestinationHangs(t *testing.T) {
 	}))
 	defer server.Close()
 	defer close(release) // before Close, which waits for the handler
-	exporter, err := New(config.Export{LogsURL: server.URL, AuthPath: path}, slog.Default())
+	exporter, err := newTestExporter(config.Export{LogsURL: server.URL, AuthPath: path}, slog.Default())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -399,7 +444,7 @@ func TestSecurityOfferReturnsWhenDestinationHangs(t *testing.T) {
 		t.Fatal("Offer blocked")
 	}
 	exporter.mu.Lock()
-	total, dropped := exporter.totalBytes(), exporter.queues[0].dropped
+	total, dropped := exporter.endpoints[0][0].queue.bytes, exporter.endpoints[0][0].queue.dropped
 	exporter.mu.Unlock()
 	if total > maxQueueBytes || dropped == 0 {
 		t.Fatalf("queued %d bytes, dropped %d", total, dropped)
@@ -458,7 +503,7 @@ func TestSecurityRedirectAndProxyAreDisabled(t *testing.T) {
 		writer.WriteHeader(http.StatusFound)
 	}))
 	defer server.Close()
-	exporter, err := New(config.Export{LogsURL: server.URL, AuthPath: ""}, slog.Default())
+	exporter, err := newTestExporter(config.Export{LogsURL: server.URL, AuthPath: ""}, slog.Default())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -490,7 +535,7 @@ func TestExportRetriesAndEncodesMetrics(t *testing.T) {
 		writer.WriteHeader(http.StatusAccepted)
 	}))
 	defer server.Close()
-	exporter, err := New(config.Export{MetricsURL: server.URL, AuthPath: path}, slog.Default())
+	exporter, err := newTestExporter(config.Export{MetricsURL: server.URL, AuthPath: path}, slog.Default())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -519,7 +564,7 @@ func TestExportRetriesWithHTTPRetryAfter(t *testing.T) {
 		writer.WriteHeader(http.StatusAccepted)
 	}))
 	defer server.Close()
-	exporter, err := New(config.Export{LogsURL: server.URL}, slog.Default())
+	exporter, err := newTestExporter(config.Export{LogsURL: server.URL}, slog.Default())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -545,7 +590,7 @@ func TestExportClientBoundsAndRetryAfter(t *testing.T) {
 	if err := os.WriteFile(path, []byte("not a certificate"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := New(config.Export{LogsURL: "http://127.0.0.1:1", CAPath: path}, slog.Default()); err == nil || !strings.Contains(err.Error(), "COLLECTOR_EXPORT_CA_FILE") {
+	if _, err := newTestExporter(config.Export{LogsURL: "http://127.0.0.1:1", CAPath: path}, slog.Default()); err == nil || !strings.Contains(err.Error(), "COLLECTOR_EXPORT_CA_FILE") {
 		t.Fatalf("CA: %v", err)
 	}
 	if got := signalName(0) + signalName(1) + signalName(2); got != "logstracesmetrics" {
@@ -556,16 +601,16 @@ func TestExportClientBoundsAndRetryAfter(t *testing.T) {
 func TestExportTraceOfferAndDropAccounting(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) { writer.WriteHeader(http.StatusAccepted) }))
 	defer server.Close()
-	exporter, err := New(config.Export{TracesURL: server.URL}, slog.Default())
+	exporter, err := newTestExporter(config.Export{TracesURL: server.URL}, slog.Default())
 	if err != nil {
 		t.Fatal(err)
 	}
 	exporter.OfferTraces(otlp.TracesRequest{ResourceSpans: []otlp.ResourceSpans{{ScopeSpans: []otlp.ScopeSpans{{Spans: []otlp.Span{{TraceID: "00112233445566778899aabbccddeeff", SpanID: "0011223344556677"}}}}}}})
 	exporter.Close()
-	if len(exporter.queues[1].items) != 0 {
+	if len(exporter.endpoints[1][0].queue.items) != 0 {
 		t.Fatal("trace queue not drained")
 	}
-	exporter.dropAll(1, "test")
+	exporter.dropAll(1, 0, exporter.endpoints[1][0], "test")
 }
 
 func TestExportCredentialRotation(t *testing.T) {
@@ -579,7 +624,7 @@ func TestExportCredentialRotation(t *testing.T) {
 		writer.WriteHeader(http.StatusAccepted)
 	}))
 	defer server.Close()
-	exporter, err := New(config.Export{LogsURL: server.URL, AuthPath: path}, slog.Default())
+	exporter, err := newTestExporter(config.Export{LogsURL: server.URL, AuthPath: path}, slog.Default())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -641,7 +686,7 @@ func TestExportWithoutAuthenticationOmitsHeaders(t *testing.T) {
 		}))
 		defer server.Close()
 		settings.LogsURL, settings.TracesURL, settings.MetricsURL = server.URL+"/logs", server.URL+"/traces", server.URL+"/metrics"
-		exporter, err := New(settings, slog.Default())
+		exporter, err := newTestExporter(settings, slog.Default())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -676,7 +721,7 @@ func TestExportUsesPerSignalCredentials(t *testing.T) {
 		writer.WriteHeader(http.StatusAccepted)
 	}))
 	defer server.Close()
-	exporter, err := New(config.Export{
+	exporter, err := newTestExporter(config.Export{
 		LogsURL: server.URL + "/logs", TracesURL: server.URL + "/traces",
 		AuthPath: logsPath, Tenant: "shared", TracesAuthorizationPath: tracesPath, TracesTenant: "traces-tenant",
 	}, slog.Default())
@@ -700,6 +745,88 @@ func TestExportUsesPerSignalCredentials(t *testing.T) {
 	}
 }
 
+func TestExportFansOutToIndependentDestinations(t *testing.T) {
+	type received struct {
+		body   []byte
+		auth   string
+		tenant string
+	}
+	results := make(chan received, 2)
+	makeServer := func() *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+			body, err := io.ReadAll(request.Body)
+			if err != nil {
+				t.Error(err)
+			}
+			results <- received{body, request.Header.Get("Authorization"), request.Header.Get("X-Scope-OrgID")}
+			writer.WriteHeader(http.StatusAccepted)
+		}))
+	}
+	first, second := makeServer(), makeServer()
+	defer first.Close()
+	defer second.Close()
+	exporter, err := newTestExporter(config.Export{Destinations: [3][]config.Destination{{
+		{URL: first.URL, Tenant: "team"},
+		{URL: second.URL, Tenant: "central"},
+	}}}, slog.Default())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer exporter.Close()
+	exporter.OfferLogs(otlp.LogsRequest{ResourceLogs: []otlp.ResourceLogs{{ScopeLogs: []otlp.ScopeLogs{{LogRecords: []otlp.LogRecord{{Body: otlp.Value{StringValue: "same"}}}}}}}})
+	var values [2]received
+	for index := range values {
+		select {
+		case values[index] = <-results:
+		case <-time.After(time.Second):
+			t.Fatal("destination did not receive the batch")
+		}
+	}
+	if !bytes.Equal(values[0].body, values[1].body) || values[0].tenant == values[1].tenant || values[0].auth != "" || values[1].auth != "" {
+		t.Fatalf("fan-out results=%+v", values)
+	}
+}
+
+func TestExportQueueFullUpdatesEndpointMetrics(t *testing.T) {
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		<-release
+		writer.WriteHeader(http.StatusAccepted)
+	}))
+	defer server.Close()
+	exporter, err := newTestExporter(config.Export{LogsURL: server.URL}, slog.Default())
+	if err != nil {
+		t.Fatal(err)
+	}
+	registry := selfmetrics.New("test")
+	exporter.SetSelfMetrics(registry)
+	value := otlp.LogsRequest{ResourceLogs: []otlp.ResourceLogs{{ScopeLogs: []otlp.ScopeLogs{{LogRecords: []otlp.LogRecord{{Body: otlp.Value{StringValue: strings.Repeat("x", 8<<10)}}}}}}}}
+	for range 600 {
+		exporter.OfferLogs(value)
+	}
+	found := false
+	for _, sample := range registry.Samples() {
+		if sample.Name == "items_dropped_total" && sample.Value > 0 && hasLabels(sample.Labels, map[string]string{"signal": "logs", "destination": "export", "endpoint": "0", "reason": "queue_full"}) {
+			found = true
+		}
+	}
+	close(release)
+	exporter.Close()
+	if !found {
+		t.Fatal("queue-full drop metric was not recorded")
+	}
+}
+
+func hasLabels(labels []selfmetrics.Label, expected map[string]string) bool {
+	for _, label := range labels {
+		if expected[label.Name] != label.Value {
+			return false
+		}
+		delete(expected, label.Name)
+	}
+	return len(expected) == 0
+}
+
 func TestExport401IsNotRetriedAndLogsStatus(t *testing.T) {
 	var requests atomic.Int32
 	seen := make(chan struct{}, 1)
@@ -710,7 +837,7 @@ func TestExport401IsNotRetriedAndLogsStatus(t *testing.T) {
 	}))
 	defer server.Close()
 	var logs bytes.Buffer
-	exporter, err := New(config.Export{LogsURL: server.URL}, slog.New(slog.NewTextHandler(&logs, nil)))
+	exporter, err := newTestExporter(config.Export{LogsURL: server.URL}, slog.New(slog.NewTextHandler(&logs, nil)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -721,8 +848,131 @@ func TestExport401IsNotRetriedAndLogsStatus(t *testing.T) {
 		t.Fatal("request was not sent")
 	}
 	exporter.Close()
-	exporter.report(0)
+	exporter.report(0, 0, exporter.endpoints[0][0])
 	if requests.Load() != 1 || !strings.Contains(logs.String(), "status 401") {
 		t.Fatalf("requests=%d logs=%q", requests.Load(), logs.String())
 	}
+}
+
+func TestExportGzipAndPlainDestinationsReceiveExpectedBodies(t *testing.T) {
+	type received struct {
+		encoding string
+		body     []byte
+	}
+	results := make(chan received, 2)
+	makeServer := func() *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+			body, err := io.ReadAll(request.Body)
+			if err != nil {
+				t.Error(err)
+			}
+			results <- received{request.Header.Get("Content-Encoding"), body}
+			writer.WriteHeader(http.StatusAccepted)
+		}))
+	}
+	compressed, plain := makeServer(), makeServer()
+	defer compressed.Close()
+	defer plain.Close()
+	exporter, err := newTestExporter(config.Export{Destinations: [3][]config.Destination{{
+		{URL: compressed.URL, Compression: "gzip", Timeout: time.Second, MaxRetries: 0, QueueMaxSize: 256 << 10},
+		{URL: plain.URL, Compression: "none", Timeout: time.Second, MaxRetries: 0, QueueMaxSize: 256 << 10},
+	}}}, slog.Default())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer exporter.Close()
+	exporter.OfferLogs(otlp.LogsRequest{ResourceLogs: []otlp.ResourceLogs{{ScopeLogs: []otlp.ScopeLogs{{LogRecords: []otlp.LogRecord{{Body: otlp.Value{StringValue: "same body"}}}}}}}})
+	var values [2]received
+	for index := range values {
+		select {
+		case values[index] = <-results:
+		case <-time.After(time.Second):
+			t.Fatal("destination did not receive body")
+		}
+	}
+	compressedValue, plainValue := values[0], values[1]
+	if compressedValue.encoding == "" {
+		compressedValue, plainValue = plainValue, compressedValue
+	}
+	var decoded bytes.Buffer
+	reader, err := gzip.NewReader(bytes.NewReader(compressedValue.body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.Copy(&decoded, reader)
+	_ = reader.Close()
+	if compressedValue.encoding != "gzip" || plainValue.encoding != "" || decoded.Len() == 0 || bytes.Equal(compressedValue.body, plainValue.body) {
+		t.Fatalf("received=%+v decoded=%d", values, decoded.Len())
+	}
+}
+
+func TestSecurityHeadersFileRejectsInjectionForbiddenAndOversized(t *testing.T) {
+	for _, content := range []string{"X-Test: good\r\nInjected: bad", "Authorization: secret", strings.Repeat("x", 8<<10) + "x"} {
+		path := filepath.Join(t.TempDir(), "headers")
+		if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+		_, err := newTestExporter(config.Export{Destinations: [3][]config.Destination{{{URL: "http://127.0.0.1:1", HeadersPath: path, Timeout: time.Second, MaxRetries: 0, QueueMaxSize: 256 << 10}}}}, slog.Default())
+		if err == nil || !strings.Contains(err.Error(), "HEADERS_FILE") {
+			t.Fatalf("content %q rejected with error %v", content, err)
+		}
+	}
+}
+
+func TestSecurityHeadersFileRejectsForbiddenHeaderNames(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "headers")
+	if err := os.WriteFile(path, []byte("Content-Length: 4\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := newTestExporter(config.Export{Destinations: [3][]config.Destination{{{URL: "http://127.0.0.1:1", HeadersPath: path}}}}, slog.Default())
+	if err == nil || !strings.Contains(err.Error(), "HEADERS_FILE") {
+		t.Fatalf("error=%v", err)
+	}
+}
+
+func TestExportMutualTLSClientCertificate(t *testing.T) {
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) { writer.WriteHeader(http.StatusAccepted) }))
+	server.Config.TLSConfig = &tls.Config{ClientAuth: tls.RequireAnyClientCert}
+	server.StartTLS()
+	defer server.Close()
+	certificate := server.TLS.Certificates[0]
+	certificatePEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certificate.Certificate[0]})
+	// httptest uses an RSA key; x509.MarshalPKCS8PrivateKey keeps this test independent of key type.
+	keyDER, err := x509.MarshalPKCS8PrivateKey(certificate.PrivateKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER})
+	temporary := t.TempDir()
+	certificatePath, keyPath, caPath := filepath.Join(temporary, "client.crt"), filepath.Join(temporary, "client.key"), filepath.Join(temporary, "ca.crt")
+	if err := os.WriteFile(certificatePath, certificatePEM, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keyPath, keyPEM, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(caPath, certificatePEM, 0600); err != nil {
+		t.Fatal(err)
+	}
+	exporter, err := newTestExporter(config.Export{Destinations: [3][]config.Destination{{{URL: server.URL, CAPath: caPath, ClientCertificatePath: certificatePath, ClientKeyPath: keyPath, Timeout: time.Second, MaxRetries: 0, QueueMaxSize: 256 << 10}}}}, slog.Default())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer exporter.Close()
+	exporter.OfferLogs(otlp.LogsRequest{ResourceLogs: []otlp.ResourceLogs{{}}})
+}
+
+func TestExportOffersAllMetricFamilies(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) { writer.WriteHeader(http.StatusAccepted) }))
+	defer server.Close()
+	exporter, err := newTestExporter(config.Export{Destinations: [3][]config.Destination{{{URL: server.URL, Timeout: time.Second, MaxRetries: 0, QueueMaxSize: 256 << 10}}}}, slog.Default())
+	if err != nil {
+		t.Fatal(err)
+	}
+	registry := selfmetrics.New("test")
+	exporter.SetSelfMetrics(registry)
+	exporter.OfferMetricsAndWorkloads(nil, []telemetry.WorkloadMetric{{Namespace: "shop", Name: "api", Cluster: "prod", ServiceName: "api", Kind: "deployment", Desired: 1, Available: 1}})
+	exporter.OfferWorkloads([]telemetry.WorkloadMetric{{Namespace: "shop", Name: "api", Cluster: "prod", ServiceName: "api", Kind: "deployment", Desired: 1, Available: 1}})
+	exporter.OfferSelfMetrics([]selfmetrics.Sample{{Name: "sample", Value: 1}})
+	exporter.Close()
 }

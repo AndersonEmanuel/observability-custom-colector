@@ -231,6 +231,8 @@ func TestReadSecret(t *testing.T) {
 func TestExportSettingsAndErrors(t *testing.T) {
 	environment := restEnvironment()
 	environment["COLLECTOR_LOGS_ENABLED"] = "true"
+	environment["COLLECTOR_CENTRAL_OTLP_URL"] = "https://central/otlp"
+	environment["COLLECTOR_CENTRAL_OTLP_URL"] = "https://central"
 	environment["COLLECTOR_CENTRAL_OTLP_URL"] = "https://central"
 	environment["COLLECTOR_LOGS_EXPORT_URL"] = "http://loki:3100/otlp/v1/logs"
 	settings, err := loadMap(environment)
@@ -272,12 +274,125 @@ func TestExportSettingsPerSignal(t *testing.T) {
 	if settings.Export.LogsAuthorizationPath != "/run/logs/auth" || settings.Export.LogsTenant != "logs-tenant" {
 		t.Fatalf("logs settings: %+v", settings.Export)
 	}
+	if len(settings.Export.Destinations[0]) != 1 || settings.Export.Destinations[0][0].AuthorizationSetting != "COLLECTOR_LOGS_EXPORT_AUTHORIZATION_FILE" {
+		t.Fatalf("authorization setting: %+v", settings.Export.Destinations[0])
+	}
 	for _, name := range []string{"COLLECTOR_METRICS_EXPORT_AUTHORIZATION_FILE", "COLLECTOR_TRACES_EXPORT_TENANT"} {
 		bad := maps.Clone(restEnvironment())
 		bad[name] = "value"
 		if _, err := loadMap(bad); err == nil || !strings.Contains(err.Error(), name) {
 			t.Errorf("%s: %v", name, err)
 		}
+	}
+}
+
+func TestExportIndexedDestinationsAndValidation(t *testing.T) {
+	base := restEnvironment()
+	base["COLLECTOR_LOGS_ENABLED"] = "true"
+	base["COLLECTOR_CENTRAL_OTLP_URL"] = "https://central"
+	base["COLLECTOR_EXPORT_TENANT"] = "shared"
+	base["COLLECTOR_LOGS_EXPORT_TENANT"] = "logs"
+	base["COLLECTOR_LOGS_EXPORT_0_URL"] = "https://loki-team/v1/logs"
+	base["COLLECTOR_LOGS_EXPORT_1_URL"] = "https://loki-central/v1/logs"
+	base["COLLECTOR_LOGS_EXPORT_1_TENANT"] = "central"
+	settings, err := loadMap(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(settings.Export.Destinations[0]) != 2 || settings.Export.Destinations[0][0].Tenant != "logs" || settings.Export.Destinations[0][1].Tenant != "central" {
+		t.Fatalf("destinations=%+v", settings.Export.Destinations[0])
+	}
+	cases := []struct {
+		name          string
+		values        map[string]string
+		errorContains string
+	}{
+		{"gap", map[string]string{"COLLECTOR_LOGS_EXPORT_0_URL": "https://one", "COLLECTOR_LOGS_EXPORT_2_URL": "https://two"}, "COLLECTOR_LOGS_EXPORT_2_URL"},
+		{"mixed", map[string]string{"COLLECTOR_LOGS_EXPORT_URL": "https://one", "COLLECTOR_LOGS_EXPORT_0_URL": "https://two"}, "COLLECTOR_LOGS_EXPORT_0_URL"},
+		{"orphan", map[string]string{"COLLECTOR_LOGS_EXPORT_0_TENANT": "team"}, "COLLECTOR_LOGS_EXPORT_0_TENANT"},
+		{"duplicate", map[string]string{"COLLECTOR_LOGS_EXPORT_0_URL": "https://same", "COLLECTOR_LOGS_EXPORT_1_URL": "https://same"}, "COLLECTOR_LOGS_EXPORT_1_URL and COLLECTOR_LOGS_EXPORT_0_URL"},
+		{"too many", map[string]string{"COLLECTOR_LOGS_EXPORT_4_URL": "https://four"}, "destination indexes stop at 3"},
+		{"too many unknown", map[string]string{"COLLECTOR_LOGS_EXPORT_4_UNKNOWN": "value"}, "destination indexes stop at 3"},
+		{"unknown indexed property", map[string]string{"COLLECTOR_LOGS_EXPORT_0_UNKNOWN": "value"}, "unknown collector settings"},
+	}
+	for _, testCase := range cases {
+		environment := maps.Clone(restEnvironment())
+		environment["COLLECTOR_LOGS_ENABLED"] = "true"
+		environment["COLLECTOR_CENTRAL_OTLP_URL"] = "https://central"
+		for name, value := range testCase.values {
+			environment[name] = value
+		}
+		if _, err := loadMap(environment); err == nil || !strings.Contains(err.Error(), testCase.errorContains) {
+			t.Errorf("%s: %v", testCase.name, err)
+		}
+	}
+}
+
+func TestExportDestinationSubSettingsUseFallbackChain(t *testing.T) {
+	environment := restEnvironment()
+	environment["COLLECTOR_LOGS_ENABLED"] = "true"
+	environment["COLLECTOR_CENTRAL_OTLP_URL"] = "https://central/otlp"
+	environment["COLLECTOR_LOGS_EXPORT_0_URL"] = "https://logs-one"
+	environment["COLLECTOR_LOGS_EXPORT_1_URL"] = "https://logs-two"
+	environment["COLLECTOR_EXPORT_TIMEOUT"] = "20s"
+	environment["COLLECTOR_EXPORT_MAX_RETRIES"] = "4"
+	environment["COLLECTOR_EXPORT_COMPRESSION"] = "gzip"
+	environment["COLLECTOR_EXPORT_QUEUE_MAX_SIZE"] = "8MB"
+	environment["COLLECTOR_EXPORT_ALLOW_EXTERNAL"] = "true"
+	environment["COLLECTOR_LOGS_EXPORT_TIMEOUT"] = "30s"
+	environment["COLLECTOR_LOGS_EXPORT_1_TIMEOUT"] = "40s"
+	settings, err := loadMap(environment)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, second := settings.Export.Destinations[0][0], settings.Export.Destinations[0][1]
+	if first.Timeout != 30*time.Second || second.Timeout != 40*time.Second || first.MaxRetries != 4 || first.Compression != "gzip" || first.QueueMaxSize != 8<<20 || !first.AllowExternal {
+		t.Fatalf("fallback destinations=%+v %+v", first, second)
+	}
+}
+
+func TestSecurityDestinationSubSettingValidationNamesVariable(t *testing.T) {
+	for _, testCase := range []struct{ name, variable, value string }{
+		{"timeout", "COLLECTOR_LOGS_EXPORT_0_TIMEOUT", "0s"},
+		{"retries", "COLLECTOR_LOGS_EXPORT_0_MAX_RETRIES", "6"},
+		{"compression", "COLLECTOR_LOGS_EXPORT_0_COMPRESSION", "brotli"},
+		{"queue", "COLLECTOR_LOGS_EXPORT_0_QUEUE_MAX_SIZE", "1KB"},
+		{"allow external", "COLLECTOR_LOGS_EXPORT_0_ALLOW_EXTERNAL", "yes"},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			environment := restEnvironment()
+			environment["COLLECTOR_LOGS_ENABLED"] = "true"
+			environment["COLLECTOR_CENTRAL_OTLP_URL"] = "https://central/otlp"
+			environment["COLLECTOR_LOGS_EXPORT_0_URL"] = "https://logs"
+			environment[testCase.variable] = testCase.value
+			_, err := loadMap(environment)
+			if err == nil || !strings.Contains(err.Error(), testCase.variable) || strings.Contains(err.Error(), testCase.value) {
+				t.Fatalf("error=%v", err)
+			}
+		})
+	}
+}
+
+func TestSecurityDestinationMutualTLSPairNames(t *testing.T) {
+	environment := restEnvironment()
+	environment["COLLECTOR_LOGS_ENABLED"] = "true"
+	environment["COLLECTOR_CENTRAL_OTLP_URL"] = "https://central/otlp"
+	environment["COLLECTOR_LOGS_EXPORT_0_URL"] = "https://logs"
+	environment["COLLECTOR_LOGS_EXPORT_0_CLIENT_KEY_FILE"] = "/secret/key"
+	_, err := loadMap(environment)
+	if err == nil || !strings.Contains(err.Error(), "COLLECTOR_LOGS_EXPORT_0_CLIENT_KEY_FILE") || !strings.Contains(err.Error(), "COLLECTOR_LOGS_EXPORT_0_CLIENT_CERTIFICATE_FILE") {
+		t.Fatalf("error=%v", err)
+	}
+}
+
+func TestSecurityIndexedExportURLErrorDoesNotRevealValue(t *testing.T) {
+	environment := restEnvironment()
+	environment["COLLECTOR_LOGS_ENABLED"] = "true"
+	environment["COLLECTOR_CENTRAL_OTLP_URL"] = "https://central"
+	environment["COLLECTOR_LOGS_EXPORT_0_URL"] = "https://user:secret-value@loki"
+	_, err := loadMap(environment)
+	if err == nil || !strings.Contains(err.Error(), "COLLECTOR_LOGS_EXPORT_0_URL") || strings.Contains(err.Error(), "secret-value") {
+		t.Fatalf("error=%v", err)
 	}
 }
 

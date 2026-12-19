@@ -209,7 +209,7 @@ func valid(name string, labels []Label) bool {
 		"cycles_total": true, "trace_spans_received_total": true, "trace_spans_sampled_out_total": true,
 		"log_lines_total": true,
 	}
-	if !allowed[name] || len(labels) > 3 {
+	if !allowed[name] || len(labels) > 4 {
 		return false
 	}
 	for _, label := range labels {
@@ -226,6 +226,7 @@ func validLabel(name, value string) bool {
 		"destination": {"central": true, "export": true},
 		"reason":      {"closed": true, "queue_full": true, "request_failed": true, "canceled": true, "rejected": true},
 		"result":      {"success": true, "failure": true, "received": true, "invalid": true, "sent": true, "filtered": true, "dropped": true},
+		"endpoint":    {"0": true, "1": true, "2": true, "3": true},
 	}
 	values, known := allowed[name]
 	return known && values[value]

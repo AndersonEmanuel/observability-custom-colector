@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"andersonemanuel/log-sentinel-collector/internal/config"
 	"andersonemanuel/log-sentinel-collector/internal/telemetry"
 )
 
@@ -181,7 +182,7 @@ func TestCPUStateHoldsOnlyTheLastCycle(t *testing.T) {
 }
 
 func TestDroppedMetricsKeepTheCPUTime(t *testing.T) {
-	exporter := &Exporter{urls: [3]string{2: "http://127.0.0.1:1"}}
+	exporter := &Exporter{endpoints: [3][]*endpoint{2: {{configuration: config.Destination{URL: "http://127.0.0.1:1"}, notify: make(chan struct{}, 1)}}}}
 	for i := range 3 {
 		exporter.OfferMetrics([]telemetry.MetricSample{usage("app", time.Duration(i)*time.Minute, 500, 0)})
 	}

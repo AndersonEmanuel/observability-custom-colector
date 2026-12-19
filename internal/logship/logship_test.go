@@ -399,7 +399,7 @@ func TestSecurityDestinationGetsCleanedLogsAfterCentralAcceptance(t *testing.T) 
 		writer.WriteHeader(http.StatusAccepted)
 	}))
 	defer server.Close()
-	destination, err := export.New(config.Export{LogsURL: server.URL}, slog.Default())
+	destination, err := export.New(config.Export{Destinations: [3][]config.Destination{{{URL: server.URL}}}}, slog.Default())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -429,7 +429,7 @@ func TestSecurityStandaloneExportGetsCleanedLogs(t *testing.T) {
 		body <- value
 	}))
 	defer server.Close()
-	destination, err := export.New(config.Export{LogsURL: server.URL}, slog.Default())
+	destination, err := export.New(config.Export{Destinations: [3][]config.Destination{{{URL: server.URL}}}}, slog.Default())
 	if err != nil {
 		t.Fatal(err)
 	}
