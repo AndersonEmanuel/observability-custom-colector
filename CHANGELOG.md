@@ -2,11 +2,78 @@
 
 ## Unreleased
 
+### Delivery
+
 - Added Alloy-style time-based retries for 429, 5xx and connection errors, gzip and 30s timeout
-  defaults, parallel destination senders, newest-batch queue refusal, and destination → signal →
-  shared → default fallback. `MAX_RETRIES` was never released and is not accepted.
-- Added optional per-destination disk queues with bounded CRC-32C segments, replay after restart,
-  corruption accounting, secure permissions and an exclusive queue-root lock.
+  defaults, parallel destination senders and destination → signal → shared → default fallback.
+  `MAX_RETRIES` was never released and is not accepted; `RETRY_MAX_RETRIES` counts attempts.
+- Added `SubmitLogs` and `SubmitTraces`: blocking admission that returns only when every
+  destination holds the batch (fsynced with a disk queue), waits while a queue is full, and returns
+  the context error or `ErrClosed`; fan-out reserves every destination at once.
+- Added `loki.write` batching per destination (`BATCH_SIZE=1MB`, `BATCH_WAIT=1s`, `MAX_STREAMS`),
+  stream-affine senders that keep a stream in order, `EXTERNAL_LABELS_FILE` and `PROTOCOL=loki_push`.
+- Changed the log defaults to Alloy's `loki.write`: 10s timeout, 500ms to 5m backoff,
+  `RETRY_MAX_RETRIES=10` attempts, every 5xx and 429 (`RETRY_ON_HTTP_429`), one sender, 10MB queue.
+  Traces follow Alloy's OTLP exporter: only 429, 502, 503 and 504 are retried, 10 senders.
+- Added OTLP `partial_success` handling, `QUEUE_MAX_ITEMS`, `QUEUE_DRAIN_TIMEOUT`,
+  `QUEUE_BLOCK_ON_OVERFLOW` (a full queue blocks `Submit*`; `false` drops and counts),
+  `WAL_ENABLED`, `WAL_MAX_SEGMENT_AGE`, `ENABLE_HTTP2`, `NAME` and
+  `COLLECTOR_EXPORT_MEMORY_MAX_SIZE` (64MB, checked at startup).
+- Added optional per-destination disk queues: one atomically written, CRC-32C checked file per
+  batch, bound to the destination by `NAME` or URL and tenant, replayed after a restart, with
+  corruption accounting, secure permissions and an exclusive queue-root lock. A backlog with other
+  settings, or of a previous format, is refused.
+- Added Alloy-like delivery metrics (`log_sentinel_collector_export_*`) through
+  `Exporter.WriteMetrics`, served on `/metrics` after the self metrics, a graceful drain at
+  shutdown, and indexed trace and metric destinations in standalone mode. A signal
+  `ALLOW_EXTERNAL=true` now needs `COLLECTOR_EXPORT_ALLOW_EXTERNAL=true`.
+- The exporter is built with the self-metrics registry, so records replayed from disk are counted,
+  and is closed only after the trace receiver, discovery and log sources have stopped.
+
+### Logs
+
+- Added fixed log processing, the built-in counterpart of Alloy's `loki.process` stages: bounded
+  JSON, logfmt and RE2 extraction, consistent OTLP severity with explicit numeric conventions,
+  application timestamps with Alloy's `fudge` defaults, AND/OR drop rules, deterministic sampling,
+  token-bucket rate limits with a hard bucket cap, body selection and per-workload profiles.
+- Added configurable redaction (`REDACT_<n>_EXPRESSION`, literal replacement, Luhn masking) and more
+  provider-token, webhook and decoded-field detectors in the mandatory masking, with redaction counts
+  by fixed category, exposed as the `log_records_*`, `log_parse_failures_total`,
+  `log_secrets_redacted_total` and `log_rate_limit_wait_seconds_total` self metrics.
+
+### Traces
+
+- The trace receiver answers success only after admission (central instance, or `SubmitTraces` on every
+  export destination), and offers export destinations only what the central instance accepted.
+  Standalone mode no longer falls back to an unconfirmed offer.
+- Added gzip on OTLP/gRPC, zlib and deflate on HTTP, size limits after decompression, OTLP partial
+  success, Alloy's 20 MiB / 4 MiB limits and configurable span, group, pending and connection limits.
+- Fixed spans attributed to the wrong service past 64 resource groups.
+- Added optional batching (`otelcol.processor.batch` defaults), a heap memory limiter
+  (`otelcol.processor.memory_limiter`), receiver TLS and mTLS with reload, HTTP/2 keepalive and
+  stream limits, and timeouts as settings.
+- Added `trace_requests_refused_total{reason}`, `trace_batches_sent_total{trigger}` and
+  `trace_batch_spans_total` self metrics.
+
+### Kubernetes discovery and metrics
+
+- Added watch-based Kubernetes discovery like Alloy's `discovery.kubernetes`: paginated lists of
+  one resource version, watches with bookmarks resumed from the last version, relist after 410
+  Gone or a malformed event, bounded backoff, 5s coalesced publication, poll fallback past
+  `COLLECTOR_KUBERNETES_WATCH_MAX_STREAMS`, fair per-namespace object shares, byte, event and
+  buffer caps, immediate invalidation on 401/403 and inventory freshness for trace attribution.
+- Discovery, sampling and central delivery now run independently; logs and traces see new pods
+  within the publication interval (`Inventory.Changed`).
+- Added kube-state-metrics families for pods, containers, workloads, jobs, HPAs, PDBs, PVCs,
+  services, endpoint slices and quotas, sent to the metrics export destinations as OTLP gauges and
+  cumulative sums that need no metrics-server.
+- Fixed `kube_statefulset_status_replicas_ready` (now `readyReplicas`), false zero usage for
+  unmeasured containers, and CPU history shared by recreated pods.
+- Added self-metric descriptors with HELP, runtime and process metrics, discovery metrics,
+  independent self-metric export, `/-/ready`, `/-/healthy`, component health, a request limit and
+  `COLLECTOR_HEALTH_BIND_ADDRESS`.
+- Fixed self metrics sent twice: the metrics cycle no longer carries them; only the self-metrics
+  worker sends them.
 
 ## 0.1.0 — Unreleased
 

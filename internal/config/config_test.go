@@ -346,7 +346,7 @@ func TestExportDestinationSubSettingsUseFallbackChain(t *testing.T) {
 		t.Fatal(err)
 	}
 	first, second := settings.Export.Destinations[0][0], settings.Export.Destinations[0][1]
-	if first.Timeout != 30*time.Second || second.Timeout != 40*time.Second || !first.RetryEnabled || first.RetryInitialInterval != 5*time.Second || first.Compression != "gzip" || first.QueueMaxSize != 8<<20 || first.Senders != 4 || !first.AllowExternal {
+	if first.Timeout != 30*time.Second || second.Timeout != 40*time.Second || !first.RetryEnabled || first.RetryInitialInterval != 500*time.Millisecond || first.Compression != "gzip" || first.QueueMaxSize != 8<<20 || first.Senders != 1 || !first.AllowExternal {
 		t.Fatalf("fallback destinations=%+v %+v", first, second)
 	}
 }
@@ -360,7 +360,7 @@ func TestExportDeliveryDefaults(t *testing.T) {
 		t.Fatal(err)
 	}
 	destination := settings.Export.Destinations[0][0]
-	if destination.Timeout != 30*time.Second || !destination.RetryEnabled || destination.RetryInitialInterval != 5*time.Second || destination.RetryMaxInterval != 30*time.Second || destination.RetryMaxElapsedTime != 5*time.Minute || destination.Compression != "gzip" || destination.Senders != 4 {
+	if destination.Timeout != 10*time.Second || !destination.RetryEnabled || destination.RetryInitialInterval != 500*time.Millisecond || destination.RetryMaxInterval != 5*time.Minute || destination.RetryMaxElapsedTime != 0 || destination.Compression != "gzip" || destination.Senders != 1 {
 		t.Fatalf("delivery defaults=%+v", destination)
 	}
 }

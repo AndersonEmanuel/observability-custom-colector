@@ -52,13 +52,15 @@ type jsonSpan struct {
 }
 
 func decodeJSON(data []byte, out *collected) error {
+	// The spans stay raw until each is counted against the span limit, then are decoded one by one:
+	// a request never becomes a whole tree of decoded spans.
 	var request struct {
 		ResourceSpans []struct {
 			Resource struct {
 				Attributes []jsonAttribute `json:"attributes"`
 			} `json:"resource"`
 			ScopeSpans []struct {
-				Spans []jsonSpan `json:"spans"`
+				Spans []json.RawMessage `json:"spans"`
 			} `json:"scopeSpans"`
 		} `json:"resourceSpans"`
 	}
@@ -68,20 +70,26 @@ func decodeJSON(data []byte, out *collected) error {
 	for _, resource := range request.ResourceSpans {
 		group := out.group(attributeMap(resource.Resource.Attributes))
 		for _, scope := range resource.ScopeSpans {
-			for _, item := range scope.Spans {
+			for index, rawItem := range scope.Spans {
+				scope.Spans[index] = nil
+				if err := out.next(); err != nil {
+					return err
+				}
+				var item jsonSpan
+				if err := json.Unmarshal(rawItem, &item); err != nil {
+					return err
+				}
 				span := rawSpan{
 					traceID: item.TraceID, spanID: item.SpanID, parentID: item.ParentID,
-					name: item.Name, kind: item.Kind,
+					name: boundedString(item.Name, maxFieldBytes), kind: item.Kind,
 					start: otlp.Nanos(item.Start), end: otlp.Nanos(item.End),
-					status: item.Status.Code, statusMessage: item.Status.Message,
+					status: item.Status.Code, statusMessage: boundedString(item.Status.Message, maxFieldBytes),
 					attributes: attributeMap(item.Attributes),
 				}
 				for _, event := range item.Events {
 					span.exception(event.Name, attributeMap(event.Attributes))
 				}
-				if err := out.add(group, span); err != nil {
-					return err
-				}
+				out.add(group, span)
 			}
 		}
 	}
@@ -93,7 +101,7 @@ func attributeMap(items []jsonAttribute) map[string]string {
 	for _, item := range items[:min(len(items), maxRawAttributes)] {
 		switch value := item.Value; {
 		case value.String != nil:
-			result[item.Key] = *value.String
+			result[boundedString(item.Key, maxFieldBytes)] = boundedString(*value.String, maxFieldBytes)
 		case value.Bool != nil:
 			result[item.Key] = strconv.FormatBool(*value.Bool)
 		case value.Int != nil:

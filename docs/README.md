@@ -139,6 +139,125 @@ events.
 `COLLECTOR_METRICS_MAX_OBJECTS` still bounds objects read, event ids remembered and cluster
 resources kept; it is not a metrics-only limit.
 
+## Kubernetes discovery, state metrics and self-monitoring
+
+This section follows Grafana Alloy's `discovery.kubernetes` and `prometheus.exporter.self`; the
+comparison is in the Log Sentinel repository, `openspec/changes/watch-kubernetes-and-metrics`.
+
+### Discovery
+
+Discovery runs on its own, apart from the metrics cycle and from delivery. Each pair of namespace
+and resource is a source. A source is listed page by page (250 objects a page, every page of the
+same resource version), then watched from the version of the list with bookmarks, like the
+informers Alloy uses: `ADDED`, `MODIFIED` and `DELETED` change the cache, `BOOKMARK` only moves the
+version, and a watch that ends is resumed from the last version. `410 Gone` (or an `ERROR` event
+with reason `Expired`) and any malformed event list the source again. Reconnections wait 1s,
+doubling up to 30s with jitter, and the wait resets after a watch that lasted 30s or brought an
+event. Like Alloy, there is no periodic relist unless
+`COLLECTOR_KUBERNETES_DISCOVERY_RESYNC_INTERVAL` is set. A list without a resource version (some
+proxies) cannot be watched: that source is listed every metrics interval instead.
+
+Changes reach logs and traces (`internal/inventory`) at most every
+`COLLECTOR_KUBERNETES_DISCOVERY_UPDATE_INTERVAL` (5s, Alloy's publication interval), at once when
+the first pods of a namespace arrive or a permission is revoked, and at least every half
+`COLLECTOR_KUBERNETES_INVENTORY_MAX_AGE`. `Inventory.Changed` wakes readers on each publication,
+and each container carries its restart count as the generation of its log stream.
+
+Pods are watched first, then ReplicaSets and Jobs, then events and the state resources, up to
+`COLLECTOR_KUBERNETES_WATCH_MAX_STREAMS`; the sources past it, and every source with
+`COLLECTOR_KUBERNETES_DISCOVERY_MODE=poll`, are listed every metrics interval with at most
+`COLLECTOR_KUBERNETES_LIST_CONCURRENCY` lists at once. `log_sentinel_collector_kubernetes_discovery_sources{mode}`
+counts both. RBAC needs `list` and `watch` on every kept resource.
+
+Isolation and bounds:
+
+- A failed list leaves the source as it was: pages are staged and swapped in only when the last
+  one arrives. One namespace or resource that fails costs only itself.
+- 401 or 403 clears the source at once and publishes; the namespace is reported as forbidden. A
+  namespace whose ReplicaSets or Jobs are refused, or not yet listed, serves no pods: they would be
+  misnamed.
+- `COLLECTOR_METRICS_MAX_OBJECTS` is shared fairly: each namespace has its share of each resource
+  and may use what the others leave free. Objects past the cap, or past
+  `COLLECTOR_KUBERNETES_DISCOVERY_MAX_CACHE_SIZE` (the projection kept, not the object sent), are
+  skipped and counted (`kubernetes_objects_skipped_total{reason="capacity"}`), never read as
+  deletions, and the snapshot is marked incomplete (`collection_complete` is 0).
+- A watch event longer than `COLLECTOR_KUBERNETES_WATCH_MAX_EVENT_SIZE`, or events being read over
+  `COLLECTOR_KUBERNETES_WATCH_MAX_BUFFER_SIZE` across every stream, end the watch. An object with an
+  invalid name, another namespace or wrong field types is skipped and counted; its older copy is
+  removed.
+- The pods of a namespace identify trace addresses only while fresh: while its watch is open, or
+  for `COLLECTOR_KUBERNETES_INVENTORY_MAX_AGE` after its last list. Past that, the address is not
+  attributed, and the sampling cycle leaves the namespace out until it is confirmed again.
+- `COLLECTOR_KUBERNETES_LABEL_SELECTOR` and `COLLECTOR_KUBERNETES_FIELD_SELECTOR` are sent with the
+  pod lists and watches only: the owners of a pod do not carry its labels.
+
+### Sampling and delivery
+
+Every `COLLECTOR_METRICS_INTERVAL` the cycle reads the discovery cache, which costs no request,
+and metrics-server, which has no watch. A metrics-server failure in one namespace costs only that
+namespace (`namespaces_metrics_unavailable`). With a central instance, a separate sender drains the
+batches: a slow REST or Kafka destination delays neither discovery nor sampling. At most 64
+batches wait for the sender; past that the oldest is dropped and counted.
+
+### Kubernetes state metrics
+
+The metrics export destinations get the kube-state-metrics families with
+their names, labels and one-hot conventions, from the API objects alone, so they need no
+metrics-server: pod info, owner, created, start and deletion times, phase, ready, scheduled,
+unschedulable, reason and QoS class; container and init container info, ready, running, waiting,
+terminated, their reasons, restarts, last termination reason, exit code and time, start time,
+requests and limits; Deployment, StatefulSet, DaemonSet, ReplicaSet, Job, CronJob, HPA, PDB, PVC,
+Service, EndpointSlice (`kube_endpoint_address_available` and `_not_ready`), ResourceQuota and
+OpenShift DeploymentConfig families, for the resources in `COLLECTOR_METRICS_KUBE_STATE_RESOURCES`.
+Reasons outside a fixed vocabulary become `Other`; quota resource names must look like resource
+names (at most 32). One cycle sends at most 100,000 points (`metric_points_dropped_total`).
+
+Usage is sent only for containers metrics-server measured, at the time of its window: never 0 for a
+missing measurement (`usage_missing_total{reason="absent"}` counts those). `container_cpu_usage_seconds_total`
+is built from the metrics-server rate between windows, per pod uid, container and restart count, and
+carries `estimated="true"`; the rate itself is `log_sentinel_container_cpu_usage_cores`.
+
+Each point is an OTLP gauge, or a cumulative monotonic sum for a counter with its own start time
+(the collector start when the counter has none), under one resource `service.name=log-sentinel-collector`;
+the cluster, namespace, pod and container are point labels. A cycle is split into requests of at
+most 1 MiB that fit every metrics destination's queue share. Label values are cleaned of control
+and bidirectional characters and cut at 512 bytes; at most 32 labels are kept per point, and values
+that are not numbers are not sent. The central envelope (`TelemetryBatch`) is unchanged.
+
+### Self-monitoring and health
+
+`/metrics` has a `# HELP` and `# TYPE` for every family, `build_info{version,goversion}`, the Go
+runtime and process metrics under their usual names (`go_goroutines`, `go_memstats_*`,
+`process_cpu_seconds_total`, `process_resident_memory_bytes`, `process_open_fds` on Linux, ...)
+and the discovery metrics: `kubernetes_requests_total{operation,result}`,
+`kubernetes_watch_streams`, `_reconnects_total`, `_events_total{type}`, `_relists_total`,
+`_expired_total`, `kubernetes_cache_objects`, `_bytes`, `kubernetes_objects_skipped_total{reason}`,
+`kubernetes_discovery_synced`, `kubernetes_forbidden_namespaces`, `namespaces_configured`,
+`_readable`, `_metrics_available`, `_metrics_unavailable`, `collection_complete`,
+`collection_duration_seconds`. A self metric that is not registered, or has a label outside its
+vocabulary, is refused and counted in `self_metrics_rejected_total`.
+
+The trace receiver adds `trace_requests_refused_total{reason}` (`unknown_sender`,
+`namespace_not_allowed`, `malformed`, `busy` when every decoding slot is taken, `pending_limit` past
+`COLLECTOR_TRACES_MAX_PENDING_SPANS`, `memory_limit` from the memory limiter, `not_admitted`,
+`rejected`, `request_failed`), and with batching `trace_batches_sent_total{trigger}` (`size`,
+`timeout`, `shutdown`) and `trace_batch_spans_total`; their ratio is the mean batch size. Log
+processing adds `log_records_total{result="received"|"kept"}`, `log_records_dropped_total{reason}`,
+`log_parse_failures_total{format}`, `log_secrets_redacted_total{category}` and
+`log_rate_limit_wait_seconds_total`. After the self metrics, `/metrics` has the delivery families of
+the export destinations, `log_sentinel_collector_export_*` (see Delivery like Alloy).
+
+The self metrics are offered to the metrics destination every `COLLECTOR_SELF_METRICS_INTERVAL`,
+whatever happens to Kubernetes collection, and only there: the metrics cycle does not carry them,
+so each arrives once.
+
+`/readyz` and its Alloy alias `/-/ready` succeed once every namespace was listed and its pods are
+fresh (and, with traces on, while the receiver serves); they fail again when every namespace is
+stale. `/-/healthy` answers `ok`, or 503 with one `component: reason` line per unhealthy
+component, in fixed words; `component_healthy{component}` has the same. `/livez` is unchanged. At
+most 8 requests are served at once. `COLLECTOR_HEALTH_BIND_ADDRESS` binds the listener to one
+address, such as `127.0.0.1` (Alloy's default is `127.0.0.1:12345`; the collector keeps every
+address so the kubelet can probe it).
 ## Cluster resources
 
 Off by default. `COLLECTOR_RESOURCES_ENABLED=true` turns them on, and `COLLECTOR_RESOURCES_KINDS`
@@ -248,6 +367,162 @@ Not collected: init containers, pods that finished, and lines that the node rota
 two cycles. For an application that writes more than a few MiB per minute, mount its log volume in
 Log Sentinel instead.
 
+## Log processing
+
+The records of each container go through a fixed processing, the built-in counterpart of Alloy's
+`loki.process` stages and `loki.secretfilter`. There is no pipeline language: the order is fixed and
+each step is switched on by its settings. With no setting, only the steps marked mandatory run.
+
+1. **Cleaning** (mandatory): terminal escape sequences (colors, window titles, hyperlinks, in their
+   7-bit and C1 forms), control and bidirectional characters are removed before anything is read,
+   so that colors cannot hide a level or a key.
+2. **Profile**: the first `COLLECTOR_LOGS_PROFILE_<n>_*` whose namespace, workload and container
+   (empty means any) equal the container's trusted identity applies. `ACTION=drop` drops every
+   record of those containers; `FORMAT` runs only that parser; `OUTPUT_SOURCE` replaces the global
+   one. Unselected containers keep the global settings.
+3. **Extraction**: JSON (`JSON_FIELDS`, plain dotted paths instead of JMESPath), logfmt
+   (`LOGFMT_FIELDS`, quoted values and escapes) and RE2 named groups (`REGEX_EXPRESSION`). A parser
+   may read a field of another (`*_SOURCE`); they run in that order, and cycles are refused. JSON
+   keeps the text of scalars and never extracts objects or arrays; a document deeper than
+   `JSON_MAX_DEPTH`, with more members than `JSON_MAX_FIELDS`, or with trailing text is malformed:
+   counted, and kept unless `JSON_DROP_MALFORMED=true`. Logfmt reads at most 256 pairs; the
+   fields decoded before a malformed pair are kept. A field whose name or key names a credential
+   (`password`, `token`, `secret`, `api_key`...) holds `[REDACTED]`, never its value.
+   Fields stay inside the collector: they feed the level, the time, the drop rules and the body.
+4. **Severity** (mandatory): the first of `LEVEL_FIELDS` that a parser found, else the level that the
+   reader detected. Known words (`trace`, `debug`, `info`, `notice`, `warn`, `error`, `fatal`,
+   `critical`, `panic`...) become the OTLP number and a fixed text (`TRACE`...`FATAL`). Numeric levels
+   are read only with an explicit `LEVEL_NUMERIC_FORMAT`: `otlp` (1-24), `syslog` (0-7) or `pino`
+   (10-60), because the conventions contradict each other. An unknown level keeps no text, so the
+   level cannot carry application text; with `KEEP_UNKNOWN_LEVEL=false` the record is dropped.
+5. **Time**: with `TIMESTAMP_SOURCE`, the record time comes from that field, tried with each format.
+   A format without a year takes the year nearest to now. As in Alloy, an unreadable time or the
+   same time as the previous record of the container becomes 1 ns after the previous one
+   (`fudge`), for at most 10,000 containers. The Kubernetes time that positions the reader is never
+   changed.
+6. **Drop rules**: each `DROP_*` rule drops a record when all its conditions hold, and the five rules
+   are an OR, as Alloy's `stage.drop`. Reasons are fixed words; a dropped record reaches no
+   destination.
+7. **Sampling**: `SAMPLING_RATE` keeps that fraction. The decision comes from the container's
+   identity, the record time and its order at that time instead of a random number, so a record
+   read again gets the same decision. Records at or above `SAMPLING_KEEP_MIN_LEVEL` are always kept.
+8. **Rate limit**: a token bucket of `LIMIT_RATE` records per second and `LIMIT_BURST`. By default a
+   record over the limit waits, as in Alloy, but at most 10s; a longer wait drops it. With
+   `LIMIT_DROP=true` it is dropped at once. `LIMIT_BY_LABEL_NAME` keeps one bucket per namespace,
+   workload, pod or container, at most `LIMIT_MAX_DISTINCT_LABELS` in all (a hard cap, unlike
+   Alloy); a record without that label is not limited. Application fields can never be the key.
+9. **Body**: with `OUTPUT_SOURCE`, a present, non-empty field replaces the body.
+10. **Masking**: `REPLACE_EXPRESSION` (literal value), then `REDACT_<n>_EXPRESSION`, then the Luhn
+    check, then the mandatory masking, which has the last word, also on decoded JSON escapes. It
+    redacts whole values (never a share, a prefix or a hash, unlike Alloy's 80% default): private
+    keys, provider tokens (AWS, GitHub, GitLab, Slack, npm, PyPI, Google, Stripe, SendGrid,
+    DigitalOcean, Vault), webhook URLs, JWTs, `Bearer` and `Basic` values, URL credentials,
+    `key=value` and `"key": value` credentials, and e-mail addresses. A value that opens an object
+    or a list after a credential key is redacted to the end of the text. A record left empty is
+    dropped.
+
+Patterns are RE2 (linear time) and bounded: 512 bytes and 32 groups per expression, 32 items per
+list, 16 KiB of text per record. An unsupported or contradictory setting stops the collector with
+an error that names the variable.
+
+The processing counts, with fixed words only: records received and kept, dropped records by
+reason (`profile`, `malformed`, `level`, `drop_rule`, `sampling`, `limit`, `empty`), parse failures
+by format (`json`, `logfmt`, `regex`, `timestamp`), redactions by category, and the time spent
+waiting for the rate limit.
+
+| Variable | Property | Default | Allowed values | Meaning |
+| --- | --- | --- | --- | --- |
+| `COLLECTOR_LOGS_JSON_FIELDS` | `logs.json-fields` | none | At most 32 `name=path` or `name`; paths such as `request.id` | Fields read from a JSON object (Alloy `stage.json`). |
+| `COLLECTOR_LOGS_JSON_SOURCE` | `logs.json-source` | the body | A field of another parser | Field that holds the JSON instead of the body. |
+| `COLLECTOR_LOGS_JSON_DROP_MALFORMED` | `logs.json-drop-malformed` | `false` | `true`, `false` | Drop records that are not a JSON object within the bounds. |
+| `COLLECTOR_LOGS_JSON_MAX_DEPTH` | `logs.json-max-depth` | `8` | `1` to `32` | Deepest nesting read; deeper documents are malformed. |
+| `COLLECTOR_LOGS_JSON_MAX_FIELDS` | `logs.json-max-fields` | `128` | `1` to `1024` | Members and items read per document; more make it malformed. |
+| `COLLECTOR_LOGS_LOGFMT_FIELDS` | `logs.logfmt-fields` | none | At most 32 `name=key` or `key` | Fields read from `key=value` pairs (Alloy `stage.logfmt`). |
+| `COLLECTOR_LOGS_LOGFMT_SOURCE` | `logs.logfmt-source` | the body | A field of another parser | Field that holds the pairs instead of the body. |
+| `COLLECTOR_LOGS_REGEX_EXPRESSION` | `logs.regex-expression` | none | RE2, at most 512 bytes and 32 groups, with named groups | Named groups become fields (Alloy `stage.regex`). |
+| `COLLECTOR_LOGS_REGEX_SOURCE` | `logs.regex-source` | the body | A field of another parser | Field that the expression reads instead of the body. |
+| `COLLECTOR_LOGS_LEVEL_FIELDS` | `logs.level-fields` | `level,severity,lvl` | Extracted fields | Fields that hold the level, first found wins. |
+| `COLLECTOR_LOGS_LEVEL_NUMERIC_FORMAT` | `logs.level-numeric-format` | `off` | `off`, `otlp`, `syslog`, `pino` | How a numeric level is read. |
+| `COLLECTOR_LOGS_KEEP_UNKNOWN_LEVEL` | `logs.keep-unknown-level` | `true` | `true`, `false` | Keep records whose level is not recognized, without a level text. |
+| `COLLECTOR_LOGS_TIMESTAMP_SOURCE` | `logs.timestamp-source` | none | An extracted field | Field that holds the time of the record (Alloy `stage.timestamp`). |
+| `COLLECTOR_LOGS_TIMESTAMP_FORMAT` | `logs.timestamp-format` | none, required with the source | Go layout, `RFC3339`, `RFC3339Nano`, `Unix`, `UnixMs`, `UnixUs`, `UnixNs` and the other Go names | Format of the time. |
+| `COLLECTOR_LOGS_TIMESTAMP_FALLBACK_FORMATS` | `logs.timestamp-fallback-formats` | none | At most 8 formats | Formats tried in order after the first. |
+| `COLLECTOR_LOGS_TIMESTAMP_LOCATION` | `logs.timestamp-location` | UTC | IANA zone such as `America/Sao_Paulo` | Zone of times that do not carry one. |
+| `COLLECTOR_LOGS_TIMESTAMP_ACTION_ON_FAILURE` | `logs.timestamp-action-on-failure` | `fudge` | `fudge`, `skip` | On an unreadable time: 1 ns after the previous record, or keep the read time. |
+| `COLLECTOR_LOGS_TIMESTAMP_ACTION_ON_DUPLICATE_TIMESTAMP` | `logs.timestamp-action-on-duplicate-timestamp` | `fudge` | `fudge`, `keep` | On the same time as the previous record: 1 ns after it, or keep it. |
+| `COLLECTOR_LOGS_OUTPUT_SOURCE` | `logs.output-source` | none | An extracted field | Field that replaces the body when present and not empty (Alloy `stage.output`). |
+| `COLLECTOR_LOGS_DROP_EXPRESSION` | `logs.drop-expression` | none | RE2, at most 512 bytes | Drop rule: the body, or the joined sources, matches. |
+| `COLLECTOR_LOGS_DROP_SOURCE` | `logs.drop-source` | none | Extracted fields | Drop rule: fields that must be present, or that the expression or value reads. |
+| `COLLECTOR_LOGS_DROP_VALUE` | `logs.drop-value` | none | Text; needs a source; not with the expression | Drop rule: the joined sources equal this. |
+| `COLLECTOR_LOGS_DROP_SEPARATOR` | `logs.drop-separator` | `;` | At most 16 bytes; needs two sources | Drop rule: text between the joined sources. |
+| `COLLECTOR_LOGS_DROP_OLDER_THAN` | `logs.drop-older-than` | none | Duration such as `24h` | Drop rule: the record time is older than this. |
+| `COLLECTOR_LOGS_DROP_LONGER_THAN` | `logs.drop-longer-than` | none | Size such as `4KB`, up to `1MB` | Drop rule: the body is longer than this. |
+| `COLLECTOR_LOGS_DROP_0_EXPRESSION` | `logs.drop[0].expression` | none | RE2, at most 512 bytes | Drop rule 0: the body, or the joined sources, matches. |
+| `COLLECTOR_LOGS_DROP_0_SOURCE` | `logs.drop[0].source` | none | Extracted fields | Drop rule 0: fields that must be present, or that the expression or value reads. |
+| `COLLECTOR_LOGS_DROP_0_VALUE` | `logs.drop[0].value` | none | Text; needs a source; not with the expression | Drop rule 0: the joined sources equal this. |
+| `COLLECTOR_LOGS_DROP_0_SEPARATOR` | `logs.drop[0].separator` | `;` | At most 16 bytes; needs two sources | Drop rule 0: text between the joined sources. |
+| `COLLECTOR_LOGS_DROP_0_OLDER_THAN` | `logs.drop[0].older-than` | none | Duration such as `24h` | Drop rule 0: the record time is older than this. |
+| `COLLECTOR_LOGS_DROP_0_LONGER_THAN` | `logs.drop[0].longer-than` | none | Size such as `4KB`, up to `1MB` | Drop rule 0: the body is longer than this. |
+| `COLLECTOR_LOGS_DROP_1_EXPRESSION` | `logs.drop[1].expression` | none | RE2, at most 512 bytes | Drop rule 1: the body, or the joined sources, matches. |
+| `COLLECTOR_LOGS_DROP_1_SOURCE` | `logs.drop[1].source` | none | Extracted fields | Drop rule 1: fields that must be present, or that the expression or value reads. |
+| `COLLECTOR_LOGS_DROP_1_VALUE` | `logs.drop[1].value` | none | Text; needs a source; not with the expression | Drop rule 1: the joined sources equal this. |
+| `COLLECTOR_LOGS_DROP_1_SEPARATOR` | `logs.drop[1].separator` | `;` | At most 16 bytes; needs two sources | Drop rule 1: text between the joined sources. |
+| `COLLECTOR_LOGS_DROP_1_OLDER_THAN` | `logs.drop[1].older-than` | none | Duration such as `24h` | Drop rule 1: the record time is older than this. |
+| `COLLECTOR_LOGS_DROP_1_LONGER_THAN` | `logs.drop[1].longer-than` | none | Size such as `4KB`, up to `1MB` | Drop rule 1: the body is longer than this. |
+| `COLLECTOR_LOGS_DROP_2_EXPRESSION` | `logs.drop[2].expression` | none | RE2, at most 512 bytes | Drop rule 2: the body, or the joined sources, matches. |
+| `COLLECTOR_LOGS_DROP_2_SOURCE` | `logs.drop[2].source` | none | Extracted fields | Drop rule 2: fields that must be present, or that the expression or value reads. |
+| `COLLECTOR_LOGS_DROP_2_VALUE` | `logs.drop[2].value` | none | Text; needs a source; not with the expression | Drop rule 2: the joined sources equal this. |
+| `COLLECTOR_LOGS_DROP_2_SEPARATOR` | `logs.drop[2].separator` | `;` | At most 16 bytes; needs two sources | Drop rule 2: text between the joined sources. |
+| `COLLECTOR_LOGS_DROP_2_OLDER_THAN` | `logs.drop[2].older-than` | none | Duration such as `24h` | Drop rule 2: the record time is older than this. |
+| `COLLECTOR_LOGS_DROP_2_LONGER_THAN` | `logs.drop[2].longer-than` | none | Size such as `4KB`, up to `1MB` | Drop rule 2: the body is longer than this. |
+| `COLLECTOR_LOGS_DROP_3_EXPRESSION` | `logs.drop[3].expression` | none | RE2, at most 512 bytes | Drop rule 3: the body, or the joined sources, matches. |
+| `COLLECTOR_LOGS_DROP_3_SOURCE` | `logs.drop[3].source` | none | Extracted fields | Drop rule 3: fields that must be present, or that the expression or value reads. |
+| `COLLECTOR_LOGS_DROP_3_VALUE` | `logs.drop[3].value` | none | Text; needs a source; not with the expression | Drop rule 3: the joined sources equal this. |
+| `COLLECTOR_LOGS_DROP_3_SEPARATOR` | `logs.drop[3].separator` | `;` | At most 16 bytes; needs two sources | Drop rule 3: text between the joined sources. |
+| `COLLECTOR_LOGS_DROP_3_OLDER_THAN` | `logs.drop[3].older-than` | none | Duration such as `24h` | Drop rule 3: the record time is older than this. |
+| `COLLECTOR_LOGS_DROP_3_LONGER_THAN` | `logs.drop[3].longer-than` | none | Size such as `4KB`, up to `1MB` | Drop rule 3: the body is longer than this. |
+| `COLLECTOR_LOGS_LIMIT_RATE` | `logs.limit-rate` | none | Above `0`, up to `1000000` records per second | Token bucket rate (Alloy `stage.limit`). |
+| `COLLECTOR_LOGS_LIMIT_BURST` | `logs.limit-burst` | none, required with the rate | `1` to `1000000` | Token bucket size. |
+| `COLLECTOR_LOGS_LIMIT_DROP` | `logs.limit-drop` | `false` | `true`, `false` | Drop records over the limit instead of waiting (at most 10s per record). |
+| `COLLECTOR_LOGS_LIMIT_BY_LABEL_NAME` | `logs.limit-by-label-name` | none | `namespace`, `workload`, `pod`, `container`; needs drop | One bucket per value of this trusted label. |
+| `COLLECTOR_LOGS_LIMIT_MAX_DISTINCT_LABELS` | `logs.limit-max-distinct-labels` | `10000` | `1` to `10000` | Most buckets kept, a hard cap. |
+| `COLLECTOR_LOGS_SAMPLING_RATE` | `logs.sampling-rate` | none (all kept) | `0` to `1` | Fraction of records kept (Alloy `stage.sampling`). |
+| `COLLECTOR_LOGS_SAMPLING_KEEP_MIN_LEVEL` | `logs.sampling-keep-min-level` | none | `trace`, `debug`, `info`, `warn`, `error`, `fatal` | Records at or above this level are never sampled out. |
+| `COLLECTOR_LOGS_REDACT_0_EXPRESSION` | `logs.redact[0].expression` | none | RE2, at most 512 bytes, not matching empty text | Extra credential pattern 0, replaced by `[REDACTED]`. |
+| `COLLECTOR_LOGS_REDACT_1_EXPRESSION` | `logs.redact[1].expression` | none | RE2, at most 512 bytes, not matching empty text | Extra credential pattern 1, replaced by `[REDACTED]`. |
+| `COLLECTOR_LOGS_REDACT_2_EXPRESSION` | `logs.redact[2].expression` | none | RE2, at most 512 bytes, not matching empty text | Extra credential pattern 2, replaced by `[REDACTED]`. |
+| `COLLECTOR_LOGS_REDACT_3_EXPRESSION` | `logs.redact[3].expression` | none | RE2, at most 512 bytes, not matching empty text | Extra credential pattern 3, replaced by `[REDACTED]`. |
+| `COLLECTOR_LOGS_REPLACE_EXPRESSION` | `logs.replace-expression` | none | RE2, at most 512 bytes, not matching empty text | Text replaced in the body (Alloy `stage.replace` with a literal value). |
+| `COLLECTOR_LOGS_REPLACE_VALUE` | `logs.replace-value` | empty | At most 128 bytes | Literal replacement. |
+| `COLLECTOR_LOGS_LUHN_ENABLED` | `logs.luhn-enabled` | `false` | `true`, `false` | Mask numbers that pass the Luhn check (Alloy `stage.luhn`). |
+| `COLLECTOR_LOGS_LUHN_MIN_LENGTH` | `logs.luhn-min-length` | `13` | `2` to `64` | Fewest digits of a masked number. |
+| `COLLECTOR_LOGS_LUHN_DELIMITERS` | `logs.luhn-delimiters` | none | At most 16 ASCII characters, no digits | Characters allowed between digits, such as a space or `-`. |
+| `COLLECTOR_LOGS_LUHN_REPLACEMENT` | `logs.luhn-replacement` | `**REDACTED**` | At most 64 bytes, no digits | Text that replaces the number. |
+| `COLLECTOR_LOGS_PROFILE_0_NAMESPACE` | `logs.profile[0].namespace` | none | Namespace | Profile 0: namespace it selects. |
+| `COLLECTOR_LOGS_PROFILE_0_WORKLOAD` | `logs.profile[0].workload` | none | Workload | Profile 0: workload it selects. |
+| `COLLECTOR_LOGS_PROFILE_0_CONTAINER` | `logs.profile[0].container` | none | Container | Profile 0: container it selects (needs the `k8s.container.name` resource attribute). |
+| `COLLECTOR_LOGS_PROFILE_0_FORMAT` | `logs.profile[0].format` | all parsers | `json`, `logfmt`, `regex`, `plain` | Profile 0: the only parser that runs. |
+| `COLLECTOR_LOGS_PROFILE_0_OUTPUT_SOURCE` | `logs.profile[0].output-source` | the global one | An extracted field | Profile 0: field that replaces the body. |
+| `COLLECTOR_LOGS_PROFILE_0_ACTION` | `logs.profile[0].action` | `keep` | `keep`, `drop` | Profile 0: `drop` drops every record of the containers it selects. |
+| `COLLECTOR_LOGS_PROFILE_1_NAMESPACE` | `logs.profile[1].namespace` | none | Namespace | Profile 1: namespace it selects. |
+| `COLLECTOR_LOGS_PROFILE_1_WORKLOAD` | `logs.profile[1].workload` | none | Workload | Profile 1: workload it selects. |
+| `COLLECTOR_LOGS_PROFILE_1_CONTAINER` | `logs.profile[1].container` | none | Container | Profile 1: container it selects (needs the `k8s.container.name` resource attribute). |
+| `COLLECTOR_LOGS_PROFILE_1_FORMAT` | `logs.profile[1].format` | all parsers | `json`, `logfmt`, `regex`, `plain` | Profile 1: the only parser that runs. |
+| `COLLECTOR_LOGS_PROFILE_1_OUTPUT_SOURCE` | `logs.profile[1].output-source` | the global one | An extracted field | Profile 1: field that replaces the body. |
+| `COLLECTOR_LOGS_PROFILE_1_ACTION` | `logs.profile[1].action` | `keep` | `keep`, `drop` | Profile 1: `drop` drops every record of the containers it selects. |
+| `COLLECTOR_LOGS_PROFILE_2_NAMESPACE` | `logs.profile[2].namespace` | none | Namespace | Profile 2: namespace it selects. |
+| `COLLECTOR_LOGS_PROFILE_2_WORKLOAD` | `logs.profile[2].workload` | none | Workload | Profile 2: workload it selects. |
+| `COLLECTOR_LOGS_PROFILE_2_CONTAINER` | `logs.profile[2].container` | none | Container | Profile 2: container it selects (needs the `k8s.container.name` resource attribute). |
+| `COLLECTOR_LOGS_PROFILE_2_FORMAT` | `logs.profile[2].format` | all parsers | `json`, `logfmt`, `regex`, `plain` | Profile 2: the only parser that runs. |
+| `COLLECTOR_LOGS_PROFILE_2_OUTPUT_SOURCE` | `logs.profile[2].output-source` | the global one | An extracted field | Profile 2: field that replaces the body. |
+| `COLLECTOR_LOGS_PROFILE_2_ACTION` | `logs.profile[2].action` | `keep` | `keep`, `drop` | Profile 2: `drop` drops every record of the containers it selects. |
+| `COLLECTOR_LOGS_PROFILE_3_NAMESPACE` | `logs.profile[3].namespace` | none | Namespace | Profile 3: namespace it selects. |
+| `COLLECTOR_LOGS_PROFILE_3_WORKLOAD` | `logs.profile[3].workload` | none | Workload | Profile 3: workload it selects. |
+| `COLLECTOR_LOGS_PROFILE_3_CONTAINER` | `logs.profile[3].container` | none | Container | Profile 3: container it selects (needs the `k8s.container.name` resource attribute). |
+| `COLLECTOR_LOGS_PROFILE_3_FORMAT` | `logs.profile[3].format` | all parsers | `json`, `logfmt`, `regex`, `plain` | Profile 3: the only parser that runs. |
+| `COLLECTOR_LOGS_PROFILE_3_OUTPUT_SOURCE` | `logs.profile[3].output-source` | the global one | An extracted field | Profile 3: field that replaces the body. |
+| `COLLECTOR_LOGS_PROFILE_3_ACTION` | `logs.profile[3].action` | `keep` | `keep`, `drop` | Profile 3: `drop` drops every record of the containers it selects. |
+
 ## Traces
 
 Set `COLLECTOR_TRACES_ENABLED=true` and `COLLECTOR_CENTRAL_OTLP_URL`, and point the OpenTelemetry
@@ -272,11 +547,12 @@ message of a recorded exception. Dropped: headers, cookies, bodies, query string
 tokens, message contents, arrays, links and other events. In database statements the values become
 `?`; for Redis and Memcached only the command is kept.
 
-HTTP traces use `/v1/traces` on `COLLECTOR_TRACES_PORT`. When enabled, cleartext OTLP/gRPC uses
+HTTP traces use `/v1/traces` on `COLLECTOR_TRACES_PORT`. When enabled, OTLP/gRPC uses
 `COLLECTOR_TRACES_GRPC_PORT` and the unary `TraceService/Export` method; the HTTP listener does not
-serve that method. It accepts one uncompressed, length-prefixed protobuf message per request. Every
-gRPC answer is HTTP 200 with `Content-Type: application/grpc` and a non-empty fixed gRPC status
-trailer; success contains exactly one empty response message frame (five bytes). A configured
+serve that method. It accepts one length-prefixed protobuf message per request, uncompressed or gzip
+(`grpc-encoding: gzip`), and honours `grpc-timeout`. Every gRPC answer is HTTP 200 with
+`Content-Type: application/grpc`, `grpc-accept-encoding: gzip` and a fixed gRPC status trailer;
+success contains one response message frame. A configured
 `COLLECTOR_TRACES_TOKEN_FILE` requires the same bearer token on both endpoints. Sampling uses the
 first eight bytes of the trace ID, so every span in one trace has the same decision, including spans
 received in different requests.
@@ -285,8 +561,55 @@ Log filters are applied before forwarding. Excluded container names are never re
 container entries ending in `*` match prefixes. `COLLECTOR_LOGS_MIN_LEVEL` drops only lines with a
 detected level below the setting; lines without a detected level remain.
 
-Limits: 2 MiB per request after decompression, 2,000 spans, 3 requests at a time and 512
-connections. A busy collector answers 503 with `Retry-After`.
+### Trace receiver: limits, admission, batching, memory, TLS
+
+The receiver follows Grafana Alloy's `otelcol.receiver.otlp`, `otelcol.processor.batch` and
+`otelcol.processor.memory_limiter`, with their defaults; the settings are in the Traces table.
+
+- **Admission.** A request is answered with success only after its spans were admitted: by the
+  central instance or, without one, by every export destination (`SubmitTraces`). A refusal answers
+  503 with `Retry-After` (gRPC `UNAVAILABLE`), so the SDK keeps its spans and sends them again. With
+  a central instance, the export destinations get the spans only after the central instance accepted
+  them, so a retry after a central refusal does not duplicate them there. Until the exporter offers
+  `SubmitTraces`, standalone mode falls back to the unconfirmed offer.
+- **Limits.** `COLLECTOR_TRACES_HTTP_MAX_REQUEST_BODY_SIZE` (20 MiB) and
+  `COLLECTOR_TRACES_GRPC_MAX_RECV_MSG_SIZE` (4 MiB) bound the bytes received and again the bytes after
+  decompression, so a decompression bomb is refused (413, `RESOURCE_EXHAUSTED`). At most
+  `COLLECTOR_TRACES_MAX_CONCURRENT_REQUESTS` requests are read and decoded at a time; the slot is
+  released before the spans wait for admission. Decoded spans waiting for admission or in a batch
+  share `COLLECTOR_TRACES_MAX_PENDING_SPANS`; without batching at most 16 requests are sent at a time.
+  Text fields are copied up to 2 KiB before cleaning; JSON spans are decoded one at a time.
+- **Encodings.** HTTP accepts `identity`, `gzip`, `zlib` and `deflate`. Alloy's `zstd`, `snappy` and
+  `lz4` need a library outside the standard one and are refused by the settings check; gRPC accepts
+  gzip only, and answers `UNIMPLEMENTED` to another `grpc-encoding`.
+- **Resource groups.** Spans are grouped by service name and version; a group is never shared by two
+  services. Spans of resources past `COLLECTOR_TRACES_MAX_RESOURCE_GROUPS`, and invalid spans, are
+  dropped and reported in an OTLP partial success (`rejectedSpans`, fixed message). Spans left out by
+  sampling are not reported.
+- **Batching.** With `COLLECTOR_TRACES_BATCH_ENABLED=true`, a batch leaves when it holds
+  `COLLECTOR_TRACES_BATCH_SEND_BATCH_SIZE` spans or `COLLECTOR_TRACES_BATCH_TIMEOUT` after its first
+  span, with at most `COLLECTOR_TRACES_BATCH_SEND_BATCH_MAX_SIZE` spans; the rest of a request goes
+  to the next batch, and spans keep their own resource. Unlike Alloy, each request waits for the
+  admission of the batches that hold its spans, so failures still reach the sender; the wait adds up
+  to the timeout. On shutdown the listeners close first, then the pending batch is sent.
+- **Memory limiter.** With `COLLECTOR_TRACES_MEMORY_LIMITER_LIMIT` (or the percentage of the cgroup
+  memory limit), the heap is sampled every check interval. Above the limit minus the spike limit,
+  new trace requests get 503 or `UNAVAILABLE` before their body is read, and a garbage collection is
+  forced at most once per interval; the interval starts at the minimum, doubles while collections do
+  not help, up to the maximum, and resets after recovery. Logs and metrics are pulled, not pushed,
+  and are not refused. Percentage mode needs a container memory limit; without one the collector
+  does not start. A test profile for the 128 MiB pod: `LIMIT=88MB`, `SPIKE_LIMIT=17MB`,
+  `GOMEMLIMIT=88MiB` (not load-tested yet).
+- **TLS.** Each port serves TLS when its certificate and key files are set, and requires client
+  certificates when its client CA file is set. gRPC over TLS negotiates HTTP/2 by ALPN. With
+  `COLLECTOR_TRACES_TLS_RELOAD_INTERVAL`, the files are read again at the next handshake after the
+  interval; a file that cannot be read keeps the previous credentials and logs one fixed warning.
+  The sender is still identified by its address: a certificate never names the workload.
+- **Keepalive.** gRPC uses HTTP/2 pings (`COLLECTOR_TRACES_GRPC_KEEPALIVE_TIME`, `..._TIMEOUT`) and a
+  stream limit. Alloy's `keepalive.enforcement_policy` (`min_time`, `permit_without_stream`) and
+  connection age settings are not available in Go's HTTP/2 server; those variables are refused as
+  unknown settings. Deviations from Alloy for bounded resources: the HTTP read timeout is 15s
+  (Alloy: none), and an idle gRPC connection closes after 1h (Alloy: never).
 
 ## Optional OTLP destinations
 
@@ -357,18 +680,273 @@ Limits: the three signals share 8 MiB of memory, and the oldest request is dropp
 request is tried 3 times. What was sent and dropped is logged once a minute, with the last reason. A
 trace may arrive twice when the application retries because Log Sentinel did not accept it.
 
+## Delivery like Alloy
+
+Each destination has `SENDERS` shards. A shard is an ordered queue, in memory or on disk, with one
+sending worker, as in Alloy's `loki.write`: the stream labels of a log (the Loki default index
+labels such as `k8s.namespace.name` and `k8s.pod.name`, plus the external labels) choose its shard,
+so one stream always arrives in order and a retrying batch holds only its own shard.
+`QUEUE_MAX_SIZE` and `QUEUE_MAX_ITEMS` bound the whole destination and are split evenly between its
+shards. The defaults of logs follow `loki.write`, those of traces Alloy's `otelcol` exporter:
+
+| Behavior | Logs | Traces | Metrics |
+| --- | --- | --- | --- |
+| Batching | per destination, `BATCH_SIZE=1MB`, `BATCH_WAIT=1s` from the first entry | one request per admission | one request per admission |
+| Timeout | `10s` | `30s` | `30s` |
+| Backoff | dskit: 500ms to 5m, random in [d, 2d) | OTel: 5s x 1.5, jitter 0.5, at most 30s | as traces |
+| Attempts | `RETRY_MAX_RETRIES=10` attempts in total, no elapsed limit | until `RETRY_MAX_ELAPSED_TIME=5m` | as traces |
+| Retried statuses | 429 (`RETRY_ON_HTTP_429`), every 5xx, no answer | 429, 502, 503, 504, no answer | as traces |
+| Senders | `1` | `10` | `4` (round robin, metrics have no stream) |
+| Queue | `10MB`, 4096 batches | `4MB`, 1000 batches | `4MB`, 4096 batches |
+
+`Retry-After` on 429 and 503 can lengthen a wait up to `RETRY_MAX_INTERVAL`, never shorten it, so a
+server that answers `Retry-After: 0` cannot cause a loop faster than the backoff. A 413 is dropped as
+`batch_too_large`. An OTLP `partial_success` counts the refused records as dropped
+(`partial_rejection`) and is not retried; the server's message is never read into logs.
+
+**Admission.** `SubmitLogs(ctx, request)` and `SubmitTraces(ctx, request)` return nil only after every
+destination of the signal owns the data: in its memory queue, or written and fsynced to its disk
+queue. They block while a queue is full (`QUEUE_BLOCK_ON_OVERFLOW=true`), return `ctx.Err()` when
+the context ends and `ErrClosed` after `Close`. When the request fits, the space of every
+destination is reserved at once, so a cancelled call leaves no destination with the data and a
+retry duplicates nothing. A request larger than a whole shard is admitted piece by piece; then a
+cancellation can leave the first destinations with it, as in Alloy. A record that cannot fit in a
+request is dropped as `batch_too_large`, and the call still returns nil for the rest. `Offer*` never
+block: a full queue drops the batch and counts `queue_is_full`.
+
+**Disk queue.** With a `QUEUE_DIRECTORY` each destination keeps
+`<directory>/<signal>-<identity>/shard-<n>/record-<sequence>`: one file per admitted batch, written
+through a temporary file, fsync, rename and directory fsync. Deleting the file is the
+acknowledgement, so the space on disk is exactly the sum of the files, bounded by `QUEUE_MAX_SIZE`
+and `QUEUE_MAX_ITEMS`, and a restart replays only what was never acknowledged. Each record carries a
+CRC-32C, its admission time, its count and its size. The identity is a hash of `NAME`, or of the URL
+and tenant. A `manifest` binds the backlog to its tenant, protocol, sender count and (without `NAME`)
+URL: starting with a different one while records remain fails and names the setting; restore the
+previous settings until the queue is empty or remove the subdirectory. A queue directory of an
+earlier collector version is refused the same way. Unlike Alloy, a disk record is not discarded
+when its retries are exhausted: it is retried after `min(RETRY_MAX_INTERVAL, 1m)` until it is
+delivered or older than `WAL_MAX_SEGMENT_AGE`. A damaged record is removed and counted as `corrupt`;
+a read error that may pass keeps it.
+
+**Memory.** `COLLECTOR_EXPORT_MEMORY_MAX_SIZE` bounds what every destination together can hold: the
+memory queues, plus for each sender one request and its compressed copy. Startup fails when the
+configured queues need more.
+
+**Shutdown.** `Close` stops admission (waiting Submit calls return `ErrClosed`), lets every shard send
+what is queued without waiting for `BATCH_WAIT`, for up to the longest `QUEUE_DRAIN_TIMEOUT`, then
+cancels the running requests. Disk records stay for the next start; what remains in memory is
+counted as `shutdown_timeout`.
+
+**Metrics.** `Exporter.WriteMetrics` writes, per signal and endpoint index:
+`log_sentinel_collector_export_sent_entries_total`, `_sent_bytes_total`, `_dropped_entries_total` and
+`_dropped_bytes_total` by reason (`batch_too_large`, `encoding_failed`, `ingester_error`,
+`queue_is_full`, `rate_limited`, `stream_limited`, `corrupt`, `queue_write_failed`,
+`credential_unreadable`, `address_refused`, `retry_exhausted`, `expired`, `partial_rejection`,
+`shutdown_timeout`, `closed`), `_batch_retries_total`, `_http_attempts_total` by status class,
+`_queue_blocked_seconds_total`, the gauges `_queue_bytes`, `_queue_capacity_bytes`, `_queue_entries`,
+`_inflight_bytes`, `_queue_oldest_age_seconds`, `_wal_physical_bytes`, `_wal_records`, the counters
+`_wal_records_written_total`, `_wal_records_replayed_total`, `_wal_corrupt_records_total`,
+`_wal_write_failures_total`, `_wal_ack_failures_total`, `_wal_reclaimed_bytes_total`, and the
+histograms `_batch_size_bytes`, `_request_size_bytes` (Alloy's 1KiB to 64MiB buckets),
+`_request_duration_seconds` (Prometheus' default buckets) and `_entry_propagation_latency_seconds`
+(Alloy's 0.1s to 600s buckets, from admission). Every series exists from the start at zero.
+
+**External destinations.** `COLLECTOR_EXPORT_ALLOW_EXTERNAL=true` is the master switch: a signal or
+indexed `ALLOW_EXTERNAL=true` without it fails at startup.
+| Variable | Property | Default | Allowed values | Meaning |
+| --- | --- | --- | --- | --- |
+| `COLLECTOR_EXPORT_MEMORY_MAX_SIZE` | `export.memory-max-size` | 64MB | 4MB to 256MB | Memory that all export queues, in-flight and compressed requests may use; startup fails when the configured queues need more. |
+| `COLLECTOR_EXPORT_NAME` | `export.name` | none | 1 to 128 printable ASCII characters, no spaces | Shared value. Stable queue identity; without it the URL and tenant identify the disk queue. |
+| `COLLECTOR_EXPORT_QUEUE_MAX_ITEMS` | `export.queue-max-items` | 4096 logs, 1000 traces, 4096 metrics | integer 1 to 16384 | Shared value. Queued batches per destination, split evenly between its senders. |
+| `COLLECTOR_EXPORT_QUEUE_DRAIN_TIMEOUT` | `export.queue-drain-timeout` | 15s | duration from 0s to 5m | Shared value. How long Close keeps sending queued data before it cancels. |
+| `COLLECTOR_EXPORT_QUEUE_BLOCK_ON_OVERFLOW` | `export.queue-block-on-overflow` | true | true or false | Shared value. A full queue blocks SubmitLogs/SubmitTraces; false drops and counts queue_is_full. |
+| `COLLECTOR_EXPORT_WAL_ENABLED` | `export.wal-enabled` | QUEUE_DIRECTORY is set | true or false, matching QUEUE_DIRECTORY | Shared value. Alloy name for the disk queue; must agree with QUEUE_DIRECTORY. |
+| `COLLECTOR_EXPORT_WAL_MAX_SEGMENT_AGE` | `export.wal-max-segment-age` | 1h | duration from 1m to 720h | Shared value. Disk records older than this are dropped as expired. |
+| `COLLECTOR_EXPORT_ENABLE_HTTP2` | `export.enable-http2` | true | true or false | Shared value. Negotiate HTTP/2 over TLS. |
+| `COLLECTOR_EXPORT_RETRY_ON_HTTP_429` | `export.retry-on-http-429` | true | true or false | Shared value. Retry HTTP 429; false drops the batch as rate_limited. |
+| `COLLECTOR_EXPORT_RETRY_MAX_RETRIES` | `export.retry-max-retries` | 10 logs, 0 traces and metrics | integer 0 to 1000; 0 needs a RETRY_MAX_ELAPSED_TIME | Shared value. Total HTTP attempts of one batch (Alloy max_retries). |
+| `COLLECTOR_EXPORT_PROTOCOL` | `export.protocol` | otlp_http | otlp_http or loki_push | Shared value. Wire protocol; loki_push sends gzip-able Loki JSON to /loki/api/v1/push. |
+| `COLLECTOR_EXPORT_EXTERNAL_LABELS_FILE` | `export.external-labels-file` | none | file of name=value lines, 32 labels, 4 KiB | Shared value. Static labels added to every log stream. |
+| `COLLECTOR_EXPORT_BATCH_SIZE` | `export.batch-size` | 1MB | 1KB to 4MB | Shared value. Largest log request a destination builds. |
+| `COLLECTOR_EXPORT_BATCH_WAIT` | `export.batch-wait` | 1s | duration from 0s to 1m | Shared value. How long a log batch waits to fill after its first entry. |
+| `COLLECTOR_EXPORT_MAX_STREAMS` | `export.max-streams` | 0 | integer 0 to 4096; 0 means no limit | Shared value. Streams per log request; a full batch is sent, never dropped. |
+| `COLLECTOR_LOGS_EXPORT_NAME` | `logs.export.name` | none | 1 to 128 printable ASCII characters, no spaces | Stable queue identity; without it the URL and tenant identify the disk queue. |
+| `COLLECTOR_LOGS_EXPORT_QUEUE_MAX_ITEMS` | `logs.export.queue-max-items` | 4096 | integer 1 to 16384 | Queued batches per destination, split evenly between its senders. |
+| `COLLECTOR_LOGS_EXPORT_QUEUE_DRAIN_TIMEOUT` | `logs.export.queue-drain-timeout` | 15s | duration from 0s to 5m | How long Close keeps sending queued data before it cancels. |
+| `COLLECTOR_LOGS_EXPORT_QUEUE_BLOCK_ON_OVERFLOW` | `logs.export.queue-block-on-overflow` | true | true or false | A full queue blocks SubmitLogs/SubmitTraces; false drops and counts queue_is_full. |
+| `COLLECTOR_LOGS_EXPORT_WAL_ENABLED` | `logs.export.wal-enabled` | QUEUE_DIRECTORY is set | true or false, matching QUEUE_DIRECTORY | Alloy name for the disk queue; must agree with QUEUE_DIRECTORY. |
+| `COLLECTOR_LOGS_EXPORT_WAL_MAX_SEGMENT_AGE` | `logs.export.wal-max-segment-age` | 1h | duration from 1m to 720h | Disk records older than this are dropped as expired. |
+| `COLLECTOR_LOGS_EXPORT_ENABLE_HTTP2` | `logs.export.enable-http2` | true | true or false | Negotiate HTTP/2 over TLS. |
+| `COLLECTOR_LOGS_EXPORT_RETRY_ON_HTTP_429` | `logs.export.retry-on-http-429` | true | true or false | Retry HTTP 429; false drops the batch as rate_limited. |
+| `COLLECTOR_LOGS_EXPORT_RETRY_MAX_RETRIES` | `logs.export.retry-max-retries` | 10 | integer 0 to 1000; 0 needs a RETRY_MAX_ELAPSED_TIME | Total HTTP attempts of one batch (Alloy max_retries). |
+| `COLLECTOR_LOGS_EXPORT_PROTOCOL` | `logs.export.protocol` | otlp_http | otlp_http or loki_push | Wire protocol; loki_push sends gzip-able Loki JSON to /loki/api/v1/push. |
+| `COLLECTOR_LOGS_EXPORT_EXTERNAL_LABELS_FILE` | `logs.export.external-labels-file` | none | file of name=value lines, 32 labels, 4 KiB | Static labels added to every log stream. |
+| `COLLECTOR_LOGS_EXPORT_BATCH_SIZE` | `logs.export.batch-size` | 1MB | 1KB to 4MB | Largest log request a destination builds. |
+| `COLLECTOR_LOGS_EXPORT_BATCH_WAIT` | `logs.export.batch-wait` | 1s | duration from 0s to 1m | How long a log batch waits to fill after its first entry. |
+| `COLLECTOR_LOGS_EXPORT_MAX_STREAMS` | `logs.export.max-streams` | 0 | integer 0 to 4096; 0 means no limit | Streams per log request; a full batch is sent, never dropped. |
+| `COLLECTOR_LOGS_EXPORT_0_NAME` | `logs.export[0].name` | signal/shared value | 1 to 128 printable ASCII characters, no spaces | First logs destination: stable queue identity; without it the URL and tenant identify the disk queue. |
+| `COLLECTOR_LOGS_EXPORT_0_QUEUE_MAX_ITEMS` | `logs.export[0].queue-max-items` | signal/shared value | integer 1 to 16384 | First logs destination: queued batches per destination, split evenly between its senders. |
+| `COLLECTOR_LOGS_EXPORT_0_QUEUE_DRAIN_TIMEOUT` | `logs.export[0].queue-drain-timeout` | signal/shared value | duration from 0s to 5m | First logs destination: how long Close keeps sending queued data before it cancels. |
+| `COLLECTOR_LOGS_EXPORT_0_QUEUE_BLOCK_ON_OVERFLOW` | `logs.export[0].queue-block-on-overflow` | signal/shared value | true or false | First logs destination: a full queue blocks SubmitLogs/SubmitTraces; false drops and counts queue_is_full. |
+| `COLLECTOR_LOGS_EXPORT_0_WAL_ENABLED` | `logs.export[0].wal-enabled` | signal/shared value | true or false, matching QUEUE_DIRECTORY | First logs destination: alloy name for the disk queue; must agree with QUEUE_DIRECTORY. |
+| `COLLECTOR_LOGS_EXPORT_0_WAL_MAX_SEGMENT_AGE` | `logs.export[0].wal-max-segment-age` | signal/shared value | duration from 1m to 720h | First logs destination: disk records older than this are dropped as expired. |
+| `COLLECTOR_LOGS_EXPORT_0_ENABLE_HTTP2` | `logs.export[0].enable-http2` | signal/shared value | true or false | First logs destination: negotiate HTTP/2 over TLS. |
+| `COLLECTOR_LOGS_EXPORT_0_RETRY_ON_HTTP_429` | `logs.export[0].retry-on-http-429` | signal/shared value | true or false | First logs destination: retry HTTP 429; false drops the batch as rate_limited. |
+| `COLLECTOR_LOGS_EXPORT_0_RETRY_MAX_RETRIES` | `logs.export[0].retry-max-retries` | signal/shared value | integer 0 to 1000; 0 needs a RETRY_MAX_ELAPSED_TIME | First logs destination: total HTTP attempts of one batch (Alloy max_retries). |
+| `COLLECTOR_LOGS_EXPORT_0_PROTOCOL` | `logs.export[0].protocol` | signal/shared value | otlp_http or loki_push | First logs destination: wire protocol; loki_push sends gzip-able Loki JSON to /loki/api/v1/push. |
+| `COLLECTOR_LOGS_EXPORT_0_EXTERNAL_LABELS_FILE` | `logs.export[0].external-labels-file` | signal/shared value | file of name=value lines, 32 labels, 4 KiB | First logs destination: static labels added to every log stream. |
+| `COLLECTOR_LOGS_EXPORT_0_BATCH_SIZE` | `logs.export[0].batch-size` | signal/shared value | 1KB to 4MB | First logs destination: largest log request a destination builds. |
+| `COLLECTOR_LOGS_EXPORT_0_BATCH_WAIT` | `logs.export[0].batch-wait` | signal/shared value | duration from 0s to 1m | First logs destination: how long a log batch waits to fill after its first entry. |
+| `COLLECTOR_LOGS_EXPORT_0_MAX_STREAMS` | `logs.export[0].max-streams` | signal/shared value | integer 0 to 4096; 0 means no limit | First logs destination: streams per log request; a full batch is sent, never dropped. |
+| `COLLECTOR_LOGS_EXPORT_1_NAME` | `logs.export[1].name` | signal/shared value | 1 to 128 printable ASCII characters, no spaces | Second logs destination: stable queue identity; without it the URL and tenant identify the disk queue. |
+| `COLLECTOR_LOGS_EXPORT_1_QUEUE_MAX_ITEMS` | `logs.export[1].queue-max-items` | signal/shared value | integer 1 to 16384 | Second logs destination: queued batches per destination, split evenly between its senders. |
+| `COLLECTOR_LOGS_EXPORT_1_QUEUE_DRAIN_TIMEOUT` | `logs.export[1].queue-drain-timeout` | signal/shared value | duration from 0s to 5m | Second logs destination: how long Close keeps sending queued data before it cancels. |
+| `COLLECTOR_LOGS_EXPORT_1_QUEUE_BLOCK_ON_OVERFLOW` | `logs.export[1].queue-block-on-overflow` | signal/shared value | true or false | Second logs destination: a full queue blocks SubmitLogs/SubmitTraces; false drops and counts queue_is_full. |
+| `COLLECTOR_LOGS_EXPORT_1_WAL_ENABLED` | `logs.export[1].wal-enabled` | signal/shared value | true or false, matching QUEUE_DIRECTORY | Second logs destination: alloy name for the disk queue; must agree with QUEUE_DIRECTORY. |
+| `COLLECTOR_LOGS_EXPORT_1_WAL_MAX_SEGMENT_AGE` | `logs.export[1].wal-max-segment-age` | signal/shared value | duration from 1m to 720h | Second logs destination: disk records older than this are dropped as expired. |
+| `COLLECTOR_LOGS_EXPORT_1_ENABLE_HTTP2` | `logs.export[1].enable-http2` | signal/shared value | true or false | Second logs destination: negotiate HTTP/2 over TLS. |
+| `COLLECTOR_LOGS_EXPORT_1_RETRY_ON_HTTP_429` | `logs.export[1].retry-on-http-429` | signal/shared value | true or false | Second logs destination: retry HTTP 429; false drops the batch as rate_limited. |
+| `COLLECTOR_LOGS_EXPORT_1_RETRY_MAX_RETRIES` | `logs.export[1].retry-max-retries` | signal/shared value | integer 0 to 1000; 0 needs a RETRY_MAX_ELAPSED_TIME | Second logs destination: total HTTP attempts of one batch (Alloy max_retries). |
+| `COLLECTOR_LOGS_EXPORT_1_PROTOCOL` | `logs.export[1].protocol` | signal/shared value | otlp_http or loki_push | Second logs destination: wire protocol; loki_push sends gzip-able Loki JSON to /loki/api/v1/push. |
+| `COLLECTOR_LOGS_EXPORT_1_EXTERNAL_LABELS_FILE` | `logs.export[1].external-labels-file` | signal/shared value | file of name=value lines, 32 labels, 4 KiB | Second logs destination: static labels added to every log stream. |
+| `COLLECTOR_LOGS_EXPORT_1_BATCH_SIZE` | `logs.export[1].batch-size` | signal/shared value | 1KB to 4MB | Second logs destination: largest log request a destination builds. |
+| `COLLECTOR_LOGS_EXPORT_1_BATCH_WAIT` | `logs.export[1].batch-wait` | signal/shared value | duration from 0s to 1m | Second logs destination: how long a log batch waits to fill after its first entry. |
+| `COLLECTOR_LOGS_EXPORT_1_MAX_STREAMS` | `logs.export[1].max-streams` | signal/shared value | integer 0 to 4096; 0 means no limit | Second logs destination: streams per log request; a full batch is sent, never dropped. |
+| `COLLECTOR_LOGS_EXPORT_2_NAME` | `logs.export[2].name` | signal/shared value | 1 to 128 printable ASCII characters, no spaces | Third logs destination: stable queue identity; without it the URL and tenant identify the disk queue. |
+| `COLLECTOR_LOGS_EXPORT_2_QUEUE_MAX_ITEMS` | `logs.export[2].queue-max-items` | signal/shared value | integer 1 to 16384 | Third logs destination: queued batches per destination, split evenly between its senders. |
+| `COLLECTOR_LOGS_EXPORT_2_QUEUE_DRAIN_TIMEOUT` | `logs.export[2].queue-drain-timeout` | signal/shared value | duration from 0s to 5m | Third logs destination: how long Close keeps sending queued data before it cancels. |
+| `COLLECTOR_LOGS_EXPORT_2_QUEUE_BLOCK_ON_OVERFLOW` | `logs.export[2].queue-block-on-overflow` | signal/shared value | true or false | Third logs destination: a full queue blocks SubmitLogs/SubmitTraces; false drops and counts queue_is_full. |
+| `COLLECTOR_LOGS_EXPORT_2_WAL_ENABLED` | `logs.export[2].wal-enabled` | signal/shared value | true or false, matching QUEUE_DIRECTORY | Third logs destination: alloy name for the disk queue; must agree with QUEUE_DIRECTORY. |
+| `COLLECTOR_LOGS_EXPORT_2_WAL_MAX_SEGMENT_AGE` | `logs.export[2].wal-max-segment-age` | signal/shared value | duration from 1m to 720h | Third logs destination: disk records older than this are dropped as expired. |
+| `COLLECTOR_LOGS_EXPORT_2_ENABLE_HTTP2` | `logs.export[2].enable-http2` | signal/shared value | true or false | Third logs destination: negotiate HTTP/2 over TLS. |
+| `COLLECTOR_LOGS_EXPORT_2_RETRY_ON_HTTP_429` | `logs.export[2].retry-on-http-429` | signal/shared value | true or false | Third logs destination: retry HTTP 429; false drops the batch as rate_limited. |
+| `COLLECTOR_LOGS_EXPORT_2_RETRY_MAX_RETRIES` | `logs.export[2].retry-max-retries` | signal/shared value | integer 0 to 1000; 0 needs a RETRY_MAX_ELAPSED_TIME | Third logs destination: total HTTP attempts of one batch (Alloy max_retries). |
+| `COLLECTOR_LOGS_EXPORT_2_PROTOCOL` | `logs.export[2].protocol` | signal/shared value | otlp_http or loki_push | Third logs destination: wire protocol; loki_push sends gzip-able Loki JSON to /loki/api/v1/push. |
+| `COLLECTOR_LOGS_EXPORT_2_EXTERNAL_LABELS_FILE` | `logs.export[2].external-labels-file` | signal/shared value | file of name=value lines, 32 labels, 4 KiB | Third logs destination: static labels added to every log stream. |
+| `COLLECTOR_LOGS_EXPORT_2_BATCH_SIZE` | `logs.export[2].batch-size` | signal/shared value | 1KB to 4MB | Third logs destination: largest log request a destination builds. |
+| `COLLECTOR_LOGS_EXPORT_2_BATCH_WAIT` | `logs.export[2].batch-wait` | signal/shared value | duration from 0s to 1m | Third logs destination: how long a log batch waits to fill after its first entry. |
+| `COLLECTOR_LOGS_EXPORT_2_MAX_STREAMS` | `logs.export[2].max-streams` | signal/shared value | integer 0 to 4096; 0 means no limit | Third logs destination: streams per log request; a full batch is sent, never dropped. |
+| `COLLECTOR_LOGS_EXPORT_3_NAME` | `logs.export[3].name` | signal/shared value | 1 to 128 printable ASCII characters, no spaces | Fourth logs destination: stable queue identity; without it the URL and tenant identify the disk queue. |
+| `COLLECTOR_LOGS_EXPORT_3_QUEUE_MAX_ITEMS` | `logs.export[3].queue-max-items` | signal/shared value | integer 1 to 16384 | Fourth logs destination: queued batches per destination, split evenly between its senders. |
+| `COLLECTOR_LOGS_EXPORT_3_QUEUE_DRAIN_TIMEOUT` | `logs.export[3].queue-drain-timeout` | signal/shared value | duration from 0s to 5m | Fourth logs destination: how long Close keeps sending queued data before it cancels. |
+| `COLLECTOR_LOGS_EXPORT_3_QUEUE_BLOCK_ON_OVERFLOW` | `logs.export[3].queue-block-on-overflow` | signal/shared value | true or false | Fourth logs destination: a full queue blocks SubmitLogs/SubmitTraces; false drops and counts queue_is_full. |
+| `COLLECTOR_LOGS_EXPORT_3_WAL_ENABLED` | `logs.export[3].wal-enabled` | signal/shared value | true or false, matching QUEUE_DIRECTORY | Fourth logs destination: alloy name for the disk queue; must agree with QUEUE_DIRECTORY. |
+| `COLLECTOR_LOGS_EXPORT_3_WAL_MAX_SEGMENT_AGE` | `logs.export[3].wal-max-segment-age` | signal/shared value | duration from 1m to 720h | Fourth logs destination: disk records older than this are dropped as expired. |
+| `COLLECTOR_LOGS_EXPORT_3_ENABLE_HTTP2` | `logs.export[3].enable-http2` | signal/shared value | true or false | Fourth logs destination: negotiate HTTP/2 over TLS. |
+| `COLLECTOR_LOGS_EXPORT_3_RETRY_ON_HTTP_429` | `logs.export[3].retry-on-http-429` | signal/shared value | true or false | Fourth logs destination: retry HTTP 429; false drops the batch as rate_limited. |
+| `COLLECTOR_LOGS_EXPORT_3_RETRY_MAX_RETRIES` | `logs.export[3].retry-max-retries` | signal/shared value | integer 0 to 1000; 0 needs a RETRY_MAX_ELAPSED_TIME | Fourth logs destination: total HTTP attempts of one batch (Alloy max_retries). |
+| `COLLECTOR_LOGS_EXPORT_3_PROTOCOL` | `logs.export[3].protocol` | signal/shared value | otlp_http or loki_push | Fourth logs destination: wire protocol; loki_push sends gzip-able Loki JSON to /loki/api/v1/push. |
+| `COLLECTOR_LOGS_EXPORT_3_EXTERNAL_LABELS_FILE` | `logs.export[3].external-labels-file` | signal/shared value | file of name=value lines, 32 labels, 4 KiB | Fourth logs destination: static labels added to every log stream. |
+| `COLLECTOR_LOGS_EXPORT_3_BATCH_SIZE` | `logs.export[3].batch-size` | signal/shared value | 1KB to 4MB | Fourth logs destination: largest log request a destination builds. |
+| `COLLECTOR_LOGS_EXPORT_3_BATCH_WAIT` | `logs.export[3].batch-wait` | signal/shared value | duration from 0s to 1m | Fourth logs destination: how long a log batch waits to fill after its first entry. |
+| `COLLECTOR_LOGS_EXPORT_3_MAX_STREAMS` | `logs.export[3].max-streams` | signal/shared value | integer 0 to 4096; 0 means no limit | Fourth logs destination: streams per log request; a full batch is sent, never dropped. |
+| `COLLECTOR_TRACES_EXPORT_NAME` | `traces.export.name` | none | 1 to 128 printable ASCII characters, no spaces | Stable queue identity; without it the URL and tenant identify the disk queue. |
+| `COLLECTOR_TRACES_EXPORT_QUEUE_MAX_ITEMS` | `traces.export.queue-max-items` | 1000 | integer 1 to 16384 | Queued batches per destination, split evenly between its senders. |
+| `COLLECTOR_TRACES_EXPORT_QUEUE_DRAIN_TIMEOUT` | `traces.export.queue-drain-timeout` | 15s | duration from 0s to 5m | How long Close keeps sending queued data before it cancels. |
+| `COLLECTOR_TRACES_EXPORT_QUEUE_BLOCK_ON_OVERFLOW` | `traces.export.queue-block-on-overflow` | true | true or false | A full queue blocks SubmitLogs/SubmitTraces; false drops and counts queue_is_full. |
+| `COLLECTOR_TRACES_EXPORT_WAL_ENABLED` | `traces.export.wal-enabled` | QUEUE_DIRECTORY is set | true or false, matching QUEUE_DIRECTORY | Alloy name for the disk queue; must agree with QUEUE_DIRECTORY. |
+| `COLLECTOR_TRACES_EXPORT_WAL_MAX_SEGMENT_AGE` | `traces.export.wal-max-segment-age` | 1h | duration from 1m to 720h | Disk records older than this are dropped as expired. |
+| `COLLECTOR_TRACES_EXPORT_ENABLE_HTTP2` | `traces.export.enable-http2` | true | true or false | Negotiate HTTP/2 over TLS. |
+| `COLLECTOR_TRACES_EXPORT_RETRY_ON_HTTP_429` | `traces.export.retry-on-http-429` | true | true or false | Retry HTTP 429; false drops the batch as rate_limited. |
+| `COLLECTOR_TRACES_EXPORT_RETRY_MAX_RETRIES` | `traces.export.retry-max-retries` | 0 | integer 0 to 1000; 0 needs a RETRY_MAX_ELAPSED_TIME | Total HTTP attempts of one batch (Alloy max_retries). |
+| `COLLECTOR_TRACES_EXPORT_0_NAME` | `traces.export[0].name` | signal/shared value | 1 to 128 printable ASCII characters, no spaces | First traces destination: stable queue identity; without it the URL and tenant identify the disk queue. |
+| `COLLECTOR_TRACES_EXPORT_0_QUEUE_MAX_ITEMS` | `traces.export[0].queue-max-items` | signal/shared value | integer 1 to 16384 | First traces destination: queued batches per destination, split evenly between its senders. |
+| `COLLECTOR_TRACES_EXPORT_0_QUEUE_DRAIN_TIMEOUT` | `traces.export[0].queue-drain-timeout` | signal/shared value | duration from 0s to 5m | First traces destination: how long Close keeps sending queued data before it cancels. |
+| `COLLECTOR_TRACES_EXPORT_0_QUEUE_BLOCK_ON_OVERFLOW` | `traces.export[0].queue-block-on-overflow` | signal/shared value | true or false | First traces destination: a full queue blocks SubmitLogs/SubmitTraces; false drops and counts queue_is_full. |
+| `COLLECTOR_TRACES_EXPORT_0_WAL_ENABLED` | `traces.export[0].wal-enabled` | signal/shared value | true or false, matching QUEUE_DIRECTORY | First traces destination: alloy name for the disk queue; must agree with QUEUE_DIRECTORY. |
+| `COLLECTOR_TRACES_EXPORT_0_WAL_MAX_SEGMENT_AGE` | `traces.export[0].wal-max-segment-age` | signal/shared value | duration from 1m to 720h | First traces destination: disk records older than this are dropped as expired. |
+| `COLLECTOR_TRACES_EXPORT_0_ENABLE_HTTP2` | `traces.export[0].enable-http2` | signal/shared value | true or false | First traces destination: negotiate HTTP/2 over TLS. |
+| `COLLECTOR_TRACES_EXPORT_0_RETRY_ON_HTTP_429` | `traces.export[0].retry-on-http-429` | signal/shared value | true or false | First traces destination: retry HTTP 429; false drops the batch as rate_limited. |
+| `COLLECTOR_TRACES_EXPORT_0_RETRY_MAX_RETRIES` | `traces.export[0].retry-max-retries` | signal/shared value | integer 0 to 1000; 0 needs a RETRY_MAX_ELAPSED_TIME | First traces destination: total HTTP attempts of one batch (Alloy max_retries). |
+| `COLLECTOR_TRACES_EXPORT_1_NAME` | `traces.export[1].name` | signal/shared value | 1 to 128 printable ASCII characters, no spaces | Second traces destination: stable queue identity; without it the URL and tenant identify the disk queue. |
+| `COLLECTOR_TRACES_EXPORT_1_QUEUE_MAX_ITEMS` | `traces.export[1].queue-max-items` | signal/shared value | integer 1 to 16384 | Second traces destination: queued batches per destination, split evenly between its senders. |
+| `COLLECTOR_TRACES_EXPORT_1_QUEUE_DRAIN_TIMEOUT` | `traces.export[1].queue-drain-timeout` | signal/shared value | duration from 0s to 5m | Second traces destination: how long Close keeps sending queued data before it cancels. |
+| `COLLECTOR_TRACES_EXPORT_1_QUEUE_BLOCK_ON_OVERFLOW` | `traces.export[1].queue-block-on-overflow` | signal/shared value | true or false | Second traces destination: a full queue blocks SubmitLogs/SubmitTraces; false drops and counts queue_is_full. |
+| `COLLECTOR_TRACES_EXPORT_1_WAL_ENABLED` | `traces.export[1].wal-enabled` | signal/shared value | true or false, matching QUEUE_DIRECTORY | Second traces destination: alloy name for the disk queue; must agree with QUEUE_DIRECTORY. |
+| `COLLECTOR_TRACES_EXPORT_1_WAL_MAX_SEGMENT_AGE` | `traces.export[1].wal-max-segment-age` | signal/shared value | duration from 1m to 720h | Second traces destination: disk records older than this are dropped as expired. |
+| `COLLECTOR_TRACES_EXPORT_1_ENABLE_HTTP2` | `traces.export[1].enable-http2` | signal/shared value | true or false | Second traces destination: negotiate HTTP/2 over TLS. |
+| `COLLECTOR_TRACES_EXPORT_1_RETRY_ON_HTTP_429` | `traces.export[1].retry-on-http-429` | signal/shared value | true or false | Second traces destination: retry HTTP 429; false drops the batch as rate_limited. |
+| `COLLECTOR_TRACES_EXPORT_1_RETRY_MAX_RETRIES` | `traces.export[1].retry-max-retries` | signal/shared value | integer 0 to 1000; 0 needs a RETRY_MAX_ELAPSED_TIME | Second traces destination: total HTTP attempts of one batch (Alloy max_retries). |
+| `COLLECTOR_TRACES_EXPORT_2_NAME` | `traces.export[2].name` | signal/shared value | 1 to 128 printable ASCII characters, no spaces | Third traces destination: stable queue identity; without it the URL and tenant identify the disk queue. |
+| `COLLECTOR_TRACES_EXPORT_2_QUEUE_MAX_ITEMS` | `traces.export[2].queue-max-items` | signal/shared value | integer 1 to 16384 | Third traces destination: queued batches per destination, split evenly between its senders. |
+| `COLLECTOR_TRACES_EXPORT_2_QUEUE_DRAIN_TIMEOUT` | `traces.export[2].queue-drain-timeout` | signal/shared value | duration from 0s to 5m | Third traces destination: how long Close keeps sending queued data before it cancels. |
+| `COLLECTOR_TRACES_EXPORT_2_QUEUE_BLOCK_ON_OVERFLOW` | `traces.export[2].queue-block-on-overflow` | signal/shared value | true or false | Third traces destination: a full queue blocks SubmitLogs/SubmitTraces; false drops and counts queue_is_full. |
+| `COLLECTOR_TRACES_EXPORT_2_WAL_ENABLED` | `traces.export[2].wal-enabled` | signal/shared value | true or false, matching QUEUE_DIRECTORY | Third traces destination: alloy name for the disk queue; must agree with QUEUE_DIRECTORY. |
+| `COLLECTOR_TRACES_EXPORT_2_WAL_MAX_SEGMENT_AGE` | `traces.export[2].wal-max-segment-age` | signal/shared value | duration from 1m to 720h | Third traces destination: disk records older than this are dropped as expired. |
+| `COLLECTOR_TRACES_EXPORT_2_ENABLE_HTTP2` | `traces.export[2].enable-http2` | signal/shared value | true or false | Third traces destination: negotiate HTTP/2 over TLS. |
+| `COLLECTOR_TRACES_EXPORT_2_RETRY_ON_HTTP_429` | `traces.export[2].retry-on-http-429` | signal/shared value | true or false | Third traces destination: retry HTTP 429; false drops the batch as rate_limited. |
+| `COLLECTOR_TRACES_EXPORT_2_RETRY_MAX_RETRIES` | `traces.export[2].retry-max-retries` | signal/shared value | integer 0 to 1000; 0 needs a RETRY_MAX_ELAPSED_TIME | Third traces destination: total HTTP attempts of one batch (Alloy max_retries). |
+| `COLLECTOR_TRACES_EXPORT_3_NAME` | `traces.export[3].name` | signal/shared value | 1 to 128 printable ASCII characters, no spaces | Fourth traces destination: stable queue identity; without it the URL and tenant identify the disk queue. |
+| `COLLECTOR_TRACES_EXPORT_3_QUEUE_MAX_ITEMS` | `traces.export[3].queue-max-items` | signal/shared value | integer 1 to 16384 | Fourth traces destination: queued batches per destination, split evenly between its senders. |
+| `COLLECTOR_TRACES_EXPORT_3_QUEUE_DRAIN_TIMEOUT` | `traces.export[3].queue-drain-timeout` | signal/shared value | duration from 0s to 5m | Fourth traces destination: how long Close keeps sending queued data before it cancels. |
+| `COLLECTOR_TRACES_EXPORT_3_QUEUE_BLOCK_ON_OVERFLOW` | `traces.export[3].queue-block-on-overflow` | signal/shared value | true or false | Fourth traces destination: a full queue blocks SubmitLogs/SubmitTraces; false drops and counts queue_is_full. |
+| `COLLECTOR_TRACES_EXPORT_3_WAL_ENABLED` | `traces.export[3].wal-enabled` | signal/shared value | true or false, matching QUEUE_DIRECTORY | Fourth traces destination: alloy name for the disk queue; must agree with QUEUE_DIRECTORY. |
+| `COLLECTOR_TRACES_EXPORT_3_WAL_MAX_SEGMENT_AGE` | `traces.export[3].wal-max-segment-age` | signal/shared value | duration from 1m to 720h | Fourth traces destination: disk records older than this are dropped as expired. |
+| `COLLECTOR_TRACES_EXPORT_3_ENABLE_HTTP2` | `traces.export[3].enable-http2` | signal/shared value | true or false | Fourth traces destination: negotiate HTTP/2 over TLS. |
+| `COLLECTOR_TRACES_EXPORT_3_RETRY_ON_HTTP_429` | `traces.export[3].retry-on-http-429` | signal/shared value | true or false | Fourth traces destination: retry HTTP 429; false drops the batch as rate_limited. |
+| `COLLECTOR_TRACES_EXPORT_3_RETRY_MAX_RETRIES` | `traces.export[3].retry-max-retries` | signal/shared value | integer 0 to 1000; 0 needs a RETRY_MAX_ELAPSED_TIME | Fourth traces destination: total HTTP attempts of one batch (Alloy max_retries). |
+| `COLLECTOR_METRICS_EXPORT_NAME` | `metrics.export.name` | none | 1 to 128 printable ASCII characters, no spaces | Stable queue identity; without it the URL and tenant identify the disk queue. |
+| `COLLECTOR_METRICS_EXPORT_QUEUE_MAX_ITEMS` | `metrics.export.queue-max-items` | 4096 | integer 1 to 16384 | Queued batches per destination, split evenly between its senders. |
+| `COLLECTOR_METRICS_EXPORT_QUEUE_DRAIN_TIMEOUT` | `metrics.export.queue-drain-timeout` | 15s | duration from 0s to 5m | How long Close keeps sending queued data before it cancels. |
+| `COLLECTOR_METRICS_EXPORT_QUEUE_BLOCK_ON_OVERFLOW` | `metrics.export.queue-block-on-overflow` | true | true or false | A full queue blocks SubmitLogs/SubmitTraces; false drops and counts queue_is_full. |
+| `COLLECTOR_METRICS_EXPORT_WAL_ENABLED` | `metrics.export.wal-enabled` | QUEUE_DIRECTORY is set | true or false, matching QUEUE_DIRECTORY | Alloy name for the disk queue; must agree with QUEUE_DIRECTORY. |
+| `COLLECTOR_METRICS_EXPORT_WAL_MAX_SEGMENT_AGE` | `metrics.export.wal-max-segment-age` | 1h | duration from 1m to 720h | Disk records older than this are dropped as expired. |
+| `COLLECTOR_METRICS_EXPORT_ENABLE_HTTP2` | `metrics.export.enable-http2` | true | true or false | Negotiate HTTP/2 over TLS. |
+| `COLLECTOR_METRICS_EXPORT_RETRY_ON_HTTP_429` | `metrics.export.retry-on-http-429` | true | true or false | Retry HTTP 429; false drops the batch as rate_limited. |
+| `COLLECTOR_METRICS_EXPORT_RETRY_MAX_RETRIES` | `metrics.export.retry-max-retries` | 0 | integer 0 to 1000; 0 needs a RETRY_MAX_ELAPSED_TIME | Total HTTP attempts of one batch (Alloy max_retries). |
+| `COLLECTOR_METRICS_EXPORT_0_NAME` | `metrics.export[0].name` | signal/shared value | 1 to 128 printable ASCII characters, no spaces | First metrics destination: stable queue identity; without it the URL and tenant identify the disk queue. |
+| `COLLECTOR_METRICS_EXPORT_0_QUEUE_MAX_ITEMS` | `metrics.export[0].queue-max-items` | signal/shared value | integer 1 to 16384 | First metrics destination: queued batches per destination, split evenly between its senders. |
+| `COLLECTOR_METRICS_EXPORT_0_QUEUE_DRAIN_TIMEOUT` | `metrics.export[0].queue-drain-timeout` | signal/shared value | duration from 0s to 5m | First metrics destination: how long Close keeps sending queued data before it cancels. |
+| `COLLECTOR_METRICS_EXPORT_0_QUEUE_BLOCK_ON_OVERFLOW` | `metrics.export[0].queue-block-on-overflow` | signal/shared value | true or false | First metrics destination: a full queue blocks SubmitLogs/SubmitTraces; false drops and counts queue_is_full. |
+| `COLLECTOR_METRICS_EXPORT_0_WAL_ENABLED` | `metrics.export[0].wal-enabled` | signal/shared value | true or false, matching QUEUE_DIRECTORY | First metrics destination: alloy name for the disk queue; must agree with QUEUE_DIRECTORY. |
+| `COLLECTOR_METRICS_EXPORT_0_WAL_MAX_SEGMENT_AGE` | `metrics.export[0].wal-max-segment-age` | signal/shared value | duration from 1m to 720h | First metrics destination: disk records older than this are dropped as expired. |
+| `COLLECTOR_METRICS_EXPORT_0_ENABLE_HTTP2` | `metrics.export[0].enable-http2` | signal/shared value | true or false | First metrics destination: negotiate HTTP/2 over TLS. |
+| `COLLECTOR_METRICS_EXPORT_0_RETRY_ON_HTTP_429` | `metrics.export[0].retry-on-http-429` | signal/shared value | true or false | First metrics destination: retry HTTP 429; false drops the batch as rate_limited. |
+| `COLLECTOR_METRICS_EXPORT_0_RETRY_MAX_RETRIES` | `metrics.export[0].retry-max-retries` | signal/shared value | integer 0 to 1000; 0 needs a RETRY_MAX_ELAPSED_TIME | First metrics destination: total HTTP attempts of one batch (Alloy max_retries). |
+| `COLLECTOR_METRICS_EXPORT_1_NAME` | `metrics.export[1].name` | signal/shared value | 1 to 128 printable ASCII characters, no spaces | Second metrics destination: stable queue identity; without it the URL and tenant identify the disk queue. |
+| `COLLECTOR_METRICS_EXPORT_1_QUEUE_MAX_ITEMS` | `metrics.export[1].queue-max-items` | signal/shared value | integer 1 to 16384 | Second metrics destination: queued batches per destination, split evenly between its senders. |
+| `COLLECTOR_METRICS_EXPORT_1_QUEUE_DRAIN_TIMEOUT` | `metrics.export[1].queue-drain-timeout` | signal/shared value | duration from 0s to 5m | Second metrics destination: how long Close keeps sending queued data before it cancels. |
+| `COLLECTOR_METRICS_EXPORT_1_QUEUE_BLOCK_ON_OVERFLOW` | `metrics.export[1].queue-block-on-overflow` | signal/shared value | true or false | Second metrics destination: a full queue blocks SubmitLogs/SubmitTraces; false drops and counts queue_is_full. |
+| `COLLECTOR_METRICS_EXPORT_1_WAL_ENABLED` | `metrics.export[1].wal-enabled` | signal/shared value | true or false, matching QUEUE_DIRECTORY | Second metrics destination: alloy name for the disk queue; must agree with QUEUE_DIRECTORY. |
+| `COLLECTOR_METRICS_EXPORT_1_WAL_MAX_SEGMENT_AGE` | `metrics.export[1].wal-max-segment-age` | signal/shared value | duration from 1m to 720h | Second metrics destination: disk records older than this are dropped as expired. |
+| `COLLECTOR_METRICS_EXPORT_1_ENABLE_HTTP2` | `metrics.export[1].enable-http2` | signal/shared value | true or false | Second metrics destination: negotiate HTTP/2 over TLS. |
+| `COLLECTOR_METRICS_EXPORT_1_RETRY_ON_HTTP_429` | `metrics.export[1].retry-on-http-429` | signal/shared value | true or false | Second metrics destination: retry HTTP 429; false drops the batch as rate_limited. |
+| `COLLECTOR_METRICS_EXPORT_1_RETRY_MAX_RETRIES` | `metrics.export[1].retry-max-retries` | signal/shared value | integer 0 to 1000; 0 needs a RETRY_MAX_ELAPSED_TIME | Second metrics destination: total HTTP attempts of one batch (Alloy max_retries). |
+| `COLLECTOR_METRICS_EXPORT_2_NAME` | `metrics.export[2].name` | signal/shared value | 1 to 128 printable ASCII characters, no spaces | Third metrics destination: stable queue identity; without it the URL and tenant identify the disk queue. |
+| `COLLECTOR_METRICS_EXPORT_2_QUEUE_MAX_ITEMS` | `metrics.export[2].queue-max-items` | signal/shared value | integer 1 to 16384 | Third metrics destination: queued batches per destination, split evenly between its senders. |
+| `COLLECTOR_METRICS_EXPORT_2_QUEUE_DRAIN_TIMEOUT` | `metrics.export[2].queue-drain-timeout` | signal/shared value | duration from 0s to 5m | Third metrics destination: how long Close keeps sending queued data before it cancels. |
+| `COLLECTOR_METRICS_EXPORT_2_QUEUE_BLOCK_ON_OVERFLOW` | `metrics.export[2].queue-block-on-overflow` | signal/shared value | true or false | Third metrics destination: a full queue blocks SubmitLogs/SubmitTraces; false drops and counts queue_is_full. |
+| `COLLECTOR_METRICS_EXPORT_2_WAL_ENABLED` | `metrics.export[2].wal-enabled` | signal/shared value | true or false, matching QUEUE_DIRECTORY | Third metrics destination: alloy name for the disk queue; must agree with QUEUE_DIRECTORY. |
+| `COLLECTOR_METRICS_EXPORT_2_WAL_MAX_SEGMENT_AGE` | `metrics.export[2].wal-max-segment-age` | signal/shared value | duration from 1m to 720h | Third metrics destination: disk records older than this are dropped as expired. |
+| `COLLECTOR_METRICS_EXPORT_2_ENABLE_HTTP2` | `metrics.export[2].enable-http2` | signal/shared value | true or false | Third metrics destination: negotiate HTTP/2 over TLS. |
+| `COLLECTOR_METRICS_EXPORT_2_RETRY_ON_HTTP_429` | `metrics.export[2].retry-on-http-429` | signal/shared value | true or false | Third metrics destination: retry HTTP 429; false drops the batch as rate_limited. |
+| `COLLECTOR_METRICS_EXPORT_2_RETRY_MAX_RETRIES` | `metrics.export[2].retry-max-retries` | signal/shared value | integer 0 to 1000; 0 needs a RETRY_MAX_ELAPSED_TIME | Third metrics destination: total HTTP attempts of one batch (Alloy max_retries). |
+| `COLLECTOR_METRICS_EXPORT_3_NAME` | `metrics.export[3].name` | signal/shared value | 1 to 128 printable ASCII characters, no spaces | Fourth metrics destination: stable queue identity; without it the URL and tenant identify the disk queue. |
+| `COLLECTOR_METRICS_EXPORT_3_QUEUE_MAX_ITEMS` | `metrics.export[3].queue-max-items` | signal/shared value | integer 1 to 16384 | Fourth metrics destination: queued batches per destination, split evenly between its senders. |
+| `COLLECTOR_METRICS_EXPORT_3_QUEUE_DRAIN_TIMEOUT` | `metrics.export[3].queue-drain-timeout` | signal/shared value | duration from 0s to 5m | Fourth metrics destination: how long Close keeps sending queued data before it cancels. |
+| `COLLECTOR_METRICS_EXPORT_3_QUEUE_BLOCK_ON_OVERFLOW` | `metrics.export[3].queue-block-on-overflow` | signal/shared value | true or false | Fourth metrics destination: a full queue blocks SubmitLogs/SubmitTraces; false drops and counts queue_is_full. |
+| `COLLECTOR_METRICS_EXPORT_3_WAL_ENABLED` | `metrics.export[3].wal-enabled` | signal/shared value | true or false, matching QUEUE_DIRECTORY | Fourth metrics destination: alloy name for the disk queue; must agree with QUEUE_DIRECTORY. |
+| `COLLECTOR_METRICS_EXPORT_3_WAL_MAX_SEGMENT_AGE` | `metrics.export[3].wal-max-segment-age` | signal/shared value | duration from 1m to 720h | Fourth metrics destination: disk records older than this are dropped as expired. |
+| `COLLECTOR_METRICS_EXPORT_3_ENABLE_HTTP2` | `metrics.export[3].enable-http2` | signal/shared value | true or false | Fourth metrics destination: negotiate HTTP/2 over TLS. |
+| `COLLECTOR_METRICS_EXPORT_3_RETRY_ON_HTTP_429` | `metrics.export[3].retry-on-http-429` | signal/shared value | true or false | Fourth metrics destination: retry HTTP 429; false drops the batch as rate_limited. |
+| `COLLECTOR_METRICS_EXPORT_3_RETRY_MAX_RETRIES` | `metrics.export[3].retry-max-retries` | signal/shared value | integer 0 to 1000; 0 needs a RETRY_MAX_ELAPSED_TIME | Fourth metrics destination: total HTTP attempts of one batch (Alloy max_retries). |
+
 ## Settings
 
 ### Delivery reliability settings
-| `COLLECTOR_EXPORT_RETRY_INITIAL_INTERVAL` | `export.retry-initial-interval` | 5s | configured destination value | Delivery setting. |
-| `COLLECTOR_EXPORT_RETRY_MAX_INTERVAL` | `export.retry-max-interval` | 30s | configured destination value | Delivery setting. |
-| `COLLECTOR_EXPORT_RETRY_MAX_ELAPSED_TIME` | `export.retry-max-elapsed-time` | 5m | configured destination value | Delivery setting. |
-| `COLLECTOR_EXPORT_SENDERS` | `export.senders` | 4 | configured destination value | Delivery setting. |
+
+| Variable | Property | Default | Allowed values | Meaning |
+| --- | --- | --- | --- | --- |
+| `COLLECTOR_EXPORT_RETRY_ENABLED` | `export.retry-enabled` | true | true or false | Delivery setting. |
+| `COLLECTOR_EXPORT_RETRY_INITIAL_INTERVAL` | `export.retry-initial-interval` | per signal | configured destination value | Delivery setting. |
+| `COLLECTOR_EXPORT_RETRY_MAX_INTERVAL` | `export.retry-max-interval` | per signal | configured destination value | Delivery setting. |
+| `COLLECTOR_EXPORT_RETRY_MAX_ELAPSED_TIME` | `export.retry-max-elapsed-time` | per signal | configured destination value | Delivery setting. |
+| `COLLECTOR_EXPORT_SENDERS` | `export.senders` | per signal | configured destination value | Delivery setting. |
 | `COLLECTOR_LOGS_EXPORT_RETRY_ENABLED` | `logs.retry-enabled` | true | configured destination value | Delivery setting. |
-| `COLLECTOR_LOGS_EXPORT_RETRY_INITIAL_INTERVAL` | `logs.retry-initial-interval` | 5s | configured destination value | Delivery setting. |
-| `COLLECTOR_LOGS_EXPORT_RETRY_MAX_INTERVAL` | `logs.retry-max-interval` | 30s | configured destination value | Delivery setting. |
-| `COLLECTOR_LOGS_EXPORT_RETRY_MAX_ELAPSED_TIME` | `logs.retry-max-elapsed-time` | 5m | configured destination value | Delivery setting. |
-| `COLLECTOR_LOGS_EXPORT_SENDERS` | `logs.senders` | 4 | configured destination value | Delivery setting. |
+| `COLLECTOR_LOGS_EXPORT_RETRY_INITIAL_INTERVAL` | `logs.retry-initial-interval` | 500ms | configured destination value | Delivery setting. |
+| `COLLECTOR_LOGS_EXPORT_RETRY_MAX_INTERVAL` | `logs.retry-max-interval` | 5m | configured destination value | Delivery setting. |
+| `COLLECTOR_LOGS_EXPORT_RETRY_MAX_ELAPSED_TIME` | `logs.retry-max-elapsed-time` | 0s | configured destination value | Delivery setting. |
+| `COLLECTOR_LOGS_EXPORT_SENDERS` | `logs.senders` | 1 | configured destination value | Delivery setting. |
 | `COLLECTOR_LOGS_EXPORT_0_RETRY_ENABLED` | `logs.export[0].retry-enabled` | fallback/default | configured destination value | Delivery setting. |
 | `COLLECTOR_LOGS_EXPORT_0_RETRY_INITIAL_INTERVAL` | `logs.export[0].retry-initial-interval` | fallback/default | configured destination value | Delivery setting. |
 | `COLLECTOR_LOGS_EXPORT_0_RETRY_MAX_INTERVAL` | `logs.export[0].retry-max-interval` | fallback/default | configured destination value | Delivery setting. |
@@ -393,7 +971,7 @@ trace may arrive twice when the application retries because Log Sentinel did not
 | `COLLECTOR_TRACES_EXPORT_RETRY_INITIAL_INTERVAL` | `traces.retry-initial-interval` | 5s | configured destination value | Delivery setting. |
 | `COLLECTOR_TRACES_EXPORT_RETRY_MAX_INTERVAL` | `traces.retry-max-interval` | 30s | configured destination value | Delivery setting. |
 | `COLLECTOR_TRACES_EXPORT_RETRY_MAX_ELAPSED_TIME` | `traces.retry-max-elapsed-time` | 5m | configured destination value | Delivery setting. |
-| `COLLECTOR_TRACES_EXPORT_SENDERS` | `traces.senders` | 4 | configured destination value | Delivery setting. |
+| `COLLECTOR_TRACES_EXPORT_SENDERS` | `traces.senders` | 10 | configured destination value | Delivery setting. |
 | `COLLECTOR_TRACES_EXPORT_0_RETRY_ENABLED` | `traces.export[0].retry-enabled` | fallback/default | configured destination value | Delivery setting. |
 | `COLLECTOR_TRACES_EXPORT_0_RETRY_INITIAL_INTERVAL` | `traces.export[0].retry-initial-interval` | fallback/default | configured destination value | Delivery setting. |
 | `COLLECTOR_TRACES_EXPORT_0_RETRY_MAX_INTERVAL` | `traces.export[0].retry-max-interval` | fallback/default | configured destination value | Delivery setting. |
@@ -440,90 +1018,7 @@ trace may arrive twice when the application retries because Log Sentinel did not
 | `COLLECTOR_METRICS_EXPORT_3_RETRY_MAX_ELAPSED_TIME` | `metrics.export[3].retry-max-elapsed-time` | fallback/default | configured destination value | Delivery setting. |
 | `COLLECTOR_METRICS_EXPORT_3_SENDERS` | `metrics.export[3].senders` | fallback/default | configured destination value | Delivery setting. |
 
-Retry settings use destination to signal to shared fallback. Durations use units such as 5s; RETRY_MAX_ELAPSED_TIME=0s retries forever.
-
-| Variable | Property | Default | Allowed values | Meaning |
-| --- | --- | --- | --- | --- |
-| `COLLECTOR_EXPORT_RETRY_ENABLED` | `export.retry-enabled` | true | configured destination value | Delivery setting. |
-| `COLLECTOR_EXPORT_RETRY_INITIAL_INTERVAL` | export.retry-initial-interval | 5s | configured destination value | Delivery setting. |
-| `COLLECTOR_EXPORT_RETRY_MAX_INTERVAL` | export.retry-max-interval | 30s | configured destination value | Delivery setting. |
-| `COLLECTOR_EXPORT_RETRY_MAX_ELAPSED_TIME` | export.retry-max-elapsed-time | 5m | configured destination value | Delivery setting. |
-| `COLLECTOR_EXPORT_SENDERS` | export.senders | 4 | configured destination value | Delivery setting. |
-| `COLLECTOR_LOGS_EXPORT_RETRY_ENABLED` | logs.retry-enabled | true | configured destination value | Delivery setting. |
-| `COLLECTOR_LOGS_EXPORT_RETRY_INITIAL_INTERVAL` | logs.retry-initial-interval | 5s | configured destination value | Delivery setting. |
-| `COLLECTOR_LOGS_EXPORT_RETRY_MAX_INTERVAL` | logs.retry-max-interval | 30s | configured destination value | Delivery setting. |
-| `COLLECTOR_LOGS_EXPORT_RETRY_MAX_ELAPSED_TIME` | logs.retry-max-elapsed-time | 5m | configured destination value | Delivery setting. |
-| `COLLECTOR_LOGS_EXPORT_SENDERS` | logs.senders | 4 | configured destination value | Delivery setting. |
-| `COLLECTOR_LOGS_EXPORT_0_RETRY_ENABLED` | logs.export[0].retry-enabled | fallback/default | configured destination value | Delivery setting. |
-| `COLLECTOR_LOGS_EXPORT_0_RETRY_INITIAL_INTERVAL` | logs.export[0].retry-initial-interval | fallback/default | configured destination value | Delivery setting. |
-| `COLLECTOR_LOGS_EXPORT_0_RETRY_MAX_INTERVAL` | logs.export[0].retry-max-interval | fallback/default | configured destination value | Delivery setting. |
-| `COLLECTOR_LOGS_EXPORT_0_RETRY_MAX_ELAPSED_TIME` | logs.export[0].retry-max-elapsed-time | fallback/default | configured destination value | Delivery setting. |
-| `COLLECTOR_LOGS_EXPORT_0_SENDERS` | logs.export[0].senders | fallback/default | configured destination value | Delivery setting. |
-| `COLLECTOR_LOGS_EXPORT_1_RETRY_ENABLED` | logs.export[1].retry-enabled | fallback/default | configured destination value | Delivery setting. |
-| `COLLECTOR_LOGS_EXPORT_1_RETRY_INITIAL_INTERVAL` | logs.export[1].retry-initial-interval | fallback/default | configured destination value | Delivery setting. |
-| `COLLECTOR_LOGS_EXPORT_1_RETRY_MAX_INTERVAL` | logs.export[1].retry-max-interval | fallback/default | configured destination value | Delivery setting. |
-| `COLLECTOR_LOGS_EXPORT_1_RETRY_MAX_ELAPSED_TIME` | logs.export[1].retry-max-elapsed-time | fallback/default | configured destination value | Delivery setting. |
-| `COLLECTOR_LOGS_EXPORT_1_SENDERS` | logs.export[1].senders | fallback/default | configured destination value | Delivery setting. |
-| `COLLECTOR_LOGS_EXPORT_2_RETRY_ENABLED` | logs.export[2].retry-enabled | fallback/default | configured destination value | Delivery setting. |
-| `COLLECTOR_LOGS_EXPORT_2_RETRY_INITIAL_INTERVAL` | logs.export[2].retry-initial-interval | fallback/default | configured destination value | Delivery setting. |
-| `COLLECTOR_LOGS_EXPORT_2_RETRY_MAX_INTERVAL` | logs.export[2].retry-max-interval | fallback/default | configured destination value | Delivery setting. |
-| `COLLECTOR_LOGS_EXPORT_2_RETRY_MAX_ELAPSED_TIME` | logs.export[2].retry-max-elapsed-time | fallback/default | configured destination value | Delivery setting. |
-| `COLLECTOR_LOGS_EXPORT_2_SENDERS` | logs.export[2].senders | fallback/default | configured destination value | Delivery setting. |
-| `COLLECTOR_LOGS_EXPORT_3_RETRY_ENABLED` | logs.export[3].retry-enabled | fallback/default | configured destination value | Delivery setting. |
-| `COLLECTOR_LOGS_EXPORT_3_RETRY_INITIAL_INTERVAL` | logs.export[3].retry-initial-interval | fallback/default | configured destination value | Delivery setting. |
-| `COLLECTOR_LOGS_EXPORT_3_RETRY_MAX_INTERVAL` | logs.export[3].retry-max-interval | fallback/default | configured destination value | Delivery setting. |
-| `COLLECTOR_LOGS_EXPORT_3_RETRY_MAX_ELAPSED_TIME` | logs.export[3].retry-max-elapsed-time | fallback/default | configured destination value | Delivery setting. |
-| `COLLECTOR_LOGS_EXPORT_3_SENDERS` | logs.export[3].senders | fallback/default | configured destination value | Delivery setting. |
-| `COLLECTOR_TRACES_EXPORT_RETRY_ENABLED` | traces.retry-enabled | true | configured destination value | Delivery setting. |
-| `COLLECTOR_TRACES_EXPORT_RETRY_INITIAL_INTERVAL` | traces.retry-initial-interval | 5s | configured destination value | Delivery setting. |
-| `COLLECTOR_TRACES_EXPORT_RETRY_MAX_INTERVAL` | traces.retry-max-interval | 30s | configured destination value | Delivery setting. |
-| `COLLECTOR_TRACES_EXPORT_RETRY_MAX_ELAPSED_TIME` | traces.retry-max-elapsed-time | 5m | configured destination value | Delivery setting. |
-| `COLLECTOR_TRACES_EXPORT_SENDERS` | traces.senders | 4 | configured destination value | Delivery setting. |
-| `COLLECTOR_TRACES_EXPORT_0_RETRY_ENABLED` | traces.export[0].retry-enabled | fallback/default | configured destination value | Delivery setting. |
-| `COLLECTOR_TRACES_EXPORT_0_RETRY_INITIAL_INTERVAL` | traces.export[0].retry-initial-interval | fallback/default | configured destination value | Delivery setting. |
-| `COLLECTOR_TRACES_EXPORT_0_RETRY_MAX_INTERVAL` | traces.export[0].retry-max-interval | fallback/default | configured destination value | Delivery setting. |
-| `COLLECTOR_TRACES_EXPORT_0_RETRY_MAX_ELAPSED_TIME` | traces.export[0].retry-max-elapsed-time | fallback/default | configured destination value | Delivery setting. |
-| `COLLECTOR_TRACES_EXPORT_0_SENDERS` | traces.export[0].senders | fallback/default | configured destination value | Delivery setting. |
-| `COLLECTOR_TRACES_EXPORT_1_RETRY_ENABLED` | traces.export[1].retry-enabled | fallback/default | configured destination value | Delivery setting. |
-| `COLLECTOR_TRACES_EXPORT_1_RETRY_INITIAL_INTERVAL` | traces.export[1].retry-initial-interval | fallback/default | configured destination value | Delivery setting. |
-| `COLLECTOR_TRACES_EXPORT_1_RETRY_MAX_INTERVAL` | traces.export[1].retry-max-interval | fallback/default | configured destination value | Delivery setting. |
-| `COLLECTOR_TRACES_EXPORT_1_RETRY_MAX_ELAPSED_TIME` | traces.export[1].retry-max-elapsed-time | fallback/default | configured destination value | Delivery setting. |
-| `COLLECTOR_TRACES_EXPORT_1_SENDERS` | traces.export[1].senders | fallback/default | configured destination value | Delivery setting. |
-| `COLLECTOR_TRACES_EXPORT_2_RETRY_ENABLED` | traces.export[2].retry-enabled | fallback/default | configured destination value | Delivery setting. |
-| `COLLECTOR_TRACES_EXPORT_2_RETRY_INITIAL_INTERVAL` | traces.export[2].retry-initial-interval | fallback/default | configured destination value | Delivery setting. |
-| `COLLECTOR_TRACES_EXPORT_2_RETRY_MAX_INTERVAL` | traces.export[2].retry-max-interval | fallback/default | configured destination value | Delivery setting. |
-| `COLLECTOR_TRACES_EXPORT_2_RETRY_MAX_ELAPSED_TIME` | traces.export[2].retry-max-elapsed-time | fallback/default | configured destination value | Delivery setting. |
-| `COLLECTOR_TRACES_EXPORT_2_SENDERS` | traces.export[2].senders | fallback/default | configured destination value | Delivery setting. |
-| `COLLECTOR_TRACES_EXPORT_3_RETRY_ENABLED` | traces.export[3].retry-enabled | fallback/default | configured destination value | Delivery setting. |
-| `COLLECTOR_TRACES_EXPORT_3_RETRY_INITIAL_INTERVAL` | traces.export[3].retry-initial-interval | fallback/default | configured destination value | Delivery setting. |
-| `COLLECTOR_TRACES_EXPORT_3_RETRY_MAX_INTERVAL` | traces.export[3].retry-max-interval | fallback/default | configured destination value | Delivery setting. |
-| `COLLECTOR_TRACES_EXPORT_3_RETRY_MAX_ELAPSED_TIME` | traces.export[3].retry-max-elapsed-time | fallback/default | configured destination value | Delivery setting. |
-| `COLLECTOR_TRACES_EXPORT_3_SENDERS` | traces.export[3].senders | fallback/default | configured destination value | Delivery setting. |
-| `COLLECTOR_METRICS_EXPORT_RETRY_ENABLED` | metrics.retry-enabled | true | configured destination value | Delivery setting. |
-| `COLLECTOR_METRICS_EXPORT_RETRY_INITIAL_INTERVAL` | metrics.retry-initial-interval | 5s | configured destination value | Delivery setting. |
-| `COLLECTOR_METRICS_EXPORT_RETRY_MAX_INTERVAL` | metrics.retry-max-interval | 30s | configured destination value | Delivery setting. |
-| `COLLECTOR_METRICS_EXPORT_RETRY_MAX_ELAPSED_TIME` | metrics.retry-max-elapsed-time | 5m | configured destination value | Delivery setting. |
-| `COLLECTOR_METRICS_EXPORT_SENDERS` | metrics.senders | 4 | configured destination value | Delivery setting. |
-| `COLLECTOR_METRICS_EXPORT_0_RETRY_ENABLED` | metrics.export[0].retry-enabled | fallback/default | configured destination value | Delivery setting. |
-| `COLLECTOR_METRICS_EXPORT_0_RETRY_INITIAL_INTERVAL` | metrics.export[0].retry-initial-interval | fallback/default | configured destination value | Delivery setting. |
-| `COLLECTOR_METRICS_EXPORT_0_RETRY_MAX_INTERVAL` | metrics.export[0].retry-max-interval | fallback/default | configured destination value | Delivery setting. |
-| `COLLECTOR_METRICS_EXPORT_0_RETRY_MAX_ELAPSED_TIME` | metrics.export[0].retry-max-elapsed-time | fallback/default | configured destination value | Delivery setting. |
-| `COLLECTOR_METRICS_EXPORT_0_SENDERS` | metrics.export[0].senders | fallback/default | configured destination value | Delivery setting. |
-| `COLLECTOR_METRICS_EXPORT_1_RETRY_ENABLED` | metrics.export[1].retry-enabled | fallback/default | configured destination value | Delivery setting. |
-| `COLLECTOR_METRICS_EXPORT_1_RETRY_INITIAL_INTERVAL` | metrics.export[1].retry-initial-interval | fallback/default | configured destination value | Delivery setting. |
-| `COLLECTOR_METRICS_EXPORT_1_RETRY_MAX_INTERVAL` | metrics.export[1].retry-max-interval | fallback/default | configured destination value | Delivery setting. |
-| `COLLECTOR_METRICS_EXPORT_1_RETRY_MAX_ELAPSED_TIME` | metrics.export[1].retry-max-elapsed-time | fallback/default | configured destination value | Delivery setting. |
-| `COLLECTOR_METRICS_EXPORT_1_SENDERS` | metrics.export[1].senders | fallback/default | configured destination value | Delivery setting. |
-| `COLLECTOR_METRICS_EXPORT_2_RETRY_ENABLED` | metrics.export[2].retry-enabled | fallback/default | configured destination value | Delivery setting. |
-| `COLLECTOR_METRICS_EXPORT_2_RETRY_INITIAL_INTERVAL` | metrics.export[2].retry-initial-interval | fallback/default | configured destination value | Delivery setting. |
-| `COLLECTOR_METRICS_EXPORT_2_RETRY_MAX_INTERVAL` | metrics.export[2].retry-max-interval | fallback/default | configured destination value | Delivery setting. |
-| `COLLECTOR_METRICS_EXPORT_2_RETRY_MAX_ELAPSED_TIME` | metrics.export[2].retry-max-elapsed-time | fallback/default | configured destination value | Delivery setting. |
-| `COLLECTOR_METRICS_EXPORT_2_SENDERS` | metrics.export[2].senders | fallback/default | configured destination value | Delivery setting. |
-| `COLLECTOR_METRICS_EXPORT_3_RETRY_ENABLED` | metrics.export[3].retry-enabled | fallback/default | configured destination value | Delivery setting. |
-| `COLLECTOR_METRICS_EXPORT_3_RETRY_INITIAL_INTERVAL` | metrics.export[3].retry-initial-interval | fallback/default | configured destination value | Delivery setting. |
-| `COLLECTOR_METRICS_EXPORT_3_RETRY_MAX_INTERVAL` | metrics.export[3].retry-max-interval | fallback/default | configured destination value | Delivery setting. |
-| `COLLECTOR_METRICS_EXPORT_3_RETRY_MAX_ELAPSED_TIME` | metrics.export[3].retry-max-elapsed-time | fallback/default | configured destination value | Delivery setting. |
-| `COLLECTOR_METRICS_EXPORT_3_SENDERS` | metrics.export[3].senders | fallback/default | configured destination value | Delivery setting. |
+Retry settings use destination to signal to shared fallback. Durations use units such as 5s; RETRY_MAX_ELAPSED_TIME=0s leaves RETRY_MAX_RETRIES as the only bound (both cannot be unbounded).
 
 
 `/metrics` on the health port serves Prometheus text format 0.0.4 when
@@ -582,6 +1077,18 @@ Boot. The property is how the same setting is written there. There is no configu
 | `COLLECTOR_KUBERNETES_URL` | `kubernetes.url` | `https://kubernetes.default.svc` | HTTP or HTTPS URL | Kubernetes API base URL. |
 | `COLLECTOR_KUBERNETES_TOKEN_FILE` | `kubernetes.token-file` | in-cluster token | File path | Kubernetes bearer token. |
 | `COLLECTOR_KUBERNETES_CA_FILE` | `kubernetes.ca-file` | in-cluster CA | File path | Kubernetes API CA. |
+| `COLLECTOR_KUBERNETES_DISCOVERY_MODE` | `kubernetes.discovery-mode` | `watch` | `watch`, `poll` | `watch`: list, then watch from the list's resource version, like Alloy's `discovery.kubernetes`; `poll`: list every metrics interval. |
+| `COLLECTOR_KUBERNETES_DISCOVERY_UPDATE_INTERVAL` | `kubernetes.discovery-update-interval` | `5s` | `1s` to `1m` | Longest wait before a changed pod reaches logs and traces (Alloy's publication interval). |
+| `COLLECTOR_KUBERNETES_DISCOVERY_RESYNC_INTERVAL` | `kubernetes.discovery-resync-interval` | `0s` | `0s`, or the update interval to `24h` | List every watched source again this often; `0s` never does, like Alloy. |
+| `COLLECTOR_KUBERNETES_WATCH_MAX_STREAMS` | `kubernetes.watch-max-streams` | `128` | `1` to `1024` | Watches open at once, pods first; the other sources are listed every metrics interval. |
+| `COLLECTOR_KUBERNETES_WATCH_TIMEOUT` | `kubernetes.watch-timeout` | `5m` | `5s` to `30m` | Server timeout of one watch; it is then resumed from its last resource version. |
+| `COLLECTOR_KUBERNETES_WATCH_MAX_EVENT_SIZE` | `kubernetes.watch-max-event-size` | `1MB` | `4KB` to `16MB` | Largest watch event; a larger one ends the watch and the source is listed again. |
+| `COLLECTOR_KUBERNETES_WATCH_MAX_BUFFER_SIZE` | `kubernetes.watch-max-buffer-size` | `4MB` | `4KB` to `64MB`, at least the event size | Watch events being read, over every stream together. |
+| `COLLECTOR_KUBERNETES_LIST_CONCURRENCY` | `kubernetes.list-concurrency` | `8` | `1` to `32` | Lists running at once. |
+| `COLLECTOR_KUBERNETES_DISCOVERY_MAX_CACHE_SIZE` | `kubernetes.discovery-max-cache-size` | `16MB` | `1MB` to `256MB` | Kept projection of every discovered object together. |
+| `COLLECTOR_KUBERNETES_INVENTORY_MAX_AGE` | `kubernetes.inventory-max-age` | `5m` | `10s` to `1h` | How long a namespace's pods identify trace addresses after the last confirmation from the API. |
+| `COLLECTOR_KUBERNETES_LABEL_SELECTOR` | `kubernetes.label-selector` | none | Up to 16 `key=value`, `key==value`, `key!=value` terms | Server-side selector for pods only. |
+| `COLLECTOR_KUBERNETES_FIELD_SELECTOR` | `kubernetes.field-selector` | none | Terms on `metadata.name`, `spec.nodeName`, `status.phase` | Server-side field selector for pods only. |
 
 ### Metrics
 
@@ -592,6 +1099,11 @@ Boot. The property is how the same setting is written there. There is no configu
 | `COLLECTOR_METRICS_INTERVAL` | `metrics.interval` | `60s` | `15s` to `5m` | Time between collection cycles. |
 | `COLLECTOR_METRICS_MAX_OBJECTS` | `metrics.max-objects` | `10000` | `1` to `100000` | Object, event ID and resource limit. |
 | `COLLECTOR_SELF_METRICS_ENABLED` | `self.metrics.enabled` | `true` | `true`, `false` | Expose fixed-word collector metrics and include them in metrics export. |
+| `COLLECTOR_METRICS_KUBE_STATE_ENABLED` | `metrics.kube-state-enabled` | `true` | `true`, `false` | Send the kube-state-metrics families, which need no metrics-server. |
+| `COLLECTOR_METRICS_KUBE_STATE_RESOURCES` | `metrics.kube-state-resources` | `pods,deployments,statefulsets` | Each once: `pods`, `deployments`, `statefulsets`, `daemonsets`, `replicasets`, `jobs`, `cronjobs`, `horizontalpodautoscalers`, `poddisruptionbudgets`, `persistentvolumeclaims`, `services`, `endpointslices`, `resourcequotas`, `deploymentconfigs` | Resources the state families come from; each needs `list` and `watch` RBAC. |
+| `COLLECTOR_METRICS_USAGE_ENABLED` | `metrics.usage-enabled` | `true` | `true`, `false` | Read container CPU and memory from metrics-server. |
+| `COLLECTOR_METRICS_USAGE_SOURCE` | `metrics.usage-source` | `metrics-server` | `metrics-server` | Source of container usage. |
+| `COLLECTOR_SELF_METRICS_INTERVAL` | `self.metrics-interval` | `60s` | `5s` to `1h` | How often the self metrics are sent, independently of the cycle (Alloy's scrape interval). |
 
 ### Logs
 
@@ -613,15 +1125,53 @@ Boot. The property is how the same setting is written there. There is no configu
 | `COLLECTOR_TRACES_EXPORT_URL` | `traces.export-url` | none | HTTP or HTTPS URL | OTLP/HTTP traces endpoint. |
 | `COLLECTOR_TRACES_NAMESPACES` | `traces.namespaces` | all monitored | Non-empty monitored subset | Namespaces allowed to send traces. |
 | `COLLECTOR_TRACES_PORT` | `traces.port` | `4318` | `1024` to `65535` | Local OTLP/HTTP trace receiver port. |
-| `COLLECTOR_TRACES_GRPC_PORT` | `traces.grpc-port` | `4317` | `0` or `1024` to `65535`, different from other ports | Local cleartext OTLP/gRPC receiver port; `0` disables it. |
+| `COLLECTOR_TRACES_GRPC_PORT` | `traces.grpc-port` | `4317` | `0` or `1024` to `65535`, different from other ports | Local OTLP/gRPC receiver port; `0` disables it. |
 | `COLLECTOR_TRACES_TOKEN_FILE` | `traces.token-file` | none | File path | Bearer token required by HTTP and gRPC trace requests. |
 | `COLLECTOR_TRACES_SAMPLING_PERCENT` | `traces.sampling-percent` | `100` | `0` to `100`, at most two decimals | Deterministic head sampling percentage by trace ID. |
+| `COLLECTOR_TRACES_HTTP_MAX_REQUEST_BODY_SIZE` | `traces.http-max-request-body-size` | `20MB` | `1KB` to `64MB` | Largest OTLP/HTTP body, received and again after decompression (Alloy `max_request_body_size`). |
+| `COLLECTOR_TRACES_GRPC_MAX_RECV_MSG_SIZE` | `traces.grpc-max-recv-msg-size` | `4MB` | `1KB` to `64MB` | Largest OTLP/gRPC message, received and again after decompression (Alloy `max_recv_msg_size`). |
+| `COLLECTOR_TRACES_MAX_CONCURRENT_REQUESTS` | `traces.max-concurrent-requests` | `3` | `1` to `64` | Requests read and decoded at the same time; more get 503 or `UNAVAILABLE`. |
+| `COLLECTOR_TRACES_MAX_CONNECTIONS` | `traces.max-connections` | `512` | `1` to `4096` | Open connections across both ports. |
+| `COLLECTOR_TRACES_MAX_SPANS_PER_REQUEST` | `traces.max-spans-per-request` | `20000` | `1` to `1000000` | Spans in one request, valid or not; more answer 413 or `RESOURCE_EXHAUSTED`. |
+| `COLLECTOR_TRACES_MAX_RESOURCE_GROUPS` | `traces.max-resource-groups` | `256` | `1` to `4096` | Service and version pairs in one request; spans of further ones are rejected in a partial success. |
+| `COLLECTOR_TRACES_MAX_PENDING_SPANS` | `traces.max-pending-spans` | `40000` | at least `COLLECTOR_TRACES_MAX_SPANS_PER_REQUEST`, up to `1000000` | Decoded spans waiting for admission or in a batch; more get 503 or `UNAVAILABLE`. |
+| `COLLECTOR_TRACES_GRPC_MAX_CONCURRENT_STREAMS` | `traces.grpc-max-concurrent-streams` | `32` | `1` to `1000` | HTTP/2 streams per gRPC connection. |
+| `COLLECTOR_TRACES_HTTP_IDLE_TIMEOUT` | `traces.http-idle-timeout` | `1m` | `1s` to `24h` | Idle keep-alive connection lifetime on the HTTP port. |
+| `COLLECTOR_TRACES_HTTP_READ_HEADER_TIMEOUT` | `traces.http-read-header-timeout` | `1m` | `1s` to `10m` | Time to read the request headers, on both ports. |
+| `COLLECTOR_TRACES_HTTP_READ_TIMEOUT` | `traces.http-read-timeout` | `15s` | `1s` to `10m` | Time to read a request; per stream on gRPC. |
+| `COLLECTOR_TRACES_HTTP_WRITE_TIMEOUT` | `traces.http-write-timeout` | `30s` | `1s` to `10m` | Time to answer a request; per stream on gRPC. |
+| `COLLECTOR_TRACES_GRPC_KEEPALIVE_TIME` | `traces.grpc-keepalive-time` | `2h` | `1s` to `24h` | Idle time on a gRPC connection before the collector sends an HTTP/2 ping. |
+| `COLLECTOR_TRACES_GRPC_KEEPALIVE_TIMEOUT` | `traces.grpc-keepalive-timeout` | `20s` | `1s` to `10m` | Time to wait for the ping answer before closing the connection. |
+| `COLLECTOR_TRACES_GRPC_MAX_CONNECTION_IDLE` | `traces.grpc-max-connection-idle` | `1h` | `1s` to `24h` | Idle gRPC connection lifetime (Alloy: no limit). |
+| `COLLECTOR_TRACES_HTTP_COMPRESSION_ALGORITHMS` | `traces.http-compression-algorithms` | `identity,gzip,zlib,deflate` | Comma-separated subset of these | Accepted `Content-Encoding` values; `zstd`, `snappy` and `lz4` are refused. |
+| `COLLECTOR_TRACES_HTTP_TLS_CERTIFICATE_FILE` | `traces.http-tls-certificate-file` | none | PEM file, with the key file | Serve HTTPS on the HTTP port. |
+| `COLLECTOR_TRACES_HTTP_TLS_KEY_FILE` | `traces.http-tls-key-file` | none | PEM file | Key of the HTTP certificate. |
+| `COLLECTOR_TRACES_HTTP_TLS_CLIENT_CA_FILE` | `traces.http-tls-client-ca-file` | none | PEM file, with a certificate | Require client certificates signed by these roots (mTLS). |
+| `COLLECTOR_TRACES_GRPC_TLS_CERTIFICATE_FILE` | `traces.grpc-tls-certificate-file` | none | PEM file, with the key file | Serve gRPC over TLS (HTTP/2 by ALPN). |
+| `COLLECTOR_TRACES_GRPC_TLS_KEY_FILE` | `traces.grpc-tls-key-file` | none | PEM file | Key of the gRPC certificate. |
+| `COLLECTOR_TRACES_GRPC_TLS_CLIENT_CA_FILE` | `traces.grpc-tls-client-ca-file` | none | PEM file, with a certificate | Require gRPC client certificates signed by these roots (mTLS). |
+| `COLLECTOR_TRACES_TLS_MIN_VERSION` | `traces.tls-min-version` | `1.2` | `1.2`, `1.3` | Lowest TLS version of both ports. |
+| `COLLECTOR_TRACES_TLS_RELOAD_INTERVAL` | `traces.tls-reload-interval` | `0s` | `0s` to `24h`, needs a certificate | Read the TLS files again at most this often; `0s` reads them once. |
+| `COLLECTOR_TRACES_BATCH_ENABLED` | `traces.batch-enabled` | `false` | `true`, `false` | Combine the spans of several requests before sending, like `otelcol.processor.batch`. |
+| `COLLECTOR_TRACES_BATCH_SEND_BATCH_SIZE` | `traces.batch-send-batch-size` | `2000` | `0` to `1000000` | Spans that make a batch leave; `0` leaves only on the timeout. |
+| `COLLECTOR_TRACES_BATCH_SEND_BATCH_MAX_SIZE` | `traces.batch-send-batch-max-size` | `3000` | `0` or at least the send size | Most spans in one batch; the rest goes to the next. `0` has no maximum. |
+| `COLLECTOR_TRACES_BATCH_TIMEOUT` | `traces.batch-timeout` | `200ms` | `0s` to `1m` | Longest wait of a span in a batch; `0s` sends each request at once. |
+| `COLLECTOR_TRACES_MEMORY_LIMITER_LIMIT` | `traces.memory-limiter-limit` | `0MB` (off) | Whole `MB` | Heap limit (Alloy `limit`); refuse trace requests above it minus the spike limit. |
+| `COLLECTOR_TRACES_MEMORY_LIMITER_SPIKE_LIMIT` | `traces.memory-limiter-spike-limit` | 20% of the limit | Whole `MB`, below the limit | Headroom between the soft and the hard limit. |
+| `COLLECTOR_TRACES_MEMORY_LIMITER_LIMIT_PERCENTAGE` | `traces.memory-limiter-limit-percentage` | `0` (off) | `0` to `100`, not with the limit | Heap limit as a percentage of the container memory limit (cgroup). |
+| `COLLECTOR_TRACES_MEMORY_LIMITER_SPIKE_LIMIT_PERCENTAGE` | `traces.memory-limiter-spike-limit-percentage` | `0` | below the limit percentage | Spike limit as a percentage of the container memory limit. |
+| `COLLECTOR_TRACES_MEMORY_LIMITER_CHECK_INTERVAL` | `traces.memory-limiter-check-interval` | `1s` | `10ms` to `1m`, needs a limit | How often the heap is sampled. |
+| `COLLECTOR_TRACES_MEMORY_LIMITER_MIN_GC_INTERVAL_WHEN_SOFT_LIMITED` | `traces.memory-limiter-min-gc-interval-when-soft-limited` | `10s` | `0s` to `1h`, at most the maximum | Shortest time between forced collections above the soft limit. |
+| `COLLECTOR_TRACES_MEMORY_LIMITER_MAX_GC_INTERVAL_WHEN_SOFT_LIMITED` | `traces.memory-limiter-max-gc-interval-when-soft-limited` | `30s` | `0s` to `1h` | Longest, after doublings while collections do not help. |
+| `COLLECTOR_TRACES_MEMORY_LIMITER_MIN_GC_INTERVAL_WHEN_HARD_LIMITED` | `traces.memory-limiter-min-gc-interval-when-hard-limited` | `0s` | `0s` to `1h`, at most the maximum | Shortest time between forced collections above the hard limit. |
+| `COLLECTOR_TRACES_MEMORY_LIMITER_MAX_GC_INTERVAL_WHEN_HARD_LIMITED` | `traces.memory-limiter-max-gc-interval-when-hard-limited` | `30s` | `0s` to `1h` | Longest, after doublings while collections do not help. |
 
 ### Health
 
 | Variable | Property | Default | Allowed values | Meaning |
 | --- | --- | --- | --- | --- |
 | `COLLECTOR_HEALTH_PORT` | `health.port` | `8081` | `1024` to `65535`, different from trace port | Private `/livez` and `/readyz` endpoints. |
+| `COLLECTOR_HEALTH_BIND_ADDRESS` | `health.bind-address` | every address | IP address | Address of the health listener, such as `127.0.0.1`. |
 
 The health port is not exposed by a Service. Both paths accept GET and HEAD and return only the
 fixed words `ok` (200) or `not ready` (503); any other path answers 404. `/readyz` succeeds after
@@ -662,16 +1212,33 @@ Indexed fan-out settings use indexes 0 through 3. Each of the following names is
 destination setting; authorization and tenant values fall back to the signal and then shared value,
 while CA falls back to the shared CA:
 
-All destination sub-settings use the complete fallback chain destination → signal → shared →
-default: `AUTHORIZATION_FILE`, `TENANT`, `CA_FILE`, `CLIENT_CERTIFICATE_FILE`,
-(`0`–`5`, default `2`), `COMPRESSION` (`none` or `gzip`, default `none`),
-`QUEUE_MAX_SIZE` (`256KB`–`64MB`, default `4MB`) and `ALLOW_EXTERNAL` (default `false`).
-Client certificate and key must be supplied together. Header files contain at most 16 `Name:
-value` lines and 8 KiB; control characters and forwarding, framing, authentication and tenant
-headers are refused. Gzip requests carry `Content-Encoding: gzip`.
+Every destination sub-setting below is accepted as `COLLECTOR_<SIGNAL>_EXPORT_<N>_<NAME>`, with the
+`COLLECTOR_<SIGNAL>_EXPORT_<NAME>` and `COLLECTOR_EXPORT_<NAME>` fallbacks; the first value set wins.
+Client certificate and key must be supplied together. Header files contain at most 16 `Name: value`
+lines and 8 KiB; control characters and forwarding, framing, authentication and tenant headers are
+refused. Gzip requests carry `Content-Encoding: gzip`.
+
+| Name | Default | Allowed values/range | Meaning |
+| --- | --- | --- | --- |
+| `AUTHORIZATION_FILE` | none | file path, at most 64 KiB | Authorization header value. |
+| `TENANT` | none | printable ASCII, at most 256 characters | `X-Scope-OrgID`. |
+| `CA_FILE` | system roots | PEM file, at most 64 KiB | Additional server CA bundle. |
+| `CLIENT_CERTIFICATE_FILE` + `CLIENT_KEY_FILE` | none | PEM files, each at most 64 KiB; both or neither | Mutual TLS client identity. |
+| `HEADERS_FILE` | none | up to 16 `Name: value` lines, 8 KiB total | Additional safe request headers. |
+| `TIMEOUT` | `10s` logs, `30s` traces and metrics | duration from `1s` to `60s` | Per-attempt timeout. |
+| `RETRY_ENABLED` | `true` | `true` or `false` | Retry 429, 5xx (logs) or 502/503/504 (traces, metrics) and connection errors. |
+| `RETRY_INITIAL_INTERVAL` | `500ms` logs, `5s` traces and metrics | duration from `500ms` to `1m` | Initial backoff interval. |
+| `RETRY_MAX_INTERVAL` | `5m` logs, `30s` traces and metrics | initial interval to `5m` | Backoff cap; Retry-After is capped here. |
+| `RETRY_MAX_ELAPSED_TIME` | `0s` logs, `5m` traces and metrics | `0s` or up to `24h` | Maximum retry time; `0s` means only `RETRY_MAX_RETRIES` bounds the attempts. |
+| `COMPRESSION` | `gzip` | `none` or `gzip` | Body encoding; gzip sets `Content-Encoding: gzip`. |
+| `QUEUE_MAX_SIZE` | `10MB` logs, `4MB` traces and metrics | `256KB` to `1GB`, at least 64KB per sender | Bytes retained by this destination, in memory or on disk. |
+| `SENDERS` | `1` logs, `10` traces, `4` metrics | integer `1` to `16` | Shards, each with one ordered worker; a stream stays on one shard. |
+| `ALLOW_EXTERNAL` | `false` | `true` or `false` | Allow HTTPS public destinations. |
 
 The concrete sub-setting names are:
 
+| Variable | Property | Default | Allowed values | Meaning |
+| --- | --- | --- | --- | --- |
 | `COLLECTOR_LOGS_EXPORT_CA_FILE` | `logs.export.ca-file` | shared value | File path | Logs CA bundle. |
 | `COLLECTOR_TRACES_EXPORT_CA_FILE` | `traces.export.ca-file` | shared value | File path | Traces CA bundle. |
 | `COLLECTOR_METRICS_EXPORT_CA_FILE` | `metrics.export.ca-file` | shared value | File path | Metrics CA bundle. |
@@ -684,14 +1251,12 @@ The concrete sub-setting names are:
 | `COLLECTOR_EXPORT_TIMEOUT` | `export.timeout` | fallback/default | See per-destination table | Shared export default. |
 | `COLLECTOR_EXPORT_COMPRESSION` | `export.compression` | fallback/default | See per-destination table | Shared export default. |
 | `COLLECTOR_EXPORT_QUEUE_MAX_SIZE` | `export.queue-max-size` | fallback/default | See per-destination table | Shared export default. |
-| `COLLECTOR_EXPORT_ALLOW_EXTERNAL` | `export.allow-external` | fallback/default | See per-destination table | Shared export default. |
 | `COLLECTOR_LOGS_EXPORT_CLIENT_CERTIFICATE_FILE` | `logs.export.client-certificate-file` | fallback/default | See per-destination table | Signal export default. |
 | `COLLECTOR_LOGS_EXPORT_CLIENT_KEY_FILE` | `logs.export.client-key-file` | fallback/default | See per-destination table | Signal export default. |
 | `COLLECTOR_LOGS_EXPORT_HEADERS_FILE` | `logs.export.headers-file` | fallback/default | See per-destination table | Signal export default. |
 | `COLLECTOR_LOGS_EXPORT_TIMEOUT` | `logs.export.timeout` | fallback/default | See per-destination table | Signal export default. |
 | `COLLECTOR_LOGS_EXPORT_COMPRESSION` | `logs.export.compression` | fallback/default | See per-destination table | Signal export default. |
 | `COLLECTOR_LOGS_EXPORT_QUEUE_MAX_SIZE` | `logs.export.queue-max-size` | fallback/default | See per-destination table | Signal export default. |
-| `COLLECTOR_LOGS_EXPORT_QUEUE_DIRECTORY` | `logs.export.queue-directory` | fallback/default | See per-destination table | Signal export default. |
 | `COLLECTOR_LOGS_EXPORT_ALLOW_EXTERNAL` | `logs.export.allow-external` | fallback/default | See per-destination table | Signal export default. |
 | `COLLECTOR_LOGS_EXPORT_0_CLIENT_CERTIFICATE_FILE` | `logs.export[0].client-certificate-file` | fallback/default | See per-destination table | Destination 0 client-certificate-file. |
 | `COLLECTOR_LOGS_EXPORT_0_CLIENT_KEY_FILE` | `logs.export[0].client-key-file` | fallback/default | See per-destination table | Destination 0 client-key-file. |
@@ -727,7 +1292,6 @@ The concrete sub-setting names are:
 | `COLLECTOR_TRACES_EXPORT_TIMEOUT` | `traces.export.timeout` | fallback/default | See per-destination table | Signal export default. |
 | `COLLECTOR_TRACES_EXPORT_COMPRESSION` | `traces.export.compression` | fallback/default | See per-destination table | Signal export default. |
 | `COLLECTOR_TRACES_EXPORT_QUEUE_MAX_SIZE` | `traces.export.queue-max-size` | fallback/default | See per-destination table | Signal export default. |
-| `COLLECTOR_TRACES_EXPORT_QUEUE_DIRECTORY` | `traces.export.queue-directory` | fallback/default | See per-destination table | Signal export default. |
 | `COLLECTOR_TRACES_EXPORT_ALLOW_EXTERNAL` | `traces.export.allow-external` | fallback/default | See per-destination table | Signal export default. |
 | `COLLECTOR_TRACES_EXPORT_0_CLIENT_CERTIFICATE_FILE` | `traces.export[0].client-certificate-file` | fallback/default | See per-destination table | Destination 0 client-certificate-file. |
 | `COLLECTOR_TRACES_EXPORT_0_CLIENT_KEY_FILE` | `traces.export[0].client-key-file` | fallback/default | See per-destination table | Destination 0 client-key-file. |
@@ -763,7 +1327,6 @@ The concrete sub-setting names are:
 | `COLLECTOR_METRICS_EXPORT_TIMEOUT` | `metrics.export.timeout` | fallback/default | See per-destination table | Signal export default. |
 | `COLLECTOR_METRICS_EXPORT_COMPRESSION` | `metrics.export.compression` | fallback/default | See per-destination table | Signal export default. |
 | `COLLECTOR_METRICS_EXPORT_QUEUE_MAX_SIZE` | `metrics.export.queue-max-size` | fallback/default | See per-destination table | Signal export default. |
-| `COLLECTOR_METRICS_EXPORT_QUEUE_DIRECTORY` | `metrics.export.queue-directory` | fallback/default | See per-destination table | Signal export default. |
 | `COLLECTOR_METRICS_EXPORT_ALLOW_EXTERNAL` | `metrics.export.allow-external` | fallback/default | See per-destination table | Signal export default. |
 | `COLLECTOR_METRICS_EXPORT_0_CLIENT_CERTIFICATE_FILE` | `metrics.export[0].client-certificate-file` | fallback/default | See per-destination table | Destination 0 client-certificate-file. |
 | `COLLECTOR_METRICS_EXPORT_0_CLIENT_KEY_FILE` | `metrics.export[0].client-key-file` | fallback/default | See per-destination table | Destination 0 client-key-file. |
@@ -942,13 +1505,11 @@ used without a restart. The Kafka password is not: restart the collector after c
 
 ## Delivery
 
-Disk-backed export queues are append-only and use CRC-32C records. A sender reads and checks the
-record body when it takes an item; a later checksum failure drops that item and increments the
-`items_dropped_total{reason="corrupt"}` counter. A segment is removed only after all of its
-records are acknowledged, so acknowledging one record does not rewrite the segment. The queue is
-at-least-once across restarts: acknowledgements are held in memory, and unacknowledged records of
-a partly acknowledged segment are replayed after a restart. Consequently an acknowledged record
-may be sent again after a restart. Linux uses a kernel advisory lock that is released if the
+Disk-backed export queues keep one CRC-32C file per admitted batch (see Delivery like Alloy). A
+sender checks the file when it reads it; a checksum failure drops that batch and increments the
+`items_dropped_total{reason="corrupt"}` counter. Deleting the file is the acknowledgement, so the
+queue is at-least-once across restarts: only a batch whose answer arrived but whose file was not yet
+deleted may be sent again after a restart. Linux uses a kernel advisory lock that is released if the
 collector crashes; non-Linux lock files are a development-only fallback.
 
 | Answer | What happens to the batch |

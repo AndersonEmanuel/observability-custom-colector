@@ -318,8 +318,8 @@ func TestMetrics(t *testing.T) {
 		t.Fatalf("%v %v %v", usage, answered, err)
 	}
 	// The same pod name in two namespaces keeps its own usage.
-	if usage[ContainerKey{"shop", "db-0", "c"}] != (Usage{32 << 20, 5}) ||
-		usage[ContainerKey{"pay", "db-0", "c"}] != (Usage{64 << 20, 5}) {
+	if usage[ContainerKey{"shop", "db-0", "c"}] != (Usage{MemoryBytes: 32 << 20, CPUMillicores: 5}) ||
+		usage[ContainerKey{"pay", "db-0", "c"}] != (Usage{MemoryBytes: 64 << 20, CPUMillicores: 5}) {
 		t.Errorf("got %v", usage)
 	}
 }

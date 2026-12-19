@@ -81,6 +81,40 @@ func TestMetricsEndpointUsesPrometheusText(t *testing.T) {
 	}
 }
 
+func TestMetricsEndpointAppendsTheAddedWriters(t *testing.T) {
+	state := NewState()
+	state.SetMetrics(selfmetrics.New("test"))
+	state.AddMetricsWriter(nil)
+	state.AddMetricsWriter(func(writer io.Writer) error {
+		_, err := io.WriteString(writer, "log_sentinel_collector_export_sent_entries_total{signal=\"logs\",endpoint=\"0\"} 2\n")
+		return err
+	})
+	state.AddMetricsWriter(func(io.Writer) error { return io.ErrShortWrite })
+	state.AddMetricsWriter(func(io.Writer) error {
+		t.Error("a writer after a failed one was called")
+		return nil
+	})
+	server := &Server{state: state, interval: time.Minute}
+	answer := httptest.NewRecorder()
+	server.ServeHTTP(answer, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	body := answer.Body.String()
+	registry := strings.Index(body, "log_sentinel_collector_build_info")
+	delivery := strings.Index(body, "log_sentinel_collector_export_sent_entries_total")
+	if answer.Code != http.StatusOK || registry < 0 || delivery < registry {
+		t.Fatalf("got %d %q", answer.Code, body)
+	}
+	onlyWriters := NewState()
+	onlyWriters.AddMetricsWriter(func(writer io.Writer) error {
+		_, err := io.WriteString(writer, "x 1\n")
+		return err
+	})
+	answer = httptest.NewRecorder()
+	(&Server{state: onlyWriters, interval: time.Minute}).ServeHTTP(answer, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	if answer.Code != http.StatusOK || answer.Body.String() != "x 1\n" {
+		t.Fatalf("writers without registry: %d %q", answer.Code, answer.Body.String())
+	}
+}
+
 func TestSecurityMetricsEndpointRequiresEnabledRegistry(t *testing.T) {
 	server := &Server{state: NewState(), interval: time.Minute}
 	for _, method := range []string{http.MethodPost, http.MethodHead} {
@@ -154,5 +188,56 @@ func TestHealthReadinessNeedsServingTraceAndLivenessExpires(t *testing.T) {
 	server.ServeHTTP(answer, httptest.NewRequest(http.MethodGet, "/livez", nil))
 	if answer.Code != http.StatusServiceUnavailable {
 		t.Fatalf("expired liveness: %d", answer.Code)
+	}
+}
+
+func TestComponentHealthAndAliases(t *testing.T) {
+	state := NewState()
+	state.SetMetrics(selfmetrics.New("test"))
+	server := &Server{state: state, interval: time.Minute, slots: make(chan struct{}, 1)}
+	get := func(path string) (int, string) {
+		answer := httptest.NewRecorder()
+		server.ServeHTTP(answer, httptest.NewRequest(http.MethodGet, path, nil))
+		return answer.Code, answer.Body.String()
+	}
+	if code, body := get("/-/healthy"); code != http.StatusOK || body != "ok" {
+		t.Errorf("no component: %d %q", code, body)
+	}
+	state.SetComponent("discovery", false, "stale")
+	state.SetComponent("configuration", true, "ok")
+	state.SetComponent("bad name\n", false, "x")
+	state.SetComponent("discovery", false, "SENTINEL text")
+	if code, body := get("/-/healthy"); code != http.StatusServiceUnavailable || body != "discovery: stale" {
+		t.Errorf("got %d %q", code, body)
+	}
+	ready := false
+	state.SetReadyCheck(func() bool { return ready })
+	if code, _ := get("/-/ready"); code != http.StatusServiceUnavailable {
+		t.Errorf("ready before the check: %d", code)
+	}
+	ready = true
+	if code, _ := get("/-/ready"); code != http.StatusOK {
+		t.Errorf("not ready after the check: %d", code)
+	}
+	var rendered strings.Builder
+	_ = state.metrics.Render(&rendered)
+	if !strings.Contains(rendered.String(), `component_healthy{component="discovery"} 0`) {
+		t.Errorf("component health is not a metric: %s", rendered.String())
+	}
+	server.slots <- struct{}{} // every slot busy
+	if code, _ := get("/livez"); code != http.StatusServiceUnavailable {
+		t.Errorf("requests past the limit were served: %d", code)
+	}
+}
+
+func TestListenOnABindAddress(t *testing.T) {
+	server, err := ListenOn("127.0.0.1", 0, NewState(), time.Minute, false)
+	if err != nil || !strings.HasPrefix(server.Address(), "127.0.0.1:") {
+		t.Fatalf("%v", err)
+	}
+	_ = server.listener.Close()
+	if _, err := ListenOn("192.0.2.1", 0, NewState(), time.Minute, false); err == nil ||
+		!strings.Contains(err.Error(), "COLLECTOR_HEALTH_BIND_ADDRESS") {
+		t.Errorf("got %v", err)
 	}
 }

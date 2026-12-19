@@ -3,8 +3,10 @@ package selfmetrics
 import (
 	"errors"
 	"io"
+	"math"
 	"os"
 	"regexp"
+	"runtime/metrics"
 	"strings"
 	"testing"
 	"time"
@@ -39,7 +41,8 @@ func TestRegistryRendersCountersAndBuildInfo(t *testing.T) {
 	if !strings.Contains(text, `log_sentinel_collector_items_dropped_total{signal="logs",destination="export",reason="queue_full"} 3`) ||
 		!strings.Contains(text, `# TYPE log_sentinel_collector_items_dropped_total counter`) ||
 		!strings.Contains(text, `# TYPE log_sentinel_collector_build_info gauge`) ||
-		!strings.Contains(text, `log_sentinel_collector_build_info{version="test"} 1`) {
+		!strings.Contains(text, `log_sentinel_collector_build_info{version="test",goversion="`) ||
+		!strings.Contains(text, "# HELP log_sentinel_collector_items_dropped_total ") {
 		t.Fatalf("unexpected metrics: %s", text)
 	}
 }
@@ -79,7 +82,7 @@ func TestSecurityRegistryEscapesBuildVersionLabels(t *testing.T) {
 	if err := registry.Render(&output); err != nil {
 		t.Fatal(err)
 	}
-	want := `log_sentinel_collector_build_info{version="quote\\slash\"line\nnext"} 1`
+	want := `log_sentinel_collector_build_info{version="quote\\slash\"line\nnext",goversion=`
 	if !strings.Contains(output.String(), want) {
 		t.Fatalf("escaped label missing: %q", output.String())
 	}
@@ -91,7 +94,14 @@ func TestRegistrySamplesUseGaugeBitsAndIgnoreInvalidSeries(t *testing.T) {
 	registry.Add("not_a_metric", 1)
 	registry.Add("items_sent_total", 1, Label{"signal", "untrusted"})
 	samples := registry.Samples()
-	if len(samples) != 2 {
+	names := map[string]float64{}
+	for _, sample := range samples {
+		if !strings.HasPrefix(sample.Name, "go_") && !strings.HasPrefix(sample.Name, "process_") {
+			names[sample.Name] = sample.Value
+		}
+	}
+	// The two refused updates are counted, never rendered as series of their own.
+	if len(names) != 3 || names["self_metrics_rejected_total"] != 2 || names["build_info"] != 1 {
 		t.Fatalf("samples=%+v", samples)
 	}
 	for _, sample := range samples {
@@ -106,5 +116,47 @@ func TestRegistryRenderReportsWriterFailure(t *testing.T) {
 	registry.Add("cycles_total", 1, Label{"result", "success"})
 	if err := registry.Render(io.Writer(failingWriter{})); err == nil {
 		t.Fatal("render hid a writer failure")
+	}
+}
+
+func TestRegistryRefusesWrongKindsAndCapsSeries(t *testing.T) {
+	registry := New("test")
+	registry.Set("cycles_total", 1)                            // a counter set as a gauge
+	registry.Add("queue_items", 1)                             // a gauge added as a counter
+	registry.Add("cycles_total", 1, Label{"reason", "closed"}) // a label the metric does not have
+	registry.Add("kubernetes_watch_events_total", 1, Label{"type", "added"})
+	for index := range maxSeries + 10 {
+		registry.Add("kubernetes_watch_events_total", 1, Label{"type", []string{"added", "modified", "deleted", "bookmark", "error"}[index%5]})
+	}
+	var output strings.Builder
+	if err := registry.Render(&output); err != nil {
+		t.Fatal(err)
+	}
+	text := output.String()
+	if !strings.Contains(text, "log_sentinel_collector_self_metrics_rejected_total 3") ||
+		!strings.Contains(text, "# HELP log_sentinel_collector_kubernetes_watch_events_total Watch events, by type.") ||
+		!strings.Contains(text, "# TYPE go_goroutines gauge") || !strings.Contains(text, "process_start_time_seconds ") {
+		t.Errorf("got %s", text)
+	}
+	if len(Descriptors()) != len(descriptors) || Help("unknown") == "" || !IsGauge("go_goroutines") || IsGauge("go_gc_cycles_total") {
+		t.Error("descriptor lookups are wrong")
+	}
+}
+
+func TestRuntimeSamplesAreReadable(t *testing.T) {
+	names := map[string]bool{}
+	for _, sample := range runtimeSamples() {
+		names[sample.Name] = true
+		if _, known := runtimeDescriptors[sample.Name]; !known {
+			t.Errorf("%s has no descriptor", sample.Name)
+		}
+	}
+	for _, name := range []string{"go_goroutines", "go_memstats_alloc_bytes", "go_gc_cycles_total", "process_start_time_seconds"} {
+		if !names[name] {
+			t.Errorf("%s missing", name)
+		}
+	}
+	if total := histogramSum(&metrics.Float64Histogram{Counts: []uint64{1, 2, 0}, Buckets: []float64{math.Inf(-1), 1, 3, math.Inf(1)}}); total != 5 {
+		t.Errorf("histogram sum %v", total)
 	}
 }

@@ -182,7 +182,12 @@ func TestCPUStateHoldsOnlyTheLastCycle(t *testing.T) {
 }
 
 func TestDroppedMetricsKeepTheCPUTime(t *testing.T) {
-	exporter := &Exporter{endpoints: [3][]*endpoint{2: {{configuration: config.Destination{URL: "http://127.0.0.1:1"}, notify: make(chan struct{}, 1)}}}}
+	exporter, err := New(config.Export{Destinations: [3][]config.Destination{2: {{URL: "http://127.0.0.1:1", QueueMaxSize: 256 << 10,
+		DeliveryOptions: config.DeliveryOptions{QueueMaxItems: 1, QueueDrainTimeout: time.Millisecond}}}}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer exporter.Close()
 	for i := range 3 {
 		exporter.OfferMetrics([]telemetry.MetricSample{usage("app", time.Duration(i)*time.Minute, 500, 0)})
 	}

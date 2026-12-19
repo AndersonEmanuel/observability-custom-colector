@@ -315,8 +315,8 @@ func TestSecurityGRPCFailuresUseHTTP200AndFixedStatus(t *testing.T) {
 func FuzzDecodeGRPCFrame(f *testing.F) {
 	f.Add([]byte{0, 0, 0, 0, 0})
 	f.Fuzz(func(t *testing.T, data []byte) {
-		message, status := decodeGRPCFrame(data)
-		if status == "" && len(message) > maxBody {
+		_, message, status := decodeGRPCFrame(data, 1<<20)
+		if status == grpcOK && len(message) > 1<<20 {
 			t.Fatal("unbounded gRPC frame")
 		}
 	})
@@ -328,18 +328,18 @@ func TestGRPCFrameValidationAndSamplingBounds(t *testing.T) {
 		data         []byte
 	}{
 		{"short", "3", nil},
-		{"compressed", "12", []byte{1, 0, 0, 0, 0}},
+		{"flag", "3", []byte{2, 0, 0, 0, 0}},
 		{"large", "8", []byte{0, 0x00, 0x20, 0x00, 0x01}},
 		{"extra", "3", []byte{0, 0, 0, 0, 0, 1}},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
-			if _, status := decodeGRPCFrame(testCase.data); status != testCase.status {
+			if _, _, status := decodeGRPCFrame(testCase.data, 2<<20); status != testCase.status {
 				t.Fatalf("status=%q", status)
 			}
 		})
 	}
-	valid, status := decodeGRPCFrame([]byte{0, 0, 0, 0, 1, 7})
-	if status != "" || len(valid) != 1 {
+	compressed, valid, status := decodeGRPCFrame([]byte{1, 0, 0, 0, 1, 7}, 2<<20)
+	if status != grpcOK || len(valid) != 1 || !compressed {
 		t.Fatalf("valid frame=%x status=%q", valid, status)
 	}
 	collectedSpans := &collected{spans: 2, groups: []*group{{spans: []otlp.Span{
@@ -435,7 +435,7 @@ func TestSecurityHostileBodies(t *testing.T) {
 	server, transport := newTestServer(t)
 	valid := protobufRequest(t)
 	many := bytes.Repeat(bytesField(2, bytesField(1, rawHex(t, traceID)), bytesField(2, rawHex(t, spanID)),
-		fixed64(7, 1), fixed64(8, 2)), maxSpans+1)
+		fixed64(7, 1), fixed64(8, 2)), defaultMaxSpansPerRequest+1)
 	for name, testCase := range map[string]struct {
 		call call
 		want int
@@ -445,7 +445,7 @@ func TestSecurityHostileBodies(t *testing.T) {
 		"long field": {call{media: "application/x-protobuf", body: []byte{0x0a, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f}}, 400},
 		"group":      {call{media: "application/x-protobuf", body: []byte{0x0b}}, 400},
 		"many spans": {call{media: "application/x-protobuf", body: bytesField(1, bytesField(2, many))}, 413},
-		"large":      {call{body: make([]byte, maxBody+1)}, 413},
+		"large":      {call{body: make([]byte, server.settings.HTTPMaxRequestBodySize+1)}, 413},
 		"bomb":       {call{encoding: "gzip", body: zip(t, make([]byte, 50<<20))}, 413},
 		"not json":   {call{body: []byte("{")}, 400},
 		"deep json":  {call{body: []byte(strings.Repeat(`{"resourceSpans":[`, 100_000))}, 400},
@@ -521,7 +521,7 @@ func TestTheSenderRetriesWhenTheCentralInstanceIsAway(t *testing.T) {
 	if answer := send(server, call{body: []byte(jsonRequest)}); answer.Code != 400 {
 		t.Errorf("got %d", answer.Code)
 	}
-	for range maxConcurrent {
+	for range cap(server.slots) {
 		server.slots <- struct{}{}
 	}
 	if answer := send(server, call{body: []byte(jsonRequest)}); answer.Code != 503 {
@@ -529,7 +529,7 @@ func TestTheSenderRetriesWhenTheCentralInstanceIsAway(t *testing.T) {
 	}
 }
 
-func TestSecurityDestinationGetsCleanedTraceAfterCentral503(t *testing.T) {
+func TestSecurityDestinationGetsCleanedTraceOnlyAfterCentralAccepts(t *testing.T) {
 	server, transport := newTestServer(t)
 	transport.result = delivery.Retry
 	transport.reason = "timeout"
@@ -548,6 +548,15 @@ func TestSecurityDestinationGetsCleanedTraceAfterCentral503(t *testing.T) {
 	server.SetExporter(exporter)
 	answer := send(server, call{body: []byte(jsonRequest)})
 	if answer.Code != http.StatusServiceUnavailable {
+		t.Fatalf("central status=%d", answer.Code)
+	}
+	select {
+	case <-body:
+		t.Fatal("the destination got spans that the central instance refused: a retry would duplicate them")
+	case <-time.After(200 * time.Millisecond):
+	}
+	transport.result = delivery.Delivered
+	if answer := send(server, call{body: []byte(jsonRequest)}); answer.Code != http.StatusOK {
 		t.Fatalf("central status=%d", answer.Code)
 	}
 	select {
@@ -662,9 +671,11 @@ func TestSecurityTraceOptionsAndGrpcFailureMapping(t *testing.T) {
 		result delivery.Result
 		code   string
 	}{
-		{delivery.Rejected, "3"}, {delivery.Retry, "14"}, {delivery.Failed, "13"}, {delivery.Delivered, "13"},
+		{delivery.Rejected, grpcInvalidArgument}, {delivery.Retry, grpcUnavailable}, {delivery.Failed, grpcInternal},
 	} {
-		if code, _ := grpcFailure(testCase.result); code != testCase.code {
+		central, transport := newTestServer(t)
+		transport.result = testCase.result
+		if code, _ := central.exportGRPC(grpcRequest(t, protobufRequest(t), "")); code != testCase.code {
 			t.Errorf("result=%v code=%s", testCase.result, code)
 		}
 	}

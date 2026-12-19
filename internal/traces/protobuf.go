@@ -20,6 +20,8 @@ const (
 	wireFixed64 = 1
 	wireBytes   = 2
 	wireFixed32 = 5
+
+	maxFieldNumber = 1<<29 - 1
 )
 
 // field is one protobuf field: number holds a varint or fixed value, bytes a nested one.
@@ -34,7 +36,7 @@ type field struct {
 func eachField(data []byte, visit func(field) error) error {
 	for len(data) > 0 {
 		tag, size := binary.Uvarint(data)
-		if size <= 0 || tag>>3 == 0 {
+		if size <= 0 || tag>>3 == 0 || tag>>3 > maxFieldNumber {
 			return errProtobuf
 		}
 		data = data[size:]
@@ -111,11 +113,15 @@ func decodeProtobuf(data []byte, out *collected) error {
 				if scope.fieldNumber != 2 {
 					return nil
 				}
+				if err := out.next(); err != nil {
+					return err
+				}
 				raw, err := protobufSpan(scope)
 				if err != nil {
 					return err
 				}
-				return out.add(group, raw)
+				out.add(group, raw)
+				return nil
 			})
 		})
 	})
@@ -132,7 +138,7 @@ func protobufSpan(item field) (rawSpan, error) {
 		case 4:
 			span.parentID = hex.EncodeToString(part.bytes[:min(len(part.bytes), 9)])
 		case 5:
-			span.name = string(part.bytes)
+			span.name = boundedText(part.bytes, maxFieldBytes)
 		case 6:
 			span.kind = int(part.number & 0xff) // #nosec G115 -- masked
 		case 7:
@@ -147,7 +153,7 @@ func protobufSpan(item field) (rawSpan, error) {
 			return submessage(part, func(status field) error {
 				switch status.fieldNumber {
 				case 2:
-					span.statusMessage = string(status.bytes)
+					span.statusMessage = boundedText(status.bytes, maxFieldBytes)
 				case 3:
 					span.status = int(status.number & 0xff) // #nosec G115 -- masked
 				}
@@ -166,7 +172,7 @@ func protobufEvent(item field, span *rawSpan) error {
 	err := submessage(item, func(part field) error {
 		switch part.fieldNumber {
 		case 2:
-			name = string(part.bytes)
+			name = boundedText(part.bytes, maxFieldBytes)
 		case 3:
 			return addAttribute(part, attributes)
 		}
@@ -182,12 +188,12 @@ func addAttribute(item field, attributes map[string]string) error {
 	err := submessage(item, func(part field) error {
 		switch part.fieldNumber {
 		case 1:
-			key = string(part.bytes)
+			key = boundedText(part.bytes, maxFieldBytes)
 		case 2:
 			return submessage(part, func(content field) error {
 				switch content.fieldNumber {
 				case 1:
-					value, known = string(content.bytes), true
+					value, known = boundedText(content.bytes, maxFieldBytes), true
 				case 2:
 					value, known = strconv.FormatBool(content.number != 0), true
 				case 3:

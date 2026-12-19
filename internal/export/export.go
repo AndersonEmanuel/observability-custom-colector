@@ -1,13 +1,19 @@
-// Package export sends cleaned collector data to optional OTLP/HTTP destinations.
+// Package export sends cleaned collector data to optional OTLP/HTTP (and Loki push) destinations.
+//
+// Every destination has its own shards. A shard is an ordered queue, in memory or on disk, with one
+// sending worker, as in Alloy's loki.write: a stream always goes to the same shard, so its batches
+// arrive in order, and a retrying batch holds only its shard.
 package export
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"strconv"
-	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"andersonemanuel/log-sentinel-collector/internal/config"
@@ -16,9 +22,27 @@ import (
 	"andersonemanuel/log-sentinel-collector/internal/telemetry"
 )
 
-const maxQueueBytes = 4 << 20
+const (
+	signalLogs = iota
+	signalTraces
+	signalMetrics
+)
 
-// Sink is the optional fan-out accepted by the collector signal packages.
+const (
+	defaultMemoryMaxSize   = 64 << 20
+	defaultQueueMaxItems   = 4096
+	defaultDrainTimeout    = 15 * time.Second
+	maxBatchFragments      = 1024
+	warningInterval        = 10 * time.Second
+	minimumStorageBackoff  = 50 * time.Millisecond
+	maximumStorageBackoff  = 30 * time.Second
+	maximumRetainedBackoff = time.Minute
+)
+
+// ErrClosed is returned by SubmitLogs and SubmitTraces once Close has started.
+var ErrClosed = errors.New("collector export is closed")
+
+// Sink is the optional, non-blocking fan-out accepted by the collector signal packages.
 type Sink interface {
 	OfferLogs(otlp.LogsRequest)
 	OfferTraces(otlp.TracesRequest)
@@ -38,522 +62,679 @@ type selfMetricsSink interface {
 	OfferSelfMetrics([]selfmetrics.Sample)
 }
 
-type item struct {
-	body  []byte
-	count int
-	id    uint64
-}
-type queue struct {
-	items                []item
-	bytes, sent, dropped int
-	reason               string
-	disk                 *diskQueue
-	corrupt              int
-}
-
-type endpoint struct {
-	configuration config.Destination
-	queue         queue
-	notify        chan struct{}
-	diskMu        sync.Mutex
+// destination is one configured endpoint of a signal.
+type destination struct {
+	signal, index  int
+	configuration  config.Destination
+	http           *http.Client
+	headers        http.Header
+	policy         retryPolicy
+	loki           bool
+	externalLabels []externalLabel
+	shards         []*shard
+	fragmentLimit  int           // the largest admitted fragment
+	batchLimit     int           // the largest request a worker builds; 0 sends each fragment alone
+	batchWait      time.Duration // how long a worker waits for a batch to fill
+	metrics        *endpointMetrics
+	lastWarning    atomic.Int64
 }
 
-// Exporter owns one independent worker queue per configured signal.
+func (target *destination) persistent() bool { return target.configuration.QueueDirectory != "" }
+
+// Exporter owns the destinations of the three signals.
 type Exporter struct {
-	mu          sync.Mutex
-	endpoints   [3][]*endpoint
-	client      *client
-	log         *slog.Logger
-	cancel      context.CancelFunc
-	closing     bool
-	wg          sync.WaitGroup
-	closeOnce   sync.Once
-	selfMetrics *selfmetrics.Registry
-	cpu         cpuCounter
-	queueLocks  map[string]*queueLock
+	log          *slog.Logger
+	registry     atomic.Pointer[selfmetrics.Registry]
+	destinations [3][]*destination
+	admission    sync.RWMutex // admissions hold it shared; Close takes it to stop them
+	closed       bool
+	stop         chan struct{} // closed when Close starts: waiting admissions give up
+	drain        chan struct{} // closed when admission has stopped: workers send without waiting
+	hard         context.Context
+	cancelHard   context.CancelFunc
+	workers      sync.WaitGroup
+	closeOnce    sync.Once
+	drainTimeout time.Duration
+	capacityMu   sync.Mutex
+	capacity     chan struct{} // closed and replaced whenever queue space is released
+	cpuMu        sync.Mutex
+	cpu          cpuCounter
+	locks        []*queueLock
+	roundRobin   atomic.Uint64
 }
 
-// SetSelfMetrics connects the exporter to the collector's local registry.
-func (exporter *Exporter) SetSelfMetrics(registry *selfmetrics.Registry) {
-	exporter.selfMetrics = registry
-	for signal, endpoints := range exporter.endpoints {
-		for index, destination := range endpoints {
-			if destination.queue.corrupt > 0 {
-				exporter.addDropped(signal, index, destination.queue.corrupt, "corrupt")
-				destination.queue.corrupt = 0
-			}
-		}
-	}
-}
-
-func (exporter *Exporter) setQueueMetric(signal, endpointIndex int, value int) {
-	if exporter.selfMetrics == nil {
-		return
-	}
-	exporter.selfMetrics.Set("queue_items", float64(value),
-		selfmetrics.Label{Name: "destination", Value: "export"},
-		selfmetrics.Label{Name: "signal", Value: signalName(signal)},
-		selfmetrics.Label{Name: "endpoint", Value: strconv.Itoa(endpointIndex)})
-}
-
-// New validates credentials and starts workers for configured signals.
+// New validates the settings, opens every queue and starts the workers.
 func New(settings config.Export, log *slog.Logger) (*Exporter, error) {
+	return NewWithSelfMetrics(settings, log, nil)
+}
+
+// NewWithSelfMetrics is New with the self-metrics registry attached before any worker starts, so
+// that records replayed from disk at startup are counted.
+func NewWithSelfMetrics(settings config.Export, log *slog.Logger, registry *selfmetrics.Registry) (*Exporter, error) {
 	if log == nil {
 		log = slog.Default()
 	}
-	destinations := settings.Destinations
-	for signal := range destinations {
-		for index, destination := range destinations[signal] {
-			if destination.AuthorizationPath != "" {
-				if _, err := config.ReadSecret(destination.AuthorizationPath); err != nil {
-					authorizationSetting := destination.AuthorizationSetting
-					if authorizationSetting == "" {
-						authorizationSetting = fmt.Sprintf("COLLECTOR_%s_EXPORT_%d_AUTHORIZATION_FILE", strings.ToUpper(signalName(signal)), index)
-					}
-					return nil, fmt.Errorf("%s cannot be read", authorizationSetting)
-				}
-			}
-		}
-	}
-	settings.Destinations = destinations
-	httpClient, err := newClient(settings)
-	if err != nil {
+	hard, cancelHard := context.WithCancel(context.Background())
+	exporter := &Exporter{log: log, stop: make(chan struct{}), drain: make(chan struct{}), hard: hard,
+		cancelHard: cancelHard, capacity: make(chan struct{})}
+	exporter.registry.Store(registry)
+	if err := exporter.build(settings); err != nil {
+		cancelHard()
+		exporter.releaseLocks()
 		return nil, err
 	}
-	shutdownContext, cancel := context.WithCancel(context.Background())
-	exporter := &Exporter{client: httpClient, log: log, cancel: cancel}
-	for signal, configured := range destinations {
-		for index, destination := range configured {
-			if destination.QueueDirectory != "" {
-				if exporter.queueLocks == nil {
-					exporter.queueLocks = map[string]*queueLock{}
-				}
-				if _, locked := exporter.queueLocks[destination.QueueDirectory]; !locked {
-					var lock *queueLock
-					lock, err = acquireQueueLock(destination.QueueDirectory)
-					if err == nil {
-						exporter.queueLocks[destination.QueueDirectory] = lock
-					}
-				}
-				if err != nil {
-					cancel()
-					exporter.releaseQueueLocks()
-					return nil, err
-				}
-			}
-			senders := destination.Senders
-			if senders < 1 {
-				senders = 1
-			}
-			state := &endpoint{configuration: destination, notify: make(chan struct{}, senders)}
-			if destination.QueueDirectory != "" {
-				state.queue.disk, err = openDiskQueue(destination.QueueDirectory, signalName(signal), index, destination.QueueMaxSize)
-				if err != nil {
-					exporter.releaseQueueLocks()
-					cancel()
-					return nil, err
-				}
-				state.queue.corrupt = state.queue.disk.corrupt
-				for _, record := range state.queue.disk.records {
-					state.queue.items = append(state.queue.items, item{id: record.id, count: record.count})
-				}
-				state.queue.bytes = state.queue.disk.bytes
-			}
-			exporter.endpoints[signal] = append(exporter.endpoints[signal], state)
-			exporter.wg.Add(senders)
-			for range senders {
-				go exporter.worker(shutdownContext, signal, index, state)
-			}
-			if len(state.queue.items) > 0 {
-				exporter.notifySenders(state)
+	for _, targets := range exporter.destinations {
+		for _, target := range targets {
+			exporter.drainTimeout = max(exporter.drainTimeout, target.configuration.QueueDrainTimeout)
+			exporter.setQueueMetric(target)
+			for _, current := range target.shards {
+				exporter.workers.Add(1)
+				go exporter.work(current)
 			}
 		}
+	}
+	if exporter.drainTimeout == 0 {
+		exporter.drainTimeout = defaultDrainTimeout
 	}
 	return exporter, nil
 }
 
-// Close stops accepting work, drains queued requests for up to five seconds, then cancels.
-func (exporter *Exporter) Close() {
-	exporter.closeOnce.Do(func() {
-		exporter.mu.Lock()
-		exporter.closing = true
-		for _, endpoints := range exporter.endpoints {
-			for _, destination := range endpoints {
-				select {
-				case destination.notify <- struct{}{}:
-				default:
+// build is the first phase of New: everything that can fail, before any goroutine starts.
+func (exporter *Exporter) build(settings config.Export) error {
+	memoryLimit := settings.MemoryMaxSize
+	if memoryLimit <= 0 {
+		memoryLimit = defaultMemoryMaxSize
+	}
+	envelope := 0
+	roots := map[string]bool{}
+	usedQueues := map[string]map[string]bool{}
+	for signal, configured := range settings.Destinations {
+		identities := map[string]bool{}
+		for index, setting := range configured {
+			if setting.AuthorizationPath != "" {
+				if _, err := config.ReadSecret(setting.AuthorizationPath); err != nil {
+					name := setting.AuthorizationSetting
+					if name == "" {
+						name = settingName(signal, index, "AUTHORIZATION_FILE")
+					}
+					return fmt.Errorf("%s cannot be read", name)
 				}
 			}
+			target, err := newDestination(setting, settings.AllowExternal, signal, index)
+			if err != nil {
+				return err
+			}
+			envelope += target.memoryNeed()
+			if target.persistent() {
+				root := setting.QueueDirectory
+				queueSetting := settingName(signal, index, "QUEUE_DIRECTORY")
+				if !roots[root] {
+					lock, lockError := acquireQueueLock(root)
+					if lockError != nil {
+						return lockError
+					}
+					exporter.locks = append(exporter.locks, lock)
+					roots[root] = true
+					usedQueues[root] = map[string]bool{}
+					if err = checkQueueRoot(root, queueSetting); err != nil {
+						return err
+					}
+				}
+				identity := queueIdentity(signal, setting.Name, setting.URL, setting.Tenant)
+				if identities[identity] {
+					return fmt.Errorf("%s repeats the queue identity of another destination", settingName(signal, index, "NAME"))
+				}
+				identities[identity] = true
+				usedQueues[root][identity] = true
+				protocol := setting.Protocol
+				if protocol == "" {
+					protocol = "otlp_http"
+				}
+				manifest := queueManifest(signal, protocol, setting.Name, setting.URL, setting.Tenant, len(target.shards))
+				queues, backlogs, corrupt, openError := openDestinationQueues(root, identity, manifest, len(target.shards), queueSetting)
+				if openError != nil {
+					return openError
+				}
+				target.metrics.corruptRecords += uint64(corrupt) // #nosec G115 -- a count
+				for shardIndex, current := range target.shards {
+					current.disk = queues[shardIndex]
+					for _, item := range backlogs[shardIndex] {
+						current.pending = append(current.pending, item)
+						current.bytes += item.physical
+						current.items++
+					}
+					target.metrics.recordsReplayed += uint64(len(backlogs[shardIndex]))
+				}
+				if corrupt > 0 {
+					exporter.log.Warn("collector export queue removed damaged records", "signal", signalName(signal), "endpoint", index, "count", corrupt)
+				}
+			}
+			exporter.destinations[signal] = append(exporter.destinations[signal], target)
 		}
-		exporter.mu.Unlock()
+	}
+	if envelope > memoryLimit {
+		return fmt.Errorf("COLLECTOR_EXPORT_MEMORY_MAX_SIZE must be at least %dMB for these export queues, senders and batch sizes", (envelope+(1<<20)-1)>>20)
+	}
+	for root, used := range usedQueues {
+		if orphans := orphanQueues(root, used); orphans > 0 {
+			exporter.log.Warn("collector export queue directory holds queues of destinations that are no longer configured", "count", orphans)
+		}
+	}
+	return nil
+}
+
+func newDestination(setting config.Destination, allowExternal bool, signal, index int) (*destination, error) {
+	if setting.Protocol == "loki_push" && signal != signalLogs {
+		return nil, fmt.Errorf("%s supports loki_push for logs only", settingName(signal, index, "PROTOCOL"))
+	}
+	httpClient, headers, err := newHTTPClient(setting, allowExternal, signal, index)
+	if err != nil {
+		return nil, err
+	}
+	labels, err := readExternalLabels(setting.ExternalLabelsPath, signal, index)
+	if err != nil {
+		return nil, err
+	}
+	target := &destination{signal: signal, index: index, configuration: setting, http: httpClient, headers: headers,
+		policy: newRetryPolicy(setting, signal), loki: setting.Protocol == "loki_push", externalLabels: labels,
+		metrics: newEndpointMetrics()}
+	senders := max(1, setting.Senders)
+	capacity := setting.QueueMaxSize
+	if capacity <= 0 {
+		capacity = 10 << 20
+		if signal != signalLogs {
+			capacity = 4 << 20
+		}
+	}
+	items := setting.QueueMaxItems
+	if items <= 0 {
+		items = defaultQueueMaxItems
+	}
+	shardCapacity, shardItems := capacity/senders, max(1, items/senders)
+	target.fragmentLimit = min(shardCapacity-recordOverhead, maxDiskRecordBytes)
+	if target.fragmentLimit < 1<<10 {
+		return nil, fmt.Errorf("%s divided by the senders is too small", settingName(signal, index, "QUEUE_MAX_SIZE"))
+	}
+	if signal == signalLogs {
+		batch := setting.BatchSize
+		if batch <= 0 {
+			batch = 1 << 20
+		}
+		target.fragmentLimit = min(target.fragmentLimit, batch)
+		target.batchLimit, target.batchWait = batch, setting.BatchWait
+	}
+	for number := range senders {
+		target.shards = append(target.shards, &shard{owner: target, number: number, capacity: shardCapacity,
+			maxItems: shardItems, notify: make(chan struct{}, 1)})
+	}
+	return target, nil
+}
+
+// memoryNeed is the most memory the destination can hold: its memory queue, or the batches that
+// its workers read from disk, plus one compressed copy of every request being sent.
+func (target *destination) memoryNeed() int {
+	request := max(target.fragmentLimit, target.batchLimit)
+	perWorker := request
+	if target.configuration.Compression == "gzip" {
+		perWorker += request
+	}
+	need := len(target.shards) * perWorker
+	if !target.persistent() {
+		need += len(target.shards) * target.shards[0].capacity
+	}
+	return need
+}
+
+// SetSelfMetrics connects the exporter to the collector's local registry.
+func (exporter *Exporter) SetSelfMetrics(registry *selfmetrics.Registry) {
+	exporter.registry.Store(registry)
+	for _, targets := range exporter.destinations {
+		for _, target := range targets {
+			exporter.setQueueMetric(target)
+		}
+	}
+}
+
+// Close stops admission, lets the workers send what is queued for up to the drain timeout, then
+// cancels the requests still running. Records of a disk queue that were not acknowledged stay on
+// disk for the next start; what remains in memory is counted as dropped.
+func (exporter *Exporter) Close() {
+	exporter.closeOnce.Do(func() {
+		close(exporter.stop)
+		exporter.admission.Lock()
+		exporter.closed = true
+		exporter.admission.Unlock()
+		close(exporter.drain)
 		done := make(chan struct{})
-		go func() { exporter.wg.Wait(); close(done) }()
+		go func() { exporter.workers.Wait(); close(done) }()
+		timer := time.NewTimer(exporter.drainTimeout)
 		select {
 		case <-done:
-		case <-time.After(5 * time.Second):
-			exporter.cancel()
+		case <-timer.C:
+			exporter.cancelHard()
 			<-done
 		}
-		exporter.client.close()
-		exporter.syncDiskQueues()
-		exporter.releaseQueueLocks()
+		timer.Stop()
+		exporter.cancelHard()
+		for _, targets := range exporter.destinations {
+			for _, target := range targets {
+				for _, current := range target.shards {
+					current.abandon(exporter)
+				}
+				exporter.setQueueMetric(target)
+				target.http.CloseIdleConnections()
+			}
+		}
+		exporter.releaseLocks()
 	})
 }
 
-func (exporter *Exporter) releaseQueueLocks() {
-	for _, lock := range exporter.queueLocks {
+func (exporter *Exporter) releaseLocks() {
+	for _, lock := range exporter.locks {
 		lock.release()
 	}
-	exporter.queueLocks = nil
+	exporter.locks = nil
 }
 
-func (exporter *Exporter) syncDiskQueues() {
-	for _, endpoints := range exporter.endpoints {
-		for _, destination := range endpoints {
-			if destination.queue.disk != nil {
-				_ = destination.queue.disk.syncSegments()
-			}
-		}
+// SubmitLogs admits logs to every log destination. It returns nil once each destination owns
+// them (written and synced to disk when the destination has a disk queue), blocks while a queue
+// is full (unless its QUEUE_BLOCK_ON_OVERFLOW is false: then that destination drops them and
+// counts it), returns ctx.Err() when the context ends first and ErrClosed after Close. Records
+// too large for any request are dropped and counted, not returned as an error.
+func (exporter *Exporter) SubmitLogs(ctx context.Context, value otlp.LogsRequest) error {
+	if len(exporter.destinations[signalLogs]) == 0 {
+		return nil
 	}
+	groups := groupLogs(value)
+	return exporter.admit(ctx, signalLogs, true, func(target *destination) ([]planned, int) { return target.logFragments(groups) })
 }
 
-// OfferLogs queues logs without blocking and without returning an error.
+// SubmitTraces is SubmitLogs for traces.
+func (exporter *Exporter) SubmitTraces(ctx context.Context, value otlp.TracesRequest) error {
+	if len(exporter.destinations[signalTraces]) == 0 {
+		return nil
+	}
+	return exporter.admit(ctx, signalTraces, true, func(target *destination) ([]planned, int) { return target.traceFragments(value) })
+}
+
+// OfferLogs queues logs without blocking: a full queue drops them and counts it.
 func (exporter *Exporter) OfferLogs(value otlp.LogsRequest) {
-	exporter.offer(0, func() []byte { return encodeLogs(value) }, countLogs(value))
+	if len(exporter.destinations[signalLogs]) == 0 {
+		return
+	}
+	groups := groupLogs(value)
+	_ = exporter.admit(context.Background(), signalLogs, false, func(target *destination) ([]planned, int) { return target.logFragments(groups) })
 }
 
-// OfferTraces queues traces without blocking and without returning an error.
+// OfferTraces queues traces without blocking: a full queue drops them and counts it.
 func (exporter *Exporter) OfferTraces(value otlp.TracesRequest) {
-	exporter.offer(1, func() []byte { return encodeTraces(value) }, countTraces(value))
+	if len(exporter.destinations[signalTraces]) == 0 {
+		return
+	}
+	_ = exporter.admit(context.Background(), signalTraces, false, func(target *destination) ([]planned, int) { return target.traceFragments(value) })
 }
 
 // OfferMetrics queues metrics without blocking and without returning an error.
 func (exporter *Exporter) OfferMetrics(value []telemetry.MetricSample) {
-	exporter.mu.Lock()
-	if !exporter.hasDestination(2) {
-		exporter.mu.Unlock()
-		return
-	}
-	// Counted here and not when the request is encoded: a dropped request loses no CPU time.
-	cpu := exporter.cpu.update(value)
-	exporter.mu.Unlock()
-	exporter.offer(2, func() []byte {
-		body := encodeMetrics(value, cpu)
-		if exporter.selfMetrics != nil {
-			body = append(body, encodeSelfMetrics(exporter.selfMetrics.Samples())...)
-		}
-		return body
-	}, len(value))
+	exporter.OfferMetricsAndWorkloads(value, nil)
 }
 
 // OfferMetricsAndWorkloads queues all metric families in one bounded OTLP request.
 func (exporter *Exporter) OfferMetricsAndWorkloads(samples []telemetry.MetricSample, workloads []telemetry.WorkloadMetric) {
-	exporter.mu.Lock()
-	if !exporter.hasDestination(2) {
-		exporter.mu.Unlock()
+	if len(exporter.destinations[signalMetrics]) == 0 {
 		return
 	}
+	// Counted here and not when the request is sent: a dropped request loses no CPU time.
+	exporter.cpuMu.Lock()
 	cpu := exporter.cpu.update(samples)
-	exporter.mu.Unlock()
-	exporter.offer(2, func() []byte {
-		body := append(encodeMetrics(samples, cpu), encodeWorkloads(workloads)...)
-		if exporter.selfMetrics != nil {
-			body = append(body, encodeSelfMetrics(exporter.selfMetrics.Samples())...)
-		}
-		return body
-	}, len(samples)+len(workloads)*4)
+	exporter.cpuMu.Unlock()
+	body := encodeMetrics(samples, cpu)
+	if len(workloads) > 0 {
+		body = append(body, encodeWorkloads(workloads)...)
+	}
+	// The self metrics are not added here: the self-metrics worker sends them through
+	// OfferSelfMetrics on their own schedule, and they must arrive once.
+	exporter.offerMetricBody(body, len(samples)+len(workloads)*4)
 }
 
 // OfferWorkloads queues workload replica metrics for the metrics destination.
 func (exporter *Exporter) OfferWorkloads(value []telemetry.WorkloadMetric) {
-	if len(value) == 0 {
+	if len(value) == 0 || len(exporter.destinations[signalMetrics]) == 0 {
 		return
 	}
-	exporter.offer(2, func() []byte { return encodeWorkloads(value) }, len(value)*4)
+	exporter.offerMetricBody(encodeWorkloads(value), len(value)*4)
 }
 
 // OfferSelfMetrics queues the local registry snapshot as OTLP metrics.
 func (exporter *Exporter) OfferSelfMetrics(value []selfmetrics.Sample) {
-	if len(value) == 0 {
+	if len(value) == 0 || len(exporter.destinations[signalMetrics]) == 0 {
 		return
 	}
-	exporter.offer(2, func() []byte { return encodeSelfMetrics(value) }, len(value))
+	exporter.offerMetricBody(encodeSelfMetrics(value), len(value))
 }
 
-func (exporter *Exporter) offer(signal int, encode func() []byte, count int) {
-	exporter.mu.Lock()
-	if !exporter.hasDestination(signal) {
-		exporter.mu.Unlock()
-		return
-	}
-	if exporter.closing {
-		for index, destination := range exporter.endpoints[signal] {
-			destination.queue.dropped += count
-			exporter.addDropped(signal, index, count, "closed")
-		}
-		exporter.mu.Unlock()
-		exporter.log.Warn("collector export dropped", "signal", signalName(signal), "reason", "closed")
-		return
-	}
-	exporter.mu.Unlock()
-	body := encode()
+// offerMetricBody queues one encoded metrics request on the shards in turn.
+func (exporter *Exporter) offerMetricBody(body []byte, count int) {
 	if len(body) == 0 {
 		return
 	}
-	exporter.mu.Lock()
-	closing := exporter.closing
-	exporter.mu.Unlock()
-	if closing {
-		exporter.mu.Lock()
-		for index, destination := range exporter.endpoints[signal] {
-			destination.queue.dropped += count
-			exporter.addDropped(signal, index, count, "closed")
+	turn := exporter.roundRobin.Add(1)
+	_ = exporter.admit(context.Background(), signalMetrics, false, func(target *destination) ([]planned, int) {
+		if len(body) > target.fragmentLimit {
+			return nil, count
 		}
-		exporter.mu.Unlock()
-		exporter.log.Warn("collector export dropped", "signal", signalName(signal), "reason", "closed")
-		return
-	}
-	exporter.mu.Lock()
-	destinations := append([]*endpoint(nil), exporter.endpoints[signal]...)
-	exporter.mu.Unlock()
-	compression := make(map[string][]byte)
-	compressionLimits := make(map[string]int)
-	for _, destination := range destinations {
-		setting := destination.configuration.Compression
-		if setting != "gzip" {
+		shardIndex := int(turn % uint64(len(target.shards))) // #nosec G115 -- small
+		return []planned{{shardIndex, &fragment{body: body, size: len(body), count: count, streams: 1, admitted: time.Now()}}}, 0
+	})
+}
+
+// admit hands the fragments of one request to every destination of the signal.
+func (exporter *Exporter) admit(ctx context.Context, signal int, blocking bool, build func(*destination) ([]planned, int)) error {
+	exporter.admission.RLock()
+	defer exporter.admission.RUnlock()
+	targets := exporter.destinations[signal]
+	plans := make([][]planned, len(targets))
+	for index, target := range targets {
+		var tooLarge int
+		plans[index], tooLarge = build(target)
+		if exporter.closed {
+			exporter.drop(target, reasonClosed, countOf(plans[index])+tooLarge, sizeOf(plans[index]), 0)
 			continue
 		}
-		limit := destination.configuration.QueueMaxSize
-		if limit == 0 {
-			limit = maxQueueBytes
-		}
-		if limit > compressionLimits[setting] {
-			compressionLimits[setting] = limit
-		}
+		exporter.drop(target, reasonBatchTooLarge, tooLarge, 0, 0)
 	}
-	for setting, limit := range compressionLimits {
-		compressed, compressionError := gzipBody(body, limit)
-		if compressionError == nil {
-			compression[setting] = compressed
+	if exporter.closed {
+		if blocking {
+			return ErrClosed
 		}
+		return nil
 	}
-	for index, destination := range destinations {
-		queuedBody := body
-		if destination.configuration.Compression == "gzip" {
-			compressed, compressedOK := compression[destination.configuration.Compression]
-			if !compressedOK {
-				exporter.mu.Lock()
-				destination.queue.dropped += count
-				exporter.addDropped(signal, index, count, "queue_full")
-				exporter.mu.Unlock()
-				continue
+	for index, target := range targets {
+		if target.persistent() {
+			for _, item := range plans[index] {
+				item.fragment.physical = item.fragment.size + recordOverhead
 			}
-			queuedBody = compressed
-		}
-		queueMaxSize := destination.configuration.QueueMaxSize
-		if queueMaxSize == 0 {
-			queueMaxSize = maxQueueBytes
-		}
-		if destination.queue.disk != nil {
-			destination.diskMu.Lock()
-			queued, appendError := destination.queue.disk.append(queuedBody, count)
-			destination.diskMu.Unlock()
-			if appendError != nil {
-				exporter.mu.Lock()
-				destination.queue.dropped += count
-				destination.queue.reason = "queue full"
-				exporter.addDropped(signal, index, count, "queue_full")
-				exporter.mu.Unlock()
-				continue
+		} else {
+			for _, item := range plans[index] {
+				item.fragment.physical = item.fragment.size
 			}
-			exporter.mu.Lock()
-			destination.queue.items = append(destination.queue.items, queued)
-			destination.queue.bytes = destination.queue.disk.bytes
-			exporter.setQueueMetric(signal, index, len(destination.queue.items))
-			exporter.notifySenders(destination)
-			exporter.mu.Unlock()
-			continue
-		}
-		exporter.mu.Lock()
-		if destination.queue.bytes+len(queuedBody) > queueMaxSize {
-			destination.queue.dropped += count
-			destination.queue.reason = "queue full"
-			exporter.addDropped(signal, index, count, "queue_full")
-			exporter.setQueueMetric(signal, index, len(destination.queue.items))
-			exporter.mu.Unlock()
-			continue
-		}
-		destination.queue.items = append(destination.queue.items, item{body: queuedBody, count: count})
-		destination.queue.bytes += len(queuedBody)
-		exporter.setQueueMetric(signal, index, len(destination.queue.items))
-		exporter.notifySenders(destination)
-		exporter.mu.Unlock()
-	}
-}
-
-func (exporter *Exporter) notifySenders(destination *endpoint) {
-	senders := destination.configuration.Senders
-	if senders < 1 {
-		senders = 1
-	}
-	for range senders {
-		select {
-		case destination.notify <- struct{}{}:
-		default:
-			return
 		}
 	}
-}
-
-func (exporter *Exporter) hasDestination(signal int) bool {
-	return len(exporter.endpoints[signal]) > 0
-}
-
-func (exporter *Exporter) worker(workerContext context.Context, signal, endpointIndex int, destination *endpoint) {
-	defer exporter.wg.Done()
-	ticker := time.NewTicker(time.Minute)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-destination.notify:
-			exporter.deliverOne(workerContext, signal, endpointIndex, destination)
-			exporter.mu.Lock()
-			queueHasItems := len(destination.queue.items) > 0
-			exporter.mu.Unlock()
-			if queueHasItems {
-				exporter.notifySenders(destination)
+	// Reserve the blocking destinations all at once, so that a cancellation never leaves one
+	// destination with the data and another without it. A request larger than a whole shard is
+	// admitted fragment by fragment instead.
+	reserved := make([]bool, len(targets))
+	if blocking {
+		started := time.Now()
+		var waiting []int
+		for index, target := range targets {
+			if target.configuration.QueueBlockOnOverflow && fits(target, plans[index]) {
+				waiting = append(waiting, index)
 			}
-		case <-ticker.C:
-			exporter.report(signal, endpointIndex, destination)
-		case <-workerContext.Done():
-			exporter.dropAll(signal, endpointIndex, destination, "canceled")
-			exporter.report(signal, endpointIndex, destination)
-			return
 		}
-		exporter.mu.Lock()
-		closing, empty := exporter.closing, len(destination.queue.items) == 0
-		exporter.mu.Unlock()
-		if closing && empty {
-			exporter.report(signal, endpointIndex, destination)
-			return
+		for len(waiting) > 0 {
+			wait := exporter.capacityChanged()
+			if exporter.reserveAll(targets, plans, waiting) {
+				for _, index := range waiting {
+					reserved[index] = true
+				}
+				break
+			}
+			select {
+			case <-ctx.Done():
+				exporter.recordBlocked(targets, waiting, started)
+				return ctx.Err()
+			case <-exporter.stop:
+				exporter.recordBlocked(targets, waiting, started)
+				return ErrClosed
+			case <-wait:
+			}
+		}
+		exporter.recordBlocked(targets, waiting, started)
+	}
+	for index, target := range targets {
+		waitForSpace := blocking && target.configuration.QueueBlockOnOverflow
+		for position, item := range plans[index] {
+			current := target.shards[item.shard]
+			if !reserved[index] {
+				if err := exporter.reserveOne(ctx, current, item.fragment, waitForSpace); err != nil {
+					if errors.Is(err, errQueueFull) {
+						exporter.drop(target, reasonQueueFull, item.fragment.count, item.fragment.size, 0)
+						continue
+					}
+					return err
+				}
+			}
+			if err := exporter.commit(ctx, current, item.fragment, blocking); err != nil {
+				if reserved[index] {
+					for _, rest := range plans[index][position+1:] {
+						target.shards[rest.shard].unreserve(exporter, rest.fragment)
+					}
+				}
+				if errors.Is(err, errStorage) {
+					exporter.drop(target, reasonQueueWriteFailed, item.fragment.count, item.fragment.size, 0)
+					continue
+				}
+				return err
+			}
 		}
 	}
+	return nil
 }
 
-func (exporter *Exporter) deliverOne(requestContext context.Context, signal, endpointIndex int, destination *endpoint) bool {
-	exporter.mu.Lock()
-	if len(destination.queue.items) == 0 {
-		exporter.mu.Unlock()
-		return false
+var errQueueFull = errors.New("queue full")
+
+func countOf(plans []planned) int {
+	total := 0
+	for _, item := range plans {
+		total += item.fragment.count
 	}
-	current := destination.queue.items[0]
-	destination.queue.items[0] = item{}
-	destination.queue.items = destination.queue.items[1:]
-	destination.queue.bytes -= len(current.body)
-	exporter.setQueueMetric(signal, endpointIndex, len(destination.queue.items))
-	exporter.mu.Unlock()
-	var diskRecord diskRecord
-	if destination.queue.disk != nil {
-		destination.diskMu.Lock()
-		var reserved bool
-		diskRecord, reserved = destination.queue.disk.reserve(current.id)
-		if !reserved {
-			destination.diskMu.Unlock()
+	return total
+}
+
+func sizeOf(plans []planned) int {
+	total := 0
+	for _, item := range plans {
+		total += item.fragment.size
+	}
+	return total
+}
+
+// fits reports whether all fragments of a request can be in their shards at the same time.
+func fits(target *destination, plans []planned) bool {
+	bytes := make([]int, len(target.shards))
+	items := make([]int, len(target.shards))
+	for _, item := range plans {
+		bytes[item.shard] += item.fragment.physical
+		items[item.shard]++
+	}
+	for index, current := range target.shards {
+		if bytes[index] > current.capacity || items[index] > current.maxItems {
 			return false
 		}
-		current.body, _ = destination.queue.disk.readRecord(diskRecord)
-		if current.body == nil {
-			destination.queue.disk.dropCorrupt(current.id)
-			exporter.mu.Lock()
-			destination.queue.bytes = destination.queue.disk.bytes
-			destination.queue.corrupt++
-			destination.queue.dropped += current.count
-			exporter.addDropped(signal, endpointIndex, current.count, "corrupt")
-			exporter.mu.Unlock()
-			destination.diskMu.Unlock()
-			return true
-		}
-		destination.diskMu.Unlock()
 	}
-	ok, reason := exporter.client.sendDestination(requestContext, destination.configuration, current.body)
-	if destination.queue.disk != nil && reason != "canceled" {
-		destination.diskMu.Lock()
-		if err := destination.queue.disk.acknowledge(current.id); err != nil {
-			reason = "queue_ack_failed"
-			ok = false
-		}
-		destination.diskMu.Unlock()
-	}
-	exporter.mu.Lock()
-	if destination.queue.disk != nil {
-		destination.queue.bytes = destination.queue.disk.bytes
-	}
-	if ok {
-		destination.queue.sent += current.count
-		if exporter.selfMetrics != nil {
-			exporter.selfMetrics.Add("items_sent_total", uint64(current.count), exporter.labels(signal, endpointIndex)...)
-			exporter.selfMetrics.Add("export_requests_total", 1, append(exporter.labels(signal, endpointIndex), selfmetrics.Label{Name: "result", Value: "success"})...)
-			exporter.selfMetrics.SetTimestamp("last_success_timestamp_seconds", time.Now(), exporter.labels(signal, endpointIndex)...)
-		}
-	} else if reason == "canceled" && destination.queue.disk != nil {
-		// The disk record was reserved but deliberately not acknowledged. It remains
-		// durable and will be replayed after a restart, so it was not dropped.
-		exporter.mu.Unlock()
-		return true
-	} else {
-		destination.queue.dropped += current.count
-		destination.queue.reason = reason
-		if exporter.selfMetrics != nil {
-			exporter.selfMetrics.Add("items_dropped_total", uint64(current.count), append(exporter.labels(signal, endpointIndex), selfmetrics.Label{Name: "reason", Value: "request_failed"})...)
-			exporter.selfMetrics.Add("export_requests_total", 1, append(exporter.labels(signal, endpointIndex), selfmetrics.Label{Name: "result", Value: "failure"})...)
-		}
-	}
-	exporter.mu.Unlock()
 	return true
 }
 
-func (exporter *Exporter) labels(signal, endpointIndex int) []selfmetrics.Label {
-	return []selfmetrics.Label{{Name: "signal", Value: signalName(signal)}, {Name: "destination", Value: "export"}, {Name: "endpoint", Value: strconv.Itoa(endpointIndex)}}
-}
-
-func (exporter *Exporter) addDropped(signal, endpointIndex, count int, reason string) {
-	if exporter.selfMetrics != nil {
-		exporter.selfMetrics.Add("items_dropped_total", uint64(count), append(exporter.labels(signal, endpointIndex), selfmetrics.Label{Name: "reason", Value: reason})...)
+func (exporter *Exporter) reserveAll(targets []*destination, plans [][]planned, waiting []int) bool {
+	type taken struct {
+		current *shard
+		item    *fragment
 	}
-}
-
-func (exporter *Exporter) dropAll(signal, endpointIndex int, destination *endpoint, reason string) {
-	exporter.mu.Lock()
-	if destination.queue.disk == nil {
-		for _, current := range destination.queue.items {
-			destination.queue.dropped += current.count
+	var done []taken
+	for _, index := range waiting {
+		for _, item := range plans[index] {
+			current := targets[index].shards[item.shard]
+			if !current.reserve(item.fragment) {
+				for _, previous := range done {
+					previous.current.unreserve(nil, previous.item)
+				}
+				return false
+			}
+			done = append(done, taken{current, item.fragment})
 		}
-		destination.queue.items = nil
-		destination.queue.bytes = 0
-		exporter.setQueueMetric(signal, endpointIndex, 0)
-	} else {
-		// Disk records are durable until acknowledged. They are intentionally left
-		// on disk and are not counted as dropped during cancellation or shutdown.
-		exporter.setQueueMetric(signal, endpointIndex, len(destination.queue.items))
 	}
-	destination.queue.reason = reason
-	exporter.mu.Unlock()
+	return true
 }
-func (exporter *Exporter) report(signal, endpointIndex int, destination *endpoint) {
-	exporter.mu.Lock()
-	sent, dropped, reason := destination.queue.sent, destination.queue.dropped, destination.queue.reason
-	destination.queue.sent, destination.queue.dropped, destination.queue.reason = 0, 0, ""
-	exporter.mu.Unlock()
-	if sent > 0 || dropped > 0 {
-		exporter.log.Info("collector export", "signal", signalName(signal), "endpoint", endpointIndex, "sent", sent, "dropped", dropped, "reason", reason)
+
+func (exporter *Exporter) reserveOne(ctx context.Context, current *shard, item *fragment, wait bool) error {
+	started := time.Now()
+	defer func() {
+		if waited := time.Since(started); waited > time.Millisecond {
+			current.owner.metrics.blockedFor(waited)
+		}
+	}()
+	for {
+		changed := exporter.capacityChanged()
+		if current.reserve(item) {
+			return nil
+		}
+		if !wait || item.physical > current.capacity {
+			return errQueueFull
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-exporter.stop:
+			return ErrClosed
+		case <-changed:
+		}
 	}
+}
+
+func (exporter *Exporter) recordBlocked(targets []*destination, waiting []int, started time.Time) {
+	if waited := time.Since(started); waited > time.Millisecond {
+		for _, index := range waiting {
+			targets[index].metrics.blockedFor(waited)
+		}
+	}
+}
+
+// commit stores a reserved fragment in its shard. A disk write that fails is retried with
+// Alloy's WAL backoff (50ms to 30s) while a blocking caller waits; a non-blocking offer drops it.
+func (exporter *Exporter) commit(ctx context.Context, current *shard, item *fragment, blocking bool) error {
+	target := current.owner
+	if current.disk != nil {
+		delay := minimumStorageBackoff
+		for {
+			err := current.disk.append(item)
+			if err == nil {
+				target.metrics.add(&target.metrics.recordsWritten, 1)
+				item.body = nil // the disk holds it now
+				break
+			}
+			target.metrics.add(&target.metrics.writeFailures, 1)
+			exporter.warn(target, "collector export queue write failed", 0, item.count, reasonQueueWriteFailed)
+			if !blocking {
+				current.unreserve(exporter, item)
+				return errStorage
+			}
+			timer := time.NewTimer(delay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				current.unreserve(exporter, item)
+				return ctx.Err()
+			case <-exporter.stop:
+				timer.Stop()
+				current.unreserve(exporter, item)
+				return ErrClosed
+			case <-timer.C:
+			}
+			delay = min(delay*2, maximumStorageBackoff)
+		}
+	}
+	current.push(item)
+	exporter.setQueueMetric(target)
+	return nil
+}
+
+func (exporter *Exporter) capacityChanged() <-chan struct{} {
+	exporter.capacityMu.Lock()
+	defer exporter.capacityMu.Unlock()
+	return exporter.capacity
+}
+
+func (exporter *Exporter) capacityReleased() {
+	exporter.capacityMu.Lock()
+	close(exporter.capacity)
+	exporter.capacity = make(chan struct{})
+	exporter.capacityMu.Unlock()
+}
+
+func (exporter *Exporter) draining() bool {
+	select {
+	case <-exporter.drain:
+		return true
+	default:
+		return false
+	}
+}
+
+func (exporter *Exporter) labels(target *destination) []selfmetrics.Label {
+	return []selfmetrics.Label{{Name: "signal", Value: signalName(target.signal)}, {Name: "destination", Value: "export"}, {Name: "endpoint", Value: strconv.Itoa(target.index)}}
+}
+
+func (exporter *Exporter) setQueueMetric(target *destination) {
+	registry := exporter.registry.Load()
+	if registry == nil {
+		return
+	}
+	queued := 0
+	for _, current := range target.shards {
+		current.mu.Lock()
+		queued += len(current.pending) + len(current.inflight)
+		current.mu.Unlock()
+	}
+	registry.Set("queue_items", float64(queued), exporter.labels(target)...)
+}
+
+// drop counts records that will not be delivered, in the delivery metrics and the self metrics.
+func (exporter *Exporter) drop(target *destination, reason string, count, size, status int) {
+	if count <= 0 {
+		return
+	}
+	target.metrics.dropped(reason, count, size)
+	if registry := exporter.registry.Load(); registry != nil {
+		registry.Add("items_dropped_total", uint64(count), append(exporter.labels(target), selfmetrics.Label{Name: "reason", Value: selfMetricReason(reason)})...) // #nosec G115 -- positive
+	}
+	exporter.warn(target, "collector export dropped", status, count, reason)
+}
+
+// selfMetricReason maps a drop reason to the fixed vocabulary of the self-metrics registry.
+func selfMetricReason(reason string) string {
+	switch reason {
+	case reasonQueueFull:
+		return "queue_full"
+	case reasonClosed:
+		return "closed"
+	case reasonShutdownTimeout:
+		return "canceled"
+	case reasonBatchTooLarge, reasonRateLimited, reasonIngesterError, reasonPartialRejection:
+		return "rejected"
+	}
+	return "request_failed"
+}
+
+// warn logs at most once per interval and destination, with counts and fixed words only.
+func (exporter *Exporter) warn(target *destination, message string, status, count int, reason string) {
+	now := time.Now().UnixNano()
+	last := target.lastWarning.Load()
+	if now-last < int64(warningInterval) || !target.lastWarning.CompareAndSwap(last, now) {
+		return
+	}
+	attributes := []any{"signal", signalName(target.signal), "endpoint", target.index, "count", count, "reason", reason}
+	if status > 0 {
+		attributes = append(attributes, "status", status)
+	}
+	exporter.log.Warn(message, attributes...)
 }
 
 func signalName(signal int) string {
-	if signal == 0 {
+	switch signal {
+	case signalLogs:
 		return "logs"
-	}
-	if signal == 1 {
+	case signalTraces:
 		return "traces"
 	}
 	return "metrics"

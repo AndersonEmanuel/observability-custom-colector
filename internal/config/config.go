@@ -34,6 +34,7 @@ const (
 
 // Settings is the validated configuration. REST and Kafka are both nil in standalone mode.
 type Settings struct {
+	Discovery          Discovery
 	Cluster            string
 	Namespaces         []string
 	SamplingInterval   time.Duration
@@ -79,6 +80,7 @@ type Logs struct {
 	ExcludeContainers []string
 	ExcludePods       []string
 	MinLevel          string
+	Processing        LogsProcessing
 }
 
 // Traces receives OTLP from the pods of these namespaces.
@@ -88,10 +90,12 @@ type Traces struct {
 	GRPCPort        int
 	TokenPath       string
 	SamplingPercent uint16
+	Receiver        TracesReceiver
 }
 
 // Export is the optional best-effort OTLP/HTTP protobuf fan-out.
 type Export struct {
+	MemoryMaxSize                                                            int
 	LogsURL, TracesURL, MetricsURL                                           string
 	AuthPath, Tenant, CAPath                                                 string
 	LogsAuthorizationPath, TracesAuthorizationPath, MetricsAuthorizationPath string
@@ -102,6 +106,7 @@ type Export struct {
 
 // Destination is one independently queued export destination.
 type Destination struct {
+	DeliveryOptions
 	URL, AuthorizationPath, Tenant, CAPath            string
 	AuthorizationSetting                              string
 	ClientCertificatePath, ClientKeyPath, HeadersPath string
@@ -206,6 +211,9 @@ func load(environment lookup, names []string) (Settings, error) {
 	if err = environment.signals(&settings); err != nil {
 		return Settings{}, err
 	}
+	if err = environment.tracesReceiver(&settings); err != nil {
+		return Settings{}, err
+	}
 	if settings.Traces != nil && (settings.Traces.Port == settings.HealthPort ||
 		(settings.Traces.GRPCPort != 0 && settings.Traces.GRPCPort == settings.HealthPort)) {
 		return Settings{}, errors.New("COLLECTOR_HEALTH_PORT must differ from COLLECTOR_TRACES_PORT")
@@ -227,6 +235,9 @@ func load(environment lookup, names []string) (Settings, error) {
 	if settings.REST == nil && settings.Kafka == nil && settings.Resources != nil {
 		return Settings{}, errors.New("COLLECTOR_RESOURCES_ENABLED is refused without a central instance: " +
 			"resource state is not exported")
+	}
+	if err = environment.discovery(&settings); err != nil {
+		return Settings{}, err
 	}
 	settings.UnknownNames = unknownNames(names)
 	if len(settings.UnknownNames) > 0 {
@@ -319,6 +330,7 @@ var knownNames = func() map[string]bool {
 	}
 	properties := []string{"AUTHORIZATION_FILE", "TENANT", "CA_FILE", "CLIENT_CERTIFICATE_FILE", "CLIENT_KEY_FILE", "HEADERS_FILE", "QUEUE_DIRECTORY", "TIMEOUT", "RETRY_ENABLED", "RETRY_INITIAL_INTERVAL", "RETRY_MAX_INTERVAL", "RETRY_MAX_ELAPSED_TIME", "COMPRESSION", "QUEUE_MAX_SIZE", "SENDERS", "ALLOW_EXTERNAL"}
 	for _, signal := range []string{"LOGS", "TRACES", "METRICS"} {
+		properties := deliveryProperties(signal, properties)
 		for _, property := range properties {
 			result["COLLECTOR_"+signal+"_EXPORT_"+property] = true
 		}
@@ -328,7 +340,8 @@ var knownNames = func() map[string]bool {
 			}
 		}
 	}
-	for _, property := range properties {
+	result["COLLECTOR_EXPORT_MEMORY_MAX_SIZE"] = true
+	for _, property := range deliveryProperties("LOGS", properties) {
 		result["COLLECTOR_EXPORT_"+property] = true
 	}
 	return result
@@ -430,6 +443,7 @@ func (environment lookup) export(settings *Settings) error {
 	}
 	parseDestination := func(destination Destination, resolve func(string, string) (string, string), settingPrefix string) (Destination, error) {
 		var settingName string
+		resolve = withSignalDefaults(resolve, signalOf(settingPrefix))
 		timeoutRaw, timeoutName := resolve("TIMEOUT", "30s")
 		destination.Timeout, _ = time.ParseDuration(timeoutRaw)
 		if parsed, parseError := time.ParseDuration(timeoutRaw); parseError != nil || parsed < time.Second || parsed > time.Minute {
@@ -453,11 +467,11 @@ func (environment lookup) export(settings *Settings) error {
 		initial, initialError := time.ParseDuration(initialRaw)
 		maximum, maximumError := time.ParseDuration(maxRaw)
 		elapsed, elapsedError := time.ParseDuration(elapsedRaw)
-		if initialError != nil || initial < time.Second || initial > time.Minute {
+		if initialError != nil || initial < 500*time.Millisecond || initial > time.Minute {
 			if initialName == "" {
 				initialName = settingPrefix + "RETRY_INITIAL_INTERVAL"
 			}
-			return Destination{}, fmt.Errorf("%s must be a duration from 1s to 1m", initialName)
+			return Destination{}, fmt.Errorf("%s must be a duration from 500ms to 1m", initialName)
 		}
 		if maximumError != nil || maximum < initial || maximum > 5*time.Minute {
 			if maxName == "" {
@@ -513,7 +527,7 @@ func (environment lookup) export(settings *Settings) error {
 			return Destination{}, fmt.Errorf("%s must be true or false", allowName)
 		}
 		destination.AllowExternal = allowRaw == "true"
-		return destination, nil
+		return delivery(destination, resolve, settingPrefix)
 	}
 	signals := []struct {
 		word, singleURL, authorizationName, tenantName string
@@ -525,6 +539,7 @@ func (environment lookup) export(settings *Settings) error {
 		{"METRICS", "COLLECTOR_METRICS_EXPORT_URL", "COLLECTOR_METRICS_EXPORT_AUTHORIZATION_FILE", "COLLECTOR_METRICS_EXPORT_TENANT", settings.MetricsEnabled, &result.MetricsURL, &result.MetricsAuthorizationPath, &result.MetricsTenant},
 	}
 	for signalIndex, signal := range signals {
+		properties := deliveryProperties(signal.word, properties)
 		*signal.legacyAuthorization = environment.text(signal.authorizationName, "")
 		*signal.legacyTenant = environment.text(signal.tenantName, "")
 		singlePresent := false
@@ -653,6 +668,9 @@ func (environment lookup) export(settings *Settings) error {
 		return err
 	}
 	result.AllowExternal = allow
+	if err := environment.deliveryLimits(&result, configured); err != nil {
+		return err
+	}
 	if !configured {
 		if result.AuthPath != "" || result.CAPath != "" || result.Tenant != "" || result.AllowExternal ||
 			result.LogsAuthorizationPath != "" || result.TracesAuthorizationPath != "" || result.MetricsAuthorizationPath != "" ||
@@ -692,7 +710,7 @@ func parseSize(raw string) (int, error) {
 	unit := raw[len(digits):]
 	multiplier := map[string]int{"KB": 1 << 10, "MB": 1 << 20, "GB": 1 << 30}[unit]
 	value, err := strconv.Atoi(digits)
-	if err != nil || multiplier == 0 {
+	if err != nil || multiplier == 0 || value < 0 || value > (1<<30)/multiplier {
 		return 0, errors.New("invalid size")
 	}
 	return value * multiplier, nil
@@ -798,18 +816,21 @@ func (environment lookup) signals(settings *Settings) error {
 	if settings.Logs, err = environment.logs(settings.Namespaces); err != nil {
 		return err
 	}
+	if err = environment.logsProcessing(settings.Logs); err != nil {
+		return err
+	}
 	if settings.Traces, err = environment.traces(settings.Namespaces); err != nil {
 		return err
 	}
 	rawURL := environment.text("COLLECTOR_CENTRAL_OTLP_URL", "")
 	if settings.REST == nil && settings.Kafka == nil {
-		if settings.Logs != nil && environment.text("COLLECTOR_LOGS_EXPORT_URL", "") == "" {
+		if settings.Logs != nil && !environment.hasExportURL("LOGS") {
 			return errors.New("COLLECTOR_LOGS_ENABLED needs COLLECTOR_LOGS_EXPORT_URL without a central instance")
 		}
-		if settings.Traces != nil && environment.text("COLLECTOR_TRACES_EXPORT_URL", "") == "" {
+		if settings.Traces != nil && !environment.hasExportURL("TRACES") {
 			return errors.New("COLLECTOR_TRACES_ENABLED needs COLLECTOR_TRACES_EXPORT_URL without a central instance")
 		}
-		if settings.MetricsEnabled && environment.text("COLLECTOR_METRICS_EXPORT_URL", "") == "" {
+		if settings.MetricsEnabled && !environment.hasExportURL("METRICS") {
 			if environment.text("COLLECTOR_METRICS_ENABLED", "") != "" {
 				return errors.New("COLLECTOR_METRICS_ENABLED needs COLLECTOR_METRICS_EXPORT_URL without a central instance")
 			}

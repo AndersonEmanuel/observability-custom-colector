@@ -8,16 +8,20 @@ Read the repository's `AGENTS.md` first, then `docs/README.md` here.
 
 ```text
 cmd/log-sentinel-collector   process wiring: settings, signals, exit code
-internal/collector           one cycle: read, observe, queue, deliver
+internal/collector           sampling cycle, state metrics, central sender
 internal/kube                read-only Kubernetes HTTP client, owner chains, quantities, pod logs
-internal/inventory           the pods of the last cycle, by address; shared by logs and traces
+internal/inventory           the pods discovery published, by address; shared by logs and traces
+internal/metricpoint         the metric point that state and usage metrics take before export
 internal/logship             container logs: positions, stack traces, levels, OTLP
+internal/logprocess          fixed log processing: extraction, levels, drop rules, limits, masking
 internal/traces              OTLP trace receiver: sender identity, cleaning, forwarding
 internal/otlp                the OTLP JSON that leaves the collector
 internal/delivery            REST and Kafka transports, the bounded buffer
 internal/telemetry           the TelemetryBatch v1 envelope, masking, packing
 internal/export              optional OTLP/HTTP protobuf destinations
 internal/netguard            the addresses that an optional destination may have
+internal/selfmetrics         the registered self metrics and their fixed label words
+internal/health              liveness, readiness, component health and /metrics
 internal/config              COLLECTOR_* variables and secret files
 ```
 
@@ -29,8 +33,9 @@ internal/config              COLLECTOR_* variables and secret files
 - `kube` has no method that writes, and none for Secrets or ConfigMaps. Pod logs are read only in
   `COLLECTOR_LOGS_NAMESPACES`; see ADR-0017 in the Log Sentinel repository.
 - Logs and traces exist only here, not in the Python collector.
-- `export` imports only config, netguard, otlp and telemetry; it is best effort and never owns
-  central delivery.
+- `export` imports only config, inventory, metricpoint, netguard, otlp, selfmetrics and telemetry;
+  it is best effort and never owns central delivery. `metricpoint` and `selfmetrics` are leaf
+  packages that import no other package of the module.
 - The envelope is owned by `python/log-sentinel-core` (`domain/monitoring.py`). Change it there
   first, then run `go test ./internal/collector -update` and the Python test that reads
   `internal/collector/testdata/batch.json`.

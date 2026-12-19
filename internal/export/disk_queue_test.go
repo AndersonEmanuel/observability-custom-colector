@@ -1,10 +1,14 @@
 package export
 
 import (
+	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -12,36 +16,68 @@ import (
 
 	"andersonemanuel/log-sentinel-collector/internal/config"
 	"andersonemanuel/log-sentinel-collector/internal/otlp"
-	"andersonemanuel/log-sentinel-collector/internal/selfmetrics"
-	"log/slog"
 )
+
+func diskDestination(url, directory string) config.Destination {
+	return config.Destination{
+		URL: url, QueueDirectory: directory, Timeout: time.Second, RetryEnabled: true,
+		RetryInitialInterval: time.Millisecond, RetryMaxInterval: 2 * time.Millisecond, RetryMaxElapsedTime: time.Hour,
+		Compression: "none", QueueMaxSize: 256 << 10, Senders: 1,
+		DeliveryOptions: config.DeliveryOptions{QueueBlockOnOverflow: true, WALMaxSegmentAge: time.Hour, QueueDrainTimeout: 50 * time.Millisecond},
+	}
+}
+
+func logsWith(text string) otlp.LogsRequest {
+	return otlp.LogsRequest{ResourceLogs: []otlp.ResourceLogs{{
+		Resource:  otlp.Resource{Attributes: []otlp.Attribute{otlp.String("k8s.pod.name", "api")}},
+		ScopeLogs: []otlp.ScopeLogs{{LogRecords: []otlp.LogRecord{{TimeUnixNano: 1, Body: otlp.Value{StringValue: text}}}}},
+	}}}
+}
+
+// records lists the queued record files under a queue directory.
+func records(t *testing.T, root string) []string {
+	t.Helper()
+	var found []string
+	err := filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
+		if err == nil && recordName.MatchString(entry.Name()) {
+			found = append(found, path)
+		}
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return found
+}
 
 func TestExporterDiskQueueDeliversAfterRestart(t *testing.T) {
 	var available atomic.Bool
-	delivered := make(chan struct{}, 1)
-	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+	delivered := make(chan []byte, 4)
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		if !available.Load() {
 			writer.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
-		delivered <- struct{}{}
+		body, _ := io.ReadAll(request.Body)
+		delivered <- body
 		writer.WriteHeader(http.StatusAccepted)
 	}))
 	defer server.Close()
-	settings := config.Export{Destinations: [3][]config.Destination{{{
-		URL: server.URL, QueueDirectory: t.TempDir(), Timeout: 100 * time.Millisecond,
-		RetryEnabled: true, RetryInitialInterval: time.Millisecond, RetryMaxInterval: time.Millisecond,
-		RetryMaxElapsedTime: time.Hour, Compression: "none", QueueMaxSize: 256 << 10, Senders: 1,
-	}}}}
+	directory := t.TempDir()
+	settings := config.Export{Destinations: [3][]config.Destination{{diskDestination(server.URL, directory)}}}
 	first, err := New(settings, slog.Default())
 	if err != nil {
 		t.Fatal(err)
 	}
-	first.OfferLogs(otlp.LogsRequest{ResourceLogs: []otlp.ResourceLogs{{}}})
-	first.cancel()
+	if err = first.SubmitLogs(t.Context(), logsWith("kept through the restart")); err != nil {
+		t.Fatal(err)
+	}
+	if len(records(t, directory)) != 1 {
+		t.Fatal("Submit returned before the record was on disk")
+	}
 	first.Close()
-	if len(first.endpoints[0][0].queue.disk.records) == 0 {
-		t.Fatal("queued record was acknowledged during shutdown")
+	if len(records(t, directory)) != 1 {
+		t.Fatal("the record was acknowledged during shutdown")
 	}
 	available.Store(true)
 	second, err := New(settings, slog.Default())
@@ -50,227 +86,288 @@ func TestExporterDiskQueueDeliversAfterRestart(t *testing.T) {
 	}
 	defer second.Close()
 	select {
-	case <-delivered:
+	case body := <-delivered:
+		if !strings.Contains(string(body), "kept through the restart") {
+			t.Fatal("replayed another body")
+		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("replayed export was not delivered")
 	}
+	deadline := time.Now().Add(2 * time.Second)
+	for len(records(t, directory)) != 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if len(records(t, directory)) != 0 {
+		t.Fatal("delivered record was not removed")
+	}
 }
 
-func TestExporterDiskQueueCancellationKeepsRecordAndDropMetric(t *testing.T) {
-	requestStarted := make(chan struct{})
-	releaseRequest := make(chan struct{})
-	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
-		close(requestStarted)
-		select {
-		case <-request.Context().Done():
-		case <-releaseRequest:
+func TestExporterDiskQueueCancellationDuringTransportBackoffKeepsRecord(t *testing.T) {
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		hijacker, _ := writer.(http.Hijacker)
+		connection, _, err := hijacker.Hijack()
+		if err == nil {
+			_ = connection.Close() // no answer: a transport error
 		}
 	}))
 	defer server.Close()
-	settings := config.Export{Destinations: [3][]config.Destination{{{
-		URL: server.URL, QueueDirectory: t.TempDir(), Timeout: time.Second,
-		RetryEnabled: false, Compression: "none", QueueMaxSize: 256 << 10, Senders: 1,
-	}}}}
-	exporter, err := New(settings, slog.Default())
+	directory := t.TempDir()
+	setting := diskDestination(server.URL, directory)
+	setting.RetryInitialInterval, setting.RetryMaxInterval = time.Hour, time.Hour
+	exporter, err := New(config.Export{Destinations: [3][]config.Destination{{setting}}}, slog.Default())
 	if err != nil {
 		t.Fatal(err)
 	}
-	registry := selfmetrics.New("test")
-	exporter.SetSelfMetrics(registry)
-	exporter.OfferLogs(otlp.LogsRequest{ResourceLogs: []otlp.ResourceLogs{{}}})
-	select {
-	case <-requestStarted:
-	case <-time.After(time.Second):
-		exporter.Close()
-		t.Fatal("disk request did not start")
+	if err = exporter.SubmitLogs(t.Context(), logsWith("x")); err != nil {
+		t.Fatal(err)
 	}
-	exporter.cancel()
-	close(releaseRequest)
-	exporter.Close()
+	deadline := time.Now().Add(2 * time.Second)
+	for requests.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	exporter.Close() // the worker sleeps in its backoff: the hard stop interrupts it
+	if len(records(t, directory)) != 1 {
+		t.Fatal("a record interrupted during the backoff was acknowledged")
+	}
+	if dropped := exporter.destinations[0][0].metrics.droppedEntries; slices.ContainsFunc(dropped, func(value uint64) bool { return value != 0 }) {
+		t.Fatalf("an interrupted disk record was counted as dropped: %v", dropped)
+	}
+}
 
-	if got := len(exporter.endpoints[0][0].queue.disk.records); got != 1 {
-		t.Fatalf("disk records=%d, want 1 unacknowledged record", got)
+func TestSecurityDiskQueueRefusesAnotherTenantURLProtocolOrSenders(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		writer.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer server.Close()
+	directory := t.TempDir()
+	original := diskDestination(server.URL, directory)
+	original.Name, original.Tenant = "loki", "team-a"
+	exporter, err := New(config.Export{Destinations: [3][]config.Destination{{original}}}, slog.Default())
+	if err != nil {
+		t.Fatal(err)
 	}
-	for _, sample := range registry.Samples() {
-		if sample.Name == "items_dropped_total" && hasLabels(sample.Labels, map[string]string{
-			"signal": "logs", "destination": "export", "endpoint": "0", "reason": "request_failed",
-		}) && sample.Value != 0 {
-			t.Fatalf("canceled disk request was counted as failed: %+v", sample)
+	if err = exporter.SubmitLogs(t.Context(), logsWith("backlog")); err != nil {
+		t.Fatal(err)
+	}
+	exporter.Close()
+	for name, change := range map[string]func(*config.Destination){
+		"tenant":   func(value *config.Destination) { value.Tenant = "team-b" },
+		"protocol": func(value *config.Destination) { value.Protocol = "loki_push" },
+		"senders":  func(value *config.Destination) { value.Senders = 2 },
+	} {
+		changed := original
+		change(&changed)
+		if _, err := New(config.Export{Destinations: [3][]config.Destination{{changed}}}, slog.Default()); err == nil ||
+			!strings.Contains(err.Error(), "COLLECTOR_LOGS_EXPORT_0_QUEUE_DIRECTORY") || strings.Contains(err.Error(), "team-") {
+			t.Errorf("%s change replayed the backlog: %v", name, err)
 		}
 	}
-}
-
-func TestDiskQueueReplaysRecordsAfterRestart(t *testing.T) {
-	root := t.TempDir()
-	lock, err := acquireQueueLock(root)
+	moved := original
+	moved.URL = server.URL + "/moved"
+	renamed, err := New(config.Export{Destinations: [3][]config.Destination{{moved}}}, slog.Default())
+	if err != nil {
+		t.Fatalf("with NAME the URL may change: %v", err)
+	}
+	renamed.Close()
+	unnamed := diskDestination(server.URL, t.TempDir())
+	first, err := New(config.Export{Destinations: [3][]config.Destination{{unnamed}}}, slog.Default())
 	if err != nil {
 		t.Fatal(err)
 	}
-	queue, err := openDiskQueue(root, "logs", 0, 256<<10)
-	if err != nil {
-		lock.release()
-		t.Fatal(err)
-	}
-	if _, err = queue.append([]byte("queued before restart"), 1); err != nil {
-		lock.release()
-		t.Fatal(err)
-	}
-	if err = queue.syncSegments(); err != nil {
-		lock.release()
-		t.Fatal(err)
-	}
-	lock.release()
-	lock, err = acquireQueueLock(root)
+	_ = first.SubmitLogs(t.Context(), logsWith("backlog"))
+	first.Close()
+	unnamed.URL = server.URL + "/other"
+	second, err := New(config.Export{Destinations: [3][]config.Destination{{unnamed}}}, slog.Default())
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer lock.release()
-	restarted, err := openDiskQueue(root, "logs", 0, 256<<10)
-	if err != nil {
-		t.Fatal(err)
-	}
-	body, readError := restarted.readRecord(restarted.records[0])
-	if len(restarted.records) != 1 || readError != nil || string(body) != "queued before restart" {
-		t.Fatalf("replayed records=%+v", restarted.records)
+	second.Close()
+	if len(records(t, unnamed.QueueDirectory)) != 1 {
+		t.Fatal("without NAME a new URL must use another queue and leave the old backlog alone")
 	}
 }
 
-func TestSecurityDiskQueueRejectsCorruptAndTruncatedRecords(t *testing.T) {
-	root := t.TempDir()
-	lock, err := acquireQueueLock(root)
-	if err != nil {
+func TestSecurityDiskQueueRefusesPreviousFormat(t *testing.T) {
+	directory := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(directory, "logs-0"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	defer lock.release()
-	directory := filepath.Join(root, "logs-0")
-	if err = os.Mkdir(directory, 0o700); err != nil {
+	if err := os.WriteFile(filepath.Join(directory, "logs-0", "segment-000001"), []byte("old"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	segment := filepath.Join(directory, "segment-000000")
-	valid := encodeQueueRecord([]byte("valid"), 1)
-	if err = os.WriteFile(segment, append(valid, 0, 0, 0, 4, 1), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	queue, err := openDiskQueue(root, "logs", 0, 256<<10)
-	if err != nil {
-		t.Fatal(err)
-	}
-	body, readError := queue.readRecord(queue.records[0])
-	if len(queue.records) != 1 || readError != nil || queue.corrupt != 1 || string(body) != "valid" {
-		t.Fatalf("records=%+v corrupt=%d", queue.records, queue.corrupt)
+	_, err := New(config.Export{Destinations: [3][]config.Destination{{diskDestination("http://127.0.0.1:1", directory)}}}, slog.Default())
+	if err == nil || !strings.Contains(err.Error(), "earlier collector version") {
+		t.Fatalf("error=%v", err)
 	}
 }
 
-func TestSecurityDiskQueueRejectsOversizedRecord(t *testing.T) {
-	root := t.TempDir()
-	lock, err := acquireQueueLock(root)
+func TestSecurityDiskQueueDropsCorruptRecords(t *testing.T) {
+	received := make(chan []byte, 4)
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		body, _ := io.ReadAll(request.Body)
+		received <- body
+		writer.WriteHeader(http.StatusAccepted)
+	}))
+	defer server.Close()
+	directory := t.TempDir()
+	setting := diskDestination(server.URL, directory)
+	identity := queueIdentity(signalLogs, "", setting.URL, "")
+	manifest := queueManifest(signalLogs, "otlp_http", "", setting.URL, "", 1)
+	queues, _, _, err := openDestinationQueues(directory, identity, manifest, 1, "COLLECTOR_LOGS_EXPORT_QUEUE_DIRECTORY")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer lock.release()
-	queue, err := openDiskQueue(root, "logs", 0, 256<<10)
+	for _, text := range []string{"damaged header", "damaged payload", "good"} {
+		body := encodeLogs(logsWith(text))
+		if err = queues[0].append(&fragment{body: body, size: len(body), count: 1, streams: 1, admitted: time.Now()}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	files := records(t, directory)
+	slices.Sort(files)
+	header, _ := os.ReadFile(files[0])
+	copy(header, "XXXX")
+	payload, _ := os.ReadFile(files[1])
+	payload[len(payload)-6] ^= 0xff
+	if os.WriteFile(files[0], header, 0o600) != nil || os.WriteFile(files[1], payload, 0o600) != nil {
+		t.Fatal("cannot damage the records")
+	}
+	exporter, err := New(config.Export{Destinations: [3][]config.Destination{{setting}}}, slog.Default())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = queue.append([]byte(strings.Repeat("x", 256<<10)), 1); err == nil {
-		t.Fatal("oversized record was accepted")
+	defer exporter.Close()
+	select {
+	case body := <-received:
+		if strings.Contains(string(body), "damaged") || !strings.Contains(string(body), "good") {
+			t.Fatal("a damaged record was sent")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("the good record was not sent")
+	}
+	target := exporter.destinations[0][0]
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		target.metrics.mu.Lock()
+		corrupt := target.metrics.corruptRecords
+		target.metrics.mu.Unlock()
+		if corrupt == 2 {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatal("damaged records were not counted")
+}
+
+func TestDiskQueueExpiresOldRecords(t *testing.T) {
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		writer.WriteHeader(http.StatusAccepted)
+	}))
+	defer server.Close()
+	directory := t.TempDir()
+	setting := diskDestination(server.URL, directory)
+	setting.WALMaxSegmentAge = time.Minute
+	queues, _, _, err := openDestinationQueues(directory, queueIdentity(signalLogs, "", setting.URL, ""),
+		queueManifest(signalLogs, "otlp_http", "", setting.URL, "", 1), 1, "COLLECTOR_LOGS_EXPORT_QUEUE_DIRECTORY")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := encodeLogs(logsWith("stale"))
+	if err = queues[0].append(&fragment{body: body, size: len(body), count: 1, streams: 1, admitted: time.Now().Add(-time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	exporter, err := New(config.Export{Destinations: [3][]config.Destination{{setting}}}, slog.Default())
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for len(records(t, directory)) != 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	exporter.Close()
+	target := exporter.destinations[0][0]
+	if requests.Load() != 0 || target.metrics.droppedEntries[slices.Index(dropReasons, reasonExpired)] != 1 {
+		t.Fatalf("requests=%d dropped=%v", requests.Load(), target.metrics.droppedEntries)
 	}
 }
 
-func TestSecurityDiskQueueDropsCorruptRecordAtDeliveryRead(t *testing.T) {
-	root := t.TempDir()
-	lock, err := acquireQueueLock(root)
+func TestDiskQueuePhysicalSizeStaysWithinTheLimit(t *testing.T) {
+	block := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		select {
+		case <-block:
+		case <-request.Context().Done():
+		}
+		writer.WriteHeader(http.StatusAccepted)
+	}))
+	defer server.Close()
+	defer close(block)
+	directory := t.TempDir()
+	setting := diskDestination(server.URL, directory)
+	exporter, err := New(config.Export{Destinations: [3][]config.Destination{{setting}}}, slog.Default())
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer lock.release()
-	queue, err := openDiskQueue(root, "logs", 0, 256<<10)
-	if err != nil {
-		t.Fatal(err)
+	for range 200 {
+		exporter.OfferLogs(logsWith(strings.Repeat("y", 4<<10)))
 	}
-	queued, err := queue.append([]byte("body"), 1)
-	if err != nil {
-		t.Fatal(err)
+	total := int64(0)
+	for _, path := range records(t, directory) {
+		info, statError := os.Stat(path)
+		if statError != nil {
+			t.Fatal(statError)
+		}
+		total += info.Size()
 	}
-	segment := queue.records[0].segment
-	if err = os.WriteFile(segment, []byte{0, 0, 0, 8, 0, 0, 0, 1, 'b', 'a', 'd', '!', 0, 0, 0, 0}, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	record, reserved := queue.reserve(queued.id)
-	if !reserved {
-		t.Fatal("record was not reserved")
-	}
-	if _, err = queue.readRecord(record); err == nil {
-		t.Fatal("corrupt record was delivered")
-	}
-	queue.dropCorrupt(queued.id)
-	if queue.corrupt != 1 || len(queue.records) != 0 {
-		t.Fatalf("corrupt=%d records=%d", queue.corrupt, len(queue.records))
+	exporter.Close()
+	if total == 0 || total > int64(setting.QueueMaxSize) {
+		t.Fatalf("queue files use %d bytes for a %d byte queue", total, setting.QueueMaxSize)
 	}
 }
 
 func TestSecurityDiskQueueRefusesSymlinkedDirectory(t *testing.T) {
-	root := t.TempDir()
-	target := filepath.Join(root, "target")
-	if err := os.Mkdir(target, 0o700); err != nil {
+	if runtime.GOOS == "windows" {
+		t.Skip("symbolic links need privileges on Windows")
+	}
+	root, target := t.TempDir(), t.TempDir()
+	identity := queueIdentity(signalLogs, "", "http://127.0.0.1:1", "")
+	if err := os.Symlink(target, filepath.Join(root, identity)); err != nil {
 		t.Fatal(err)
 	}
-	link := filepath.Join(root, "link")
-	if err := os.Symlink(target, link); err != nil {
-		t.Skip("symbolic links are unavailable")
-	}
-	if _, err := acquireQueueLock(link); err == nil || !strings.Contains(err.Error(), "real directory") {
-		t.Fatalf("symlink result=%v", err)
+	_, err := New(config.Export{Destinations: [3][]config.Destination{{diskDestination("http://127.0.0.1:1", root)}}}, slog.Default())
+	if err == nil || !strings.Contains(err.Error(), "QUEUE_DIRECTORY") {
+		t.Fatalf("error=%v", err)
 	}
 }
 
 func TestSecurityDiskQueueRefusesSecondProcess(t *testing.T) {
-	root := t.TempDir()
-	first, err := acquireQueueLock(root)
+	directory := t.TempDir()
+	settings := config.Export{Destinations: [3][]config.Destination{{diskDestination("http://127.0.0.1:1", directory)}}}
+	first, err := New(settings, slog.Default())
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer first.release()
-	if _, err = acquireQueueLock(root); err == nil || !strings.Contains(err.Error(), "already in use") {
-		t.Fatalf("second lock result=%v", err)
+	defer first.Close()
+	if _, err = New(settings, slog.Default()); err == nil {
+		t.Fatal("a second exporter opened the same queue")
 	}
 }
 
-func TestSecurityDiskQueueTruncatesDamagedTailBeforeNewRecords(t *testing.T) {
-	root := t.TempDir()
-	lock, err := acquireQueueLock(root)
-	if err != nil {
+func TestSecurityDiskQueueRefusesUnexpectedFiles(t *testing.T) {
+	directory := t.TempDir()
+	setting := diskDestination("http://127.0.0.1:1", directory)
+	shardDirectory := filepath.Join(directory, queueIdentity(signalLogs, "", setting.URL, ""), "shard-0")
+	if err := os.MkdirAll(shardDirectory, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	defer lock.release()
-	directory := filepath.Join(root, "logs-0")
-	if err = os.Mkdir(directory, 0o700); err != nil {
+	if err := os.WriteFile(filepath.Join(shardDirectory, "record-bad"), []byte("x"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	segment := filepath.Join(directory, "segment-000000")
-	if err = os.WriteFile(segment, append(encodeQueueRecord([]byte("before"), 1), 0, 0, 0, 9, 1), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	queue, err := openDiskQueue(root, "logs", 0, 256<<10)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err = queue.append([]byte("after"), 1); err != nil {
-		t.Fatal(err)
-	}
-	restarted, err := openDiskQueue(root, "logs", 0, 256<<10)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var bodies []string
-	for _, record := range restarted.records {
-		body, readError := restarted.readRecord(record)
-		if readError != nil {
-			t.Fatal(readError)
-		}
-		bodies = append(bodies, string(body))
-	}
-	if strings.Join(bodies, ",") != "before,after" || restarted.corrupt != 0 {
-		t.Fatalf("bodies=%v corrupt=%d", bodies, restarted.corrupt)
+	if _, err := New(config.Export{Destinations: [3][]config.Destination{{setting}}}, slog.Default()); err == nil {
+		t.Fatal("an unexpected file was accepted")
 	}
 }

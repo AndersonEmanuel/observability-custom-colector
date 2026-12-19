@@ -67,7 +67,7 @@ func (reader *fakeReader) Read(context.Context) (kube.Snapshot, error) {
 	}
 	state := kube.Snapshot{
 		Pods: reader.pods, Events: reader.events, Forbidden: reader.forbidden,
-		Owners: kube.Controllers{"rs": {Name: "pay-7d9f8", OwnerReferences: []kube.Owner{
+		Owners: kube.Controllers{"rs": {Name: "pay-7d9f8", Namespace: "shop", OwnerReferences: []kube.Owner{
 			{Kind: "Deployment", Name: "pay", UID: "dep", Controller: true},
 		}}},
 	}

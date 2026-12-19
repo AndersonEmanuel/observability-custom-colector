@@ -28,6 +28,9 @@ const (
 	maxPageBytes   = 64 << 20 // streamed, one object at a time; never held whole
 	maxCABytes     = 1 << 20
 	requestTimeout = 30 * time.Second
+	// headerTimeout bounds the wait for the answer to a streaming request, such as a watch. The
+	// stream itself is bounded by its own context.
+	headerTimeout = 30 * time.Second
 )
 
 // Error is a failed read. Resource and Reason are fixed words or an HTTP status, so it can be
@@ -42,8 +45,11 @@ func (failure *Error) Error() string { return "kubernetes " + failure.Resource +
 // forbidden is the answer to a ServiceAccount without permission in the namespace.
 const forbidden = "http_403"
 
-// Client lists resources in the allowed namespaces only. Read is not safe for concurrent use; Logs
-// is, also together with Read.
+// unauthorized is the answer to a token the API server does not accept.
+const unauthorized = "http_401"
+
+// Client lists resources in the allowed namespaces only. Read and ReadResources are not safe for
+// concurrent use; Logs, ReadUsage and the requests of a Discovery are, also together with them.
 type Client struct {
 	baseURL        string
 	tokenPath      string
@@ -52,8 +58,11 @@ type Client struct {
 	metricsEnabled bool
 	maxItems       int
 	http           *http.Client
-	skipped        int
-	volumeUsage    *usageReader // nil when not asked for
+	// stream has no overall timeout: watches and followed logs last minutes. Each request has a
+	// context with a deadline instead.
+	stream      *http.Client
+	skipped     int
+	volumeUsage *usageReader // nil when not asked for
 }
 
 // Snapshot is the state of the readable namespaces at one moment.
@@ -65,22 +74,19 @@ type Snapshot struct {
 	// MetricsIn holds the namespaces metrics-server answered for. Elsewhere usage is unknown,
 	// which is not the same as zero.
 	MetricsIn map[string]bool
-	Workloads []Workload
+	// States are the other objects discovery keeps for the state metrics, such as Jobs and HPAs.
+	States []StateObject
 	// Forbidden are the configured namespaces left out because the ServiceAccount may not list
 	// their pods or the owners of those pods.
 	Forbidden []string
+	// FreshUntil holds, for each namespace whose pods are known, until when they stay
+	// authoritative. Past that moment the pods of the namespace must not identify an address.
+	// Empty when the snapshot was read in one go by Read.
+	FreshUntil map[string]time.Time
+	// Complete is false when a namespace or resource was left out, capped or failed.
+	Complete bool
 	// Skipped counts the objects left out: malformed, or past the item cap.
 	Skipped int
-}
-
-type workloadMetricObject struct {
-	Metadata Metadata `json:"metadata"`
-	Spec     struct {
-		Replicas *int64 `json:"replicas"`
-	} `json:"spec"`
-	Status struct {
-		AvailableReplicas int64 `json:"availableReplicas"`
-	} `json:"status"`
 }
 
 // NewClient checks that the service-account files are usable.
@@ -93,28 +99,30 @@ func NewClient(baseURL, tokenPath, caPath string, namespaces []string, maxItems 
 		return nil, fmt.Errorf("COLLECTOR_KUBERNETES_CA_FILE: %w", err)
 	}
 	transport := &http.Transport{
-		Proxy:               http.ProxyFromEnvironment,
-		TLSClientConfig:     &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12},
-		TLSHandshakeTimeout: 10 * time.Second,
-		ForceAttemptHTTP2:   true,
+		Proxy:                 http.ProxyFromEnvironment,
+		TLSClientConfig:       &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12},
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: headerTimeout,
+		ForceAttemptHTTP2:     true,
 	}
+	// A redirect could carry the service-account token elsewhere.
+	refuseRedirect := func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	return &Client{
 		baseURL:        baseURL,
 		tokenPath:      tokenPath,
 		namespaces:     namespaces,
 		maxItems:       maxItems,
 		metricsEnabled: true,
-		http: &http.Client{
-			Transport: transport,
-			Timeout:   requestTimeout,
-			// A redirect could carry the service-account token elsewhere.
-			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-		},
+		http:           &http.Client{Transport: transport, Timeout: requestTimeout, CheckRedirect: refuseRedirect},
+		stream:         &http.Client{Transport: transport, CheckRedirect: refuseRedirect},
 	}, nil
 }
 
 // AllowMetrics controls whether Read asks metrics-server for container usage.
 func (client *Client) AllowMetrics(enabled bool) { client.metricsEnabled = enabled }
+
+// Namespaces are the configured namespaces, in the order of the settings.
+func (client *Client) Namespaces() []string { return slices.Clone(client.namespaces) }
 
 // LoadCA reads a PEM bundle of certificate authorities.
 func LoadCA(path string) (*x509.CertPool, error) {
@@ -134,8 +142,9 @@ func LoadCA(path string) (*x509.CertPool, error) {
 	return pool, nil
 }
 
-// Read lists the pods, owners, events and usage of every namespace the ServiceAccount can read. It
-// fails when the credential is refused, when no namespace is readable, or when the API is down.
+// Read lists the pods, owners, events and usage of every namespace the ServiceAccount can read, in
+// one go. It fails when the credential is refused, when no namespace is readable, or when the API
+// is down. A Discovery keeps the same state up to date with watches instead.
 func (client *Client) Read(cycleContext context.Context) (Snapshot, error) {
 	client.skipped = 0
 	pods, denied, err := list(cycleContext, client, "/api/v1", "pods", client.namespaces,
@@ -159,33 +168,22 @@ func (client *Client) Read(cycleContext context.Context) (Snapshot, error) {
 	}
 	var usage map[ContainerKey]Usage
 	var metricsIn map[string]bool
+	var states []StateObject
 	if client.metricsEnabled {
 		usage, metricsIn, err = client.metrics(cycleContext, readable)
 		if err != nil {
 			return Snapshot{}, err
 		}
-	}
-	workloads := make([]Workload, 0)
-	for _, kind := range []string{"deployments", "statefulsets"} {
-		items, _, readError := list(cycleContext, client, "/apis/apps/v1", kind, readable,
-			func(workload *workloadMetricObject) *Metadata { return &workload.Metadata })
-		if readError != nil {
-			return Snapshot{}, readError
-		}
-		for _, item := range items {
-			desired := int64(1)
-			if item.Spec.Replicas != nil {
-				desired = *item.Spec.Replicas
+		for _, kind := range []string{"deployments", "statefulsets"} {
+			items, _, readError := list(cycleContext, client, "/apis/apps/v1", kind, readable,
+				func(object *StateObject) *Metadata { return &object.Metadata })
+			if readError != nil {
+				return Snapshot{}, readError
 			}
-			workloads = append(workloads, Workload{ResourceMeta: ResourceMeta{Name: item.Metadata.Name, Namespace: item.Metadata.Namespace}, Kind: kind,
-				Spec: struct {
-					Replicas *int64 `json:"replicas"`
-				}{Replicas: &desired}, Status: struct {
-					AvailableReplicas      int64            `json:"availableReplicas"`
-					NumberAvailable        int64            `json:"numberAvailable"`
-					DesiredNumberScheduled int64            `json:"desiredNumberScheduled"`
-					Conditions             []StateCondition `json:"conditions"`
-				}{AvailableReplicas: item.Status.AvailableReplicas}})
+			for _, item := range items {
+				item.Kind = kind
+				states = append(states, item)
+			}
 		}
 	}
 	events, _, err := list(cycleContext, client, "/api/v1", "events", readable,
@@ -194,8 +192,8 @@ func (client *Client) Read(cycleContext context.Context) (Snapshot, error) {
 		return Snapshot{}, err
 	}
 	return Snapshot{
-		Pods: pods, Owners: owners, Events: events, Usage: usage, MetricsIn: metricsIn, Workloads: workloads,
-		Forbidden: denied, Skipped: client.skipped,
+		Pods: pods, Owners: owners, Events: events, Usage: usage, MetricsIn: metricsIn, States: states,
+		Forbidden: denied, Skipped: client.skipped, Complete: len(denied) == 0,
 	}, nil
 }
 
@@ -219,40 +217,91 @@ func (client *Client) controllers(cycleContext context.Context, namespaces []str
 	return result, denied, nil
 }
 
-// metrics reads metrics-server, and returns the namespaces it answered for: none when the cluster
-// has no metrics-server, or it is down.
+// metrics reads metrics-server for Read.
 func (client *Client) metrics(
 	cycleContext context.Context, namespaces []string,
 ) (map[ContainerKey]Usage, map[string]bool, error) {
-	pods, denied, err := list(cycleContext, client, "/apis/metrics.k8s.io/v1beta1", "pods", namespaces,
-		func(p *podMetrics) *Metadata { return &p.Metadata })
-	if failure, ok := errors.AsType[*Error](err); ok {
-		switch failure.Reason {
-		case "http_404", "http_405", "http_500", "http_503":
-			return nil, nil, nil
-		}
-	}
-	if err != nil {
-		return nil, nil, err
-	}
-	answered := make(map[string]bool, len(namespaces))
-	for _, namespace := range without(namespaces, denied) {
-		answered[namespace] = true
-	}
-	usage := make(map[ContainerKey]Usage, len(pods))
-	for _, pod := range pods {
-		for _, container := range pod.Containers {
-			memory, memoryErr := ParseQuantity(container.Usage.Memory)
-			cpu, cpuErr := ParseQuantity(container.Usage.CPU)
-			if memoryErr != nil || cpuErr != nil { // one malformed quantity skips this container only
-				client.skipped++
+	result, err := client.ReadUsage(cycleContext, namespaces)
+	client.skipped += result.Skipped
+	return result.Usage, result.Answered, err
+}
+
+// UsageResult is what metrics-server answered.
+type UsageResult struct {
+	Usage map[ContainerKey]Usage
+	// Answered holds the namespaces metrics-server answered for completely.
+	Answered map[string]bool
+	// Unavailable counts the namespaces it did not answer for, other than forbidden ones.
+	Unavailable int
+	// Skipped counts the containers left out: malformed quantities or names, or past the cap.
+	Skipped int
+}
+
+// ReadUsage reads metrics-server, namespace by namespace. A namespace that fails is left out of
+// Answered and does not cost the others; a cluster without metrics-server answers for none. Only
+// a refused credential or the end of usageContext is an error. It is safe for concurrent use.
+func (client *Client) ReadUsage(usageContext context.Context, namespaces []string) (UsageResult, error) {
+	result := UsageResult{Usage: map[ContainerKey]Usage{}, Answered: map[string]bool{}}
+	items := 0
+	for _, namespace := range namespaces {
+		var staged []podMetrics
+		skipped := 0
+		path := "/apis/metrics.k8s.io/v1beta1/namespaces/" + url.PathEscape(namespace) + "/pods"
+		_, err := listNamespace(usageContext, client, "pods.metrics", path, nil, func(pod *podMetrics) {
+			if !telemetry.ValidName(pod.Metadata.Name) || pod.Metadata.Namespace != namespace || items >= client.maxItems {
+				skipped++
+				return
+			}
+			items++
+			staged = append(staged, *pod)
+		}, &skipped)
+		result.Skipped += skipped
+		if failure, ok := errors.AsType[*Error](err); ok {
+			switch failure.Reason {
+			case "http_404", "http_405": // no metrics-server: asking the next namespace would not help
+				return UsageResult{Usage: map[ContainerKey]Usage{}, Answered: map[string]bool{},
+					Unavailable: len(namespaces)}, nil
+			case unauthorized, "canceled", "token_unreadable":
+				return result, err
+			case forbidden:
 				continue
 			}
-			key := ContainerKey{pod.Metadata.Namespace, pod.Metadata.Name, container.Name}
-			usage[key] = Usage{MemoryBytes: memory, CPUMillicores: cpu * 1000}
+			result.Unavailable++
+			continue
+		}
+		if err != nil {
+			return result, err
+		}
+		result.Answered[namespace] = true
+		for _, pod := range staged {
+			timestamp, _ := ParseTime(pod.Timestamp)
+			window := parseWindow(pod.Window)
+			for _, container := range pod.Containers {
+				memory, memoryErr := ParseQuantity(container.Usage.Memory)
+				cpu, cpuErr := ParseQuantity(container.Usage.CPU)
+				if memoryErr != nil || cpuErr != nil || !telemetry.ValidName(container.Name) {
+					result.Skipped++ // one malformed quantity skips this container only
+					continue
+				}
+				key := ContainerKey{namespace, pod.Metadata.Name, container.Name}
+				result.Usage[key] = Usage{
+					MemoryBytes: memory, CPUMillicores: cpu * 1000,
+					PodUID: boundedText(pod.Metadata.UID, maxUID), Timestamp: timestamp, Window: window,
+				}
+			}
 		}
 	}
-	return usage, answered, nil
+	return result, nil
+}
+
+const maxUID = 128
+
+// boundedText is raw, or empty when it is longer than limit.
+func boundedText(raw string, limit int) string {
+	if len(raw) > limit {
+		return ""
+	}
+	return raw
 }
 
 func without(namespaces, removed []string) []string {
@@ -262,11 +311,12 @@ func without(namespaces, removed []string) []string {
 }
 
 // list reads every page of one resource, namespace by namespace, up to maxItems objects. The
-// namespaces that answer 403 are returned in denied.
+// namespaces that answer 403 are returned in denied, without the objects of their earlier pages.
 func list[T any](
 	cycleContext context.Context, client *Client, base, resource string, namespaces []string, meta func(*T) *Metadata,
 ) (items []T, denied []string, err error) {
 	for _, namespace := range namespaces {
+		start := len(items)
 		keep := func(item *T) {
 			metadata := meta(item)
 			if !telemetry.ValidName(metadata.Name) || metadata.Namespace != namespace || len(items) >= client.maxItems {
@@ -276,8 +326,9 @@ func list[T any](
 			items = append(items, *item)
 		}
 		path := base + "/namespaces/" + url.PathEscape(namespace) + "/" + resource
-		err := listNamespace(cycleContext, client, resource, path, keep)
+		_, err := listNamespace(cycleContext, client, resource, path, nil, keep, &client.skipped)
 		if failure, ok := errors.AsType[*Error](err); ok && failure.Reason == forbidden {
+			items = items[:start]
 			denied = append(denied, namespace)
 			continue
 		}
@@ -288,29 +339,54 @@ func list[T any](
 	return items, denied, nil
 }
 
-func listNamespace[T any](cycleContext context.Context, client *Client, resource, path string, keep func(*T)) error {
-	token := ""
-	for page := 0; page == 0 || token != ""; page++ {
+// listNamespace reads every page of one list and returns the resource version of the list. Every
+// page must belong to the same version: a list that changed between pages is an error.
+func listNamespace[T any](
+	cycleContext context.Context, client *Client, resource, path string, query url.Values, keep func(*T), skipped *int,
+) (string, error) {
+	values := url.Values{}
+	for name, value := range query {
+		values[name] = value
+	}
+	values.Set("limit", strconv.Itoa(pageSize))
+	version := ""
+	for page := 0; ; page++ {
 		if page == maxPages {
-			return &Error{resource, "too_many_pages"}
+			return "", &Error{resource, "too_many_pages"}
 		}
-		query := url.Values{"limit": {strconv.Itoa(pageSize)}}
-		if token != "" {
-			query.Set("continue", token)
-		}
-		body, err := client.get(cycleContext, resource, path+"?"+query.Encode(), "application/json")
+		body, err := client.get(cycleContext, resource, path+"?"+values.Encode(), "application/json")
 		if err != nil {
-			return err
+			return "", err
 		}
-		token, err = decodeList(io.LimitReader(body, maxPageBytes), keep, &client.skipped)
+		metadata, err := decodeList(io.LimitReader(body, maxPageBytes), keep, skipped)
 		_ = body.Close()
 		if err != nil {
-			return &Error{resource, failureReason(err)}
+			return "", &Error{resource, failureReason(err)}
 		}
+		if page > 0 && metadata.ResourceVersion != version {
+			return "", &Error{resource, "invalid_response"}
+		}
+		version = metadata.ResourceVersion
+		if metadata.Continue == "" {
+			return version, nil
+		}
+		values.Set("continue", metadata.Continue)
 	}
-	return nil
 }
+
 func (client *Client) get(requestContext context.Context, resource, path, accept string) (io.ReadCloser, error) {
+	return client.send(requestContext, client.http, resource, path, accept)
+}
+
+// getStream is get without the overall timeout of one request, for watches and followed logs.
+// requestContext must have a deadline.
+func (client *Client) getStream(requestContext context.Context, resource, path, accept string) (io.ReadCloser, error) {
+	return client.send(requestContext, client.stream, resource, path, accept)
+}
+
+func (client *Client) send(
+	requestContext context.Context, httpClient *http.Client, resource, path, accept string,
+) (io.ReadCloser, error) {
 	// Read on every request: the kubelet rotates the service-account token while the pod runs.
 	token, err := config.ReadSecret(client.tokenPath)
 	if err != nil {
@@ -322,7 +398,7 @@ func (client *Client) get(requestContext context.Context, resource, path, accept
 	}
 	request.Header.Set("Authorization", "Bearer "+token)
 	request.Header.Set("Accept", accept)
-	response, err := client.http.Do(request)
+	response, err := httpClient.Do(request)
 	if err != nil {
 		return nil, &Error{resource, failureReason(err)}
 	}
@@ -336,6 +412,12 @@ func (client *Client) get(requestContext context.Context, resource, path, accept
 func failureReason(err error) string {
 	if errors.Is(err, context.Canceled) {
 		return "canceled"
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "timeout"
+	}
+	if failure, ok := errors.AsType[*Error](err); ok {
+		return failure.Reason
 	}
 	if _, ok := errors.AsType[*tls.CertificateVerificationError](err); ok {
 		return "certificate_refused"

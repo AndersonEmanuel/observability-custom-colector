@@ -8,45 +8,67 @@ import (
 
 var errNotAList = errors.New("not a Kubernetes list")
 
-// decodeList streams a list object, holding one item at a time, and returns its continue token.
-// An item whose fields have the wrong types is counted in skipped; broken JSON is an error.
-func decodeList[T any](body io.Reader, keep func(*T), skipped *int) (string, error) {
+const (
+	maxContinueToken   = 4096
+	maxResourceVersion = 1024
+)
+
+// listPage is the metadata of one page of a list.
+type listPage struct {
+	Continue        string `json:"continue"`
+	ResourceVersion string `json:"resourceVersion"`
+}
+
+// decodeList streams a list object, holding one item at a time, and returns its metadata. An item
+// whose fields have the wrong types is counted in skipped; broken JSON, a second items array, an
+// oversized token or data after the object is an error.
+func decodeList[T any](body io.Reader, keep func(*T), skipped *int) (listPage, error) {
 	decoder := json.NewDecoder(body)
 	token, err := decoder.Token()
 	if err != nil {
-		return "", err
+		return listPage{}, err
 	}
 	if token != json.Delim('{') {
-		return "", errNotAList
+		return listPage{}, errNotAList
 	}
-	next := ""
+	var page listPage
+	itemsSeen := false
 	for decoder.More() {
 		key, err := decoder.Token()
 		if err != nil {
-			return "", err
+			return listPage{}, err
 		}
 		switch key {
 		case "metadata":
-			var metadata struct {
-				Continue string `json:"continue"`
+			if err := decoder.Decode(&page); err != nil {
+				return listPage{}, err
 			}
-			if err := decoder.Decode(&metadata); err != nil {
-				return "", err
+			if len(page.Continue) > maxContinueToken || len(page.ResourceVersion) > maxResourceVersion {
+				return listPage{}, errNotAList
 			}
-			next = metadata.Continue
 		case "items":
+			if itemsSeen {
+				return listPage{}, errNotAList
+			}
+			itemsSeen = true
 			if err := decodeItems(decoder, keep, skipped); err != nil {
-				return "", err
+				return listPage{}, err
 			}
 		default:
 			var ignored json.RawMessage
 			if err := decoder.Decode(&ignored); err != nil {
-				return "", err
+				return listPage{}, err
 			}
 		}
 	}
-	_, err = decoder.Token() // the closing brace: a cut response is an error, not a shorter list
-	return next, err
+	// The closing brace: a cut response is an error, not a shorter list.
+	if _, err = decoder.Token(); err != nil {
+		return listPage{}, err
+	}
+	if _, err = decoder.Token(); err != io.EOF {
+		return listPage{}, errNotAList
+	}
+	return page, nil
 }
 
 func decodeItems[T any](decoder *json.Decoder, keep func(*T), skipped *int) error {

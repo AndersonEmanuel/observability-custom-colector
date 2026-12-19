@@ -15,6 +15,8 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -53,6 +55,8 @@ func newTestExporter(settings config.Export, logger *slog.Logger) (*Exporter, er
 				RetryMaxElapsedTime:  5 * time.Second,
 				Compression:          "none",
 				QueueMaxSize:         4 << 20,
+				RetryOnHTTP429:       true,
+				QueueDrainTimeout:    2 * time.Second,
 			}}
 		}
 	}
@@ -446,11 +450,13 @@ func TestSecurityOfferReturnsWhenDestinationHangs(t *testing.T) {
 	if time.Since(start) > 5*time.Second { // the destination never answers
 		t.Fatal("Offer blocked")
 	}
-	exporter.mu.Lock()
-	total, dropped := exporter.endpoints[0][0].queue.bytes, exporter.endpoints[0][0].queue.dropped
-	exporter.mu.Unlock()
-	if total > maxQueueBytes || dropped == 0 {
-		t.Fatalf("queued %d bytes, dropped %d", total, dropped)
+	target := exporter.destinations[0][0]
+	state := target.queueState()
+	target.metrics.mu.Lock()
+	dropped := target.metrics.droppedEntries[slices.Index(dropReasons, reasonQueueFull)]
+	target.metrics.mu.Unlock()
+	if state.bytes > state.capacity || dropped == 0 {
+		t.Fatalf("queued %d of %d bytes, dropped %d", state.bytes, state.capacity, dropped)
 	}
 	exporter.Close()
 }
@@ -476,12 +482,12 @@ func TestSecurityAddressRules(t *testing.T) {
 }
 
 func TestSecurityPlainHTTPStaysInsideEvenWithExternalExport(t *testing.T) {
-	c, err := newClient(config.Export{LogsURL: "http://198.51.100.4/v1/logs", AllowExternal: true})
+	target, err := newDestination(config.Destination{URL: "http://198.51.100.4/v1/logs", AllowExternal: true}, true, 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if ok, reason := c.send(t.Context(), "http://198.51.100.4/v1/logs", "", "", nil); ok || reason != "address refused" {
-		t.Fatalf("%v %q", ok, reason)
+	if result := target.attempt(t.Context(), []byte("x"), "", 1); result.kind != outcomeTemporary || result.reason != reasonAddressRefused || result.retry {
+		t.Fatalf("%+v", result)
 	}
 }
 
@@ -511,13 +517,12 @@ func TestSecurityRedirectAndProxyAreDisabled(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer exporter.Close()
-	if ok, reason := exporter.client.send(t.Context(), server.URL, "", "", []byte("x")); ok || reason != "status 302" {
-		t.Fatalf("redirect: %v %s", ok, reason)
+	target := exporter.destinations[0][0]
+	if result := target.attempt(t.Context(), []byte("x"), "", 1); result.kind != outcomePermanent || result.status != http.StatusFound {
+		t.Fatalf("redirect: %+v", result)
 	}
-	for _, httpClient := range exporter.client.clients {
-		if httpClient.Transport.(*http.Transport).Proxy != nil {
-			t.Fatal("proxy configured")
-		}
+	if target.http.Transport.(*http.Transport).Proxy != nil {
+		t.Fatal("proxy configured")
 	}
 }
 
@@ -571,7 +576,7 @@ func TestExportRetriesWithHTTPRetryAfter(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	exporter.OfferLogs(otlp.LogsRequest{ResourceLogs: []otlp.ResourceLogs{{}}})
+	exporter.OfferLogs(otlp.LogsRequest{ResourceLogs: []otlp.ResourceLogs{{ScopeLogs: []otlp.ScopeLogs{{LogRecords: []otlp.LogRecord{{Body: otlp.Value{StringValue: "x"}}}}}}}})
 	defer exporter.Close()
 	select {
 	case <-done:
@@ -601,9 +606,9 @@ func TestExportRetriesSimulatedNinetySecondOutage(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer exporter.Close()
-	ok, reason := exporter.client.sendDestination(t.Context(), exporter.endpoints[0][0].configuration, []byte("batch"))
-	if !ok || requests.Load() != 5 {
-		t.Fatalf("ok=%v reason=%q requests=%d", ok, reason, requests.Load())
+	result := exporter.destinations[0][0].deliver(t.Context(), []byte("batch"), "", 1, nil)
+	if result.kind != outcomeDelivered || requests.Load() != 5 {
+		t.Fatalf("result=%+v requests=%d", result, requests.Load())
 	}
 }
 
@@ -622,9 +627,9 @@ func TestExport400IsNotRetried(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer exporter.Close()
-	ok, reason := exporter.client.sendDestination(t.Context(), exporter.endpoints[0][0].configuration, []byte("batch"))
-	if ok || reason != "status 400" || requests.Load() != 1 {
-		t.Fatalf("ok=%v reason=%q requests=%d", ok, reason, requests.Load())
+	result := exporter.destinations[0][0].deliver(t.Context(), []byte("batch"), "", 1, nil)
+	if result.kind != outcomePermanent || result.status != 400 || requests.Load() != 1 {
+		t.Fatalf("result=%+v requests=%d", result, requests.Load())
 	}
 }
 
@@ -653,8 +658,11 @@ func TestExportSendersRunInParallel(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for range 8 {
-		exporter.OfferLogs(otlp.LogsRequest{ResourceLogs: []otlp.ResourceLogs{{}}})
+	for index := range 16 {
+		exporter.OfferLogs(otlp.LogsRequest{ResourceLogs: []otlp.ResourceLogs{{
+			Resource:  otlp.Resource{Attributes: []otlp.Attribute{otlp.String("k8s.pod.name", strconv.Itoa(index))}},
+			ScopeLogs: []otlp.ScopeLogs{{LogRecords: []otlp.LogRecord{{Body: otlp.Value{StringValue: "x"}}}}},
+		}}})
 	}
 	for range 2 {
 		select {
@@ -673,14 +681,30 @@ func TestExportSendersRunInParallel(t *testing.T) {
 }
 
 func TestExportQueueFullRefusesNewestBatch(t *testing.T) {
-	exporter := &Exporter{endpoints: [3][]*endpoint{{{configuration: config.Destination{Compression: "none", QueueMaxSize: 256 << 10}, notify: make(chan struct{}, 1)}}}, log: slog.Default()}
-	first := otlp.LogsRequest{ResourceLogs: []otlp.ResourceLogs{{ScopeLogs: []otlp.ScopeLogs{{LogRecords: []otlp.LogRecord{{Body: otlp.Value{StringValue: "first"}}}}}}}}
-	exporter.offer(0, func() []byte { return encodeLogs(first) }, 1)
-	firstBody := exporter.endpoints[0][0].queue.items[0].body
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		select {
+		case <-release:
+		case <-request.Context().Done():
+		}
+		writer.WriteHeader(http.StatusAccepted)
+	}))
+	defer server.Close()
+	defer close(release)
+	exporter, err := New(config.Export{Destinations: [3][]config.Destination{{{URL: server.URL, Compression: "none", QueueMaxSize: 256 << 10, QueueDrainTimeout: 50 * time.Millisecond}}}}, slog.Default())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer exporter.Close()
+	exporter.OfferLogs(otlp.LogsRequest{ResourceLogs: []otlp.ResourceLogs{{ScopeLogs: []otlp.ScopeLogs{{LogRecords: []otlp.LogRecord{{Body: otlp.Value{StringValue: "first"}}}}}}}})
 	for range 100 {
 		exporter.OfferLogs(otlp.LogsRequest{ResourceLogs: []otlp.ResourceLogs{{ScopeLogs: []otlp.ScopeLogs{{LogRecords: []otlp.LogRecord{{Body: otlp.Value{StringValue: strings.Repeat("x", 8<<10)}}}}}}}})
 	}
-	if !bytes.Equal(exporter.endpoints[0][0].queue.items[0].body, firstBody) {
+	current := exporter.destinations[0][0].shards[0]
+	current.mu.Lock()
+	head := append(append([]*fragment(nil), current.inflight...), current.pending...)
+	current.mu.Unlock()
+	if len(head) == 0 || !bytes.Contains(head[0].body, []byte("first")) {
 		t.Fatal("queue full evicted the oldest batch")
 	}
 }
@@ -712,10 +736,9 @@ func TestExportTraceOfferAndDropAccounting(t *testing.T) {
 	}
 	exporter.OfferTraces(otlp.TracesRequest{ResourceSpans: []otlp.ResourceSpans{{ScopeSpans: []otlp.ScopeSpans{{Spans: []otlp.Span{{TraceID: "00112233445566778899aabbccddeeff", SpanID: "0011223344556677"}}}}}}})
 	exporter.Close()
-	if len(exporter.endpoints[1][0].queue.items) != 0 {
-		t.Fatal("trace queue not drained")
+	if state := exporter.destinations[1][0].queueState(); state.records != 0 || state.bytes != 0 {
+		t.Fatalf("trace queue not drained: %+v", state)
 	}
-	exporter.dropAll(1, 0, exporter.endpoints[1][0], "test")
 }
 
 func TestExportCredentialRotation(t *testing.T) {
@@ -953,8 +976,7 @@ func TestExport401IsNotRetriedAndLogsStatus(t *testing.T) {
 		t.Fatal("request was not sent")
 	}
 	exporter.Close()
-	exporter.report(0, 0, exporter.endpoints[0][0])
-	if requests.Load() != 1 || !strings.Contains(logs.String(), "status 401") {
+	if requests.Load() != 1 || !strings.Contains(logs.String(), "status=401") || strings.Contains(logs.String(), "127.0.0.1") {
 		t.Fatalf("requests=%d logs=%q", requests.Load(), logs.String())
 	}
 }

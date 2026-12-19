@@ -16,12 +16,15 @@ import (
 
 // Bounds of what is kept. The central instance applies the same ones again.
 const (
-	maxSpans         = 2_000
-	maxGroups        = 64
 	maxRawAttributes = 128
 	maxAttributes    = 32
 	maxValue         = 512
 	maxName          = 256
+	// maxFieldBytes is how much of a received text is copied before cleaning, which keeps far less.
+	maxFieldBytes = 4 * maxValue
+	// The defaults of COLLECTOR_TRACES_MAX_SPANS_PER_REQUEST and COLLECTOR_TRACES_MAX_RESOURCE_GROUPS.
+	defaultMaxSpansPerRequest = 20_000
+	defaultMaxResourceGroups  = 256
 )
 
 var errTooManySpans = errors.New("too many spans")
@@ -54,11 +57,20 @@ type group struct {
 	spans            []otlp.Span
 }
 
+type groupKey struct{ service, version string }
+
 // collected is the clean content of one request.
 type collected struct {
-	groups  []*group
-	spans   int
-	invalid int
+	groups []*group
+	index  map[groupKey]*group
+	// spans are kept, invalid ones are malformed and rejected ones belong to a resource group past the
+	// limit. received counts every span of the request, against spanLimit.
+	spans, invalid, rejected, received int
+	spanLimit, groupLimit              int
+}
+
+func newCollected(spanLimit, groupLimit int) *collected {
+	return &collected{spanLimit: spanLimit, groupLimit: groupLimit}
 }
 
 func (collectedSpans *collected) sampled(basis uint16) (*collected, int) {
@@ -87,31 +99,48 @@ func (collectedSpans *collected) sampled(basis uint16) (*collected, int) {
 	return collectedSpans, dropped
 }
 
-// group starts the spans of one resource. Only the service name and version are kept from it: where
-// the pod runs is never taken from the sender.
+// group starts or finds the spans of one resource. Only the service name and version are kept from
+// it: where the pod runs is never taken from the sender. Past the group limit it returns nil, and the
+// spans of that resource are rejected: they are never given to another service.
 func (collectedSpans *collected) group(resource map[string]string) *group {
 	name := cleanText(resource["service.name"], maxName)
 	if name == "" || name == "unknown_service" || strings.HasPrefix(name, "unknown_service:") {
 		name = ""
 	}
-	version := cleanText(resource["service.version"], 64)
-	for _, known := range collectedSpans.groups {
-		if known.service == name && known.version == version || len(collectedSpans.groups) >= maxGroups {
-			return known
-		}
+	key := groupKey{service: name, version: cleanText(resource["service.version"], 64)}
+	if known := collectedSpans.index[key]; known != nil {
+		return known
 	}
-	result := &group{service: name, version: version}
+	if len(collectedSpans.groups) >= limitOr(collectedSpans.groupLimit, defaultMaxResourceGroups) {
+		return nil
+	}
+	if collectedSpans.index == nil {
+		collectedSpans.index = map[groupKey]*group{}
+	}
+	result := &group{service: key.service, version: key.version}
+	collectedSpans.index[key] = result
 	collectedSpans.groups = append(collectedSpans.groups, result)
 	return result
 }
 
-func (collectedSpans *collected) add(group *group, rawSpan rawSpan) error {
-	if collectedSpans.spans >= maxSpans {
+// next counts one received span before it is decoded, and refuses the request past the span limit.
+func (collectedSpans *collected) next() error {
+	collectedSpans.received++
+	if collectedSpans.received > limitOr(collectedSpans.spanLimit, defaultMaxSpansPerRequest) {
 		return errTooManySpans
 	}
+	return nil
+}
+
+// add cleans one span into its group. A nil group is a resource past the group limit.
+func (collectedSpans *collected) add(group *group, rawSpan rawSpan) {
 	if !validID(rawSpan.traceID, 16) || !validID(rawSpan.spanID, 8) || rawSpan.start == 0 || rawSpan.end < rawSpan.start {
 		collectedSpans.invalid++
-		return nil
+		return
+	}
+	if group == nil {
+		collectedSpans.rejected++
+		return
 	}
 	parent := ""
 	if validID(rawSpan.parentID, 8) {
@@ -135,8 +164,20 @@ func (collectedSpans *collected) add(group *group, rawSpan rawSpan) error {
 		Attributes: cleanAttributes(rawSpan.attributes),
 		Status:     otlp.Status{Code: status, Message: cleanText(rawSpan.statusMessage, maxValue)},
 	})
-	return nil
 }
+
+func limitOr(value, fallback int) int {
+	if value <= 0 {
+		return fallback
+	}
+	return value
+}
+
+// boundedText copies at most limit bytes of a received field.
+func boundedText(value []byte, limit int) string { return string(value[:min(len(value), limit)]) }
+
+// boundedString cuts a decoded string to at most limit bytes.
+func boundedString(value string, limit int) string { return value[:min(len(value), limit)] }
 
 // validID accepts size bytes in hexadecimal, not all zero.
 func validID(value string, size int) bool {

@@ -475,7 +475,7 @@ func each[T any, P interface {
 		}
 		skipped := resourceReader.client.skipped
 		path := base + "/namespaces/" + url.PathEscape(namespace) + "/" + kind
-		err := listNamespace(resourceReader.cycleContext, resourceReader.client, kind, path, func(object *T) {
+		_, err := listNamespace(resourceReader.cycleContext, resourceReader.client, kind, path, nil, func(object *T) {
 			in, name := P(object).identity()
 			if !telemetry.ValidName(name) || in != namespace || resourceReader.items >= resourceReader.client.maxItems {
 				resourceReader.client.skipped++
@@ -483,7 +483,7 @@ func each[T any, P interface {
 			}
 			resourceReader.items++
 			keep(object)
-		})
+		}, &resourceReader.client.skipped)
 		if failure, ok := errors.AsType[*Error](err); ok {
 			if failure.Reason != "http_404" { // 404: the cluster does not have this API
 				resourceReader.state.Failures = append(resourceReader.state.Failures, ReadFailure{kind, namespace, failure.Reason})

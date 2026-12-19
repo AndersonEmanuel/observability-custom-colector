@@ -1,13 +1,17 @@
-// Package inventory shares the pods of the last cycle with the log reader and the trace receiver.
+// Package inventory shares the pods that discovery knows with the log reader and the trace
+// receiver.
 package inventory
 
 import (
 	"net/netip"
 	"slices"
 	"sync"
+	"sync/atomic"
+	"time"
 )
 
-// Container is one container of a pod that has started at least once.
+// Container is one container of a pod that has started at least once. Restarts is the restart
+// generation: a new value means a new run of the container, whose log is another stream.
 type Container struct {
 	Name     string
 	Restarts int64
@@ -24,15 +28,26 @@ type Pod struct {
 	Containers   []Container
 }
 
-// Inventory holds the pods of one cycle. It is safe for concurrent use.
+// Inventory holds the pods of the last publication. It is safe for concurrent use.
 type Inventory struct {
-	mu        sync.RWMutex
-	pods      []Pod
-	byAddress map[netip.Addr]int
+	mu         sync.RWMutex
+	pods       []Pod
+	byAddress  map[netip.Addr]int
+	freshUntil map[string]time.Time // nil: every namespace is fresh
+	changed    chan struct{}
+	generation uint64
+	stale      atomic.Uint64
+	now        func() time.Time
 }
 
-// Set replaces the pods with a copy. An address claimed by two pods identifies neither.
-func (inventory *Inventory) Set(pods []Pod) {
+// Set replaces the pods with a copy. An address claimed by two pods identifies neither. The pods
+// stay authoritative until the next Set.
+func (inventory *Inventory) Set(pods []Pod) { inventory.SetFresh(pods, nil) }
+
+// SetFresh is Set with, for each namespace, the moment its pods stop being authoritative. After
+// it, ByAddress identifies no pod of that namespace: the address may already belong to another
+// pod. A nil freshUntil keeps every namespace authoritative.
+func (inventory *Inventory) SetFresh(pods []Pod, freshUntil map[string]time.Time) {
 	owned := clonePods(pods)
 	byAddress := make(map[netip.Addr]int, len(owned))
 	for index, pod := range owned {
@@ -44,10 +59,43 @@ func (inventory *Inventory) Set(pods []Pod) {
 			byAddress[address] = index
 		}
 	}
+	var fresh map[string]time.Time
+	if freshUntil != nil {
+		fresh = make(map[string]time.Time, len(freshUntil))
+		for namespace, until := range freshUntil {
+			fresh[namespace] = until
+		}
+	}
 	inventory.mu.Lock()
 	defer inventory.mu.Unlock()
-	inventory.pods, inventory.byAddress = owned, byAddress
+	inventory.pods, inventory.byAddress, inventory.freshUntil = owned, byAddress, fresh
+	inventory.generation++
+	if inventory.changed != nil {
+		close(inventory.changed) // wakes every waiter at once; later changes coalesce
+		inventory.changed = nil
+	}
 }
+
+// Changed returns a channel that is closed at the next Set. Take a new one after each change:
+// changes made while nobody waits are seen as one.
+func (inventory *Inventory) Changed() <-chan struct{} {
+	inventory.mu.Lock()
+	defer inventory.mu.Unlock()
+	if inventory.changed == nil {
+		inventory.changed = make(chan struct{})
+	}
+	return inventory.changed
+}
+
+// Generation counts the Set calls, so a reader can tell whether it has seen the last one.
+func (inventory *Inventory) Generation() uint64 {
+	inventory.mu.RLock()
+	defer inventory.mu.RUnlock()
+	return inventory.generation
+}
+
+// StaleLookups counts the addresses ByAddress refused because their namespace was stale.
+func (inventory *Inventory) StaleLookups() uint64 { return inventory.stale.Load() }
 
 // Pods returns a copy of the last pods, including their nested slices.
 func (inventory *Inventory) Pods() []Pod {
@@ -56,7 +104,7 @@ func (inventory *Inventory) Pods() []Pod {
 	return clonePods(inventory.pods)
 }
 
-// ByAddress finds the pod that uses an address.
+// ByAddress finds the pod that uses an address, while its namespace is authoritative.
 func (inventory *Inventory) ByAddress(address netip.Addr) (Pod, bool) {
 	inventory.mu.RLock()
 	defer inventory.mu.RUnlock()
@@ -64,7 +112,18 @@ func (inventory *Inventory) ByAddress(address netip.Addr) (Pod, bool) {
 	if !known || index < 0 {
 		return Pod{}, false
 	}
-	return clonePods(inventory.pods[index : index+1])[0], true
+	pod := inventory.pods[index]
+	if inventory.freshUntil != nil {
+		now := time.Now
+		if inventory.now != nil {
+			now = inventory.now
+		}
+		if until, fresh := inventory.freshUntil[pod.Namespace]; !fresh || !now().Before(until) {
+			inventory.stale.Add(1)
+			return Pod{}, false
+		}
+	}
+	return clonePods([]Pod{pod})[0], true
 }
 
 func clonePods(pods []Pod) []Pod {

@@ -56,16 +56,7 @@ func encodeLogs(value otlp.LogsRequest) []byte {
 		for _, scope := range resourceLogs.ScopeLogs {
 			var records []byte
 			for _, record := range scope.LogRecords {
-				var fields []byte
-				fields = append(fields, fixed64(1, uint64(record.TimeUnixNano))...)
-				if record.SeverityNumber > 0 {
-					fields = append(fields, varint(2, uint64(record.SeverityNumber))...)
-				}
-				if record.SeverityText != "" {
-					fields = append(fields, stringField(3, record.SeverityText)...)
-				}
-				fields = append(fields, message(5, stringField(1, record.Body.StringValue))...)
-				records = append(records, message(2, fields)...)
+				records = append(records, message(2, encodeLogRecord(record))...)
 			}
 			scopes = append(scopes, message(2, records)...)
 		}
@@ -115,33 +106,9 @@ func encodeTraces(value otlp.TracesRequest) []byte {
 		for _, scope := range resourceSpans.ScopeSpans {
 			var spans []byte
 			for _, span := range scope.Spans {
-				traceID, err := hexBytes(span.TraceID)
-				if err != nil || len(traceID) != 16 || !nonzero(traceID) {
-					continue
+				if fields, ok := encodeSpan(span); ok {
+					spans = append(spans, message(2, fields)...)
 				}
-				spanID, err := hexBytes(span.SpanID)
-				if err != nil || len(spanID) != 8 || !nonzero(spanID) {
-					continue
-				}
-				var fields []byte
-				fields = append(fields, fieldBytes(1, traceID)...)
-				fields = append(fields, fieldBytes(2, spanID)...)
-				if span.ParentSpanID != "" {
-					parent, err := hexBytes(span.ParentSpanID)
-					if err != nil || len(parent) != 8 || !nonzero(parent) {
-						continue
-					}
-					fields = append(fields, fieldBytes(4, parent)...)
-				}
-				fields = append(fields, stringField(5, span.Name)...)
-				fields = append(fields, varint(6, uint64(span.Kind))...) // #nosec G115 -- never negative
-				fields = append(fields, fixed64(7, uint64(span.StartTimeUnixNano))...)
-				fields = append(fields, fixed64(8, uint64(span.EndTimeUnixNano))...)
-				for _, spanAttribute := range span.Attributes {
-					fields = append(fields, fieldBytes(9, attribute(spanAttribute))...)
-				}
-				fields = append(fields, message(15, stringField(2, span.Status.Message), varint(3, uint64(span.Status.Code)))...) // #nosec G115 -- never negative
-				spans = append(spans, message(2, fields)...)
 			}
 			scopes = append(scopes, message(2, spans)...)
 		}
@@ -167,4 +134,47 @@ func countTraces(value otlp.TracesRequest) int {
 		}
 	}
 	return count
+}
+
+// encodeLogRecord returns the fields of one LogRecord message.
+func encodeLogRecord(record otlp.LogRecord) []byte {
+	var fields []byte
+	fields = append(fields, fixed64(1, uint64(record.TimeUnixNano))...)
+	if record.SeverityNumber > 0 {
+		fields = append(fields, varint(2, uint64(record.SeverityNumber))...)
+	}
+	if record.SeverityText != "" {
+		fields = append(fields, stringField(3, record.SeverityText)...)
+	}
+	return append(fields, message(5, stringField(1, record.Body.StringValue))...)
+}
+
+// encodeSpan returns the fields of one Span message; false when its identifiers are invalid.
+func encodeSpan(span otlp.Span) ([]byte, bool) {
+	traceID, err := hexBytes(span.TraceID)
+	if err != nil || len(traceID) != 16 || !nonzero(traceID) {
+		return nil, false
+	}
+	spanID, err := hexBytes(span.SpanID)
+	if err != nil || len(spanID) != 8 || !nonzero(spanID) {
+		return nil, false
+	}
+	var fields []byte
+	fields = append(fields, fieldBytes(1, traceID)...)
+	fields = append(fields, fieldBytes(2, spanID)...)
+	if span.ParentSpanID != "" {
+		parent, err := hexBytes(span.ParentSpanID)
+		if err != nil || len(parent) != 8 || !nonzero(parent) {
+			return nil, false
+		}
+		fields = append(fields, fieldBytes(4, parent)...)
+	}
+	fields = append(fields, stringField(5, span.Name)...)
+	fields = append(fields, varint(6, uint64(span.Kind))...) // #nosec G115 -- never negative
+	fields = append(fields, fixed64(7, uint64(span.StartTimeUnixNano))...)
+	fields = append(fields, fixed64(8, uint64(span.EndTimeUnixNano))...)
+	for _, spanAttribute := range span.Attributes {
+		fields = append(fields, fieldBytes(9, attribute(spanAttribute))...)
+	}
+	return append(fields, message(15, stringField(2, span.Status.Message), varint(3, uint64(span.Status.Code)))...), true // #nosec G115 -- never negative
 }
