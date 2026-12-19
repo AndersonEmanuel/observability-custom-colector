@@ -24,12 +24,4 @@ loki.write "benchmark" {
     headers = { "X-Scope-OrgID" = "alloy-benchmark" }
   }
 }
-otelcol.receiver.otlp "benchmark" {
-  grpc { endpoint = "0.0.0.0:4317" }
-  http { endpoint = "0.0.0.0:4318" }
-  output { traces = [otelcol.exporter.otlphttp.tempo.input] }
-}
-otelcol.exporter.otlphttp "tempo" {
-  client { endpoint = "http://tempo.monitoring.svc:4318" }
-}
 

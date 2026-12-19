@@ -7,7 +7,7 @@ kind: ClusterRole
 metadata: {name: e2e-metrics-server}
 rules:
   - apiGroups: [""]
-    resources: [nodes, pods, nodes/proxy]
+    resources: [nodes, pods, nodes/proxy, nodes/metrics]
     verbs: [get, list, watch]
   - apiGroups: [metrics.k8s.io]
     resources: [nodes, pods]

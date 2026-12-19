@@ -45,23 +45,39 @@ restarts the collector container while Loki is unavailable and checks the replay
 Run `bash test/e2e/benchmark/run.sh` from the collector module after the base kind e2e cluster is
 running. The harness loads the locally available `grafana/alloy:v1.23.0`, deploys Alloy beside the
 collector, and gives both readers the same `apps` namespace and the same sequence-numbered log
-generator. Alloy uses `discovery.kubernetes`, `loki.source.kubernetes`, `loki.write`,
-`otelcol.receiver.otlp`, and `otelcol.exporter.otlphttp` with Alloy defaults except for local
-addresses. The `delivery_tool` label and the selectors documented below keep the result sets separate.
+generator. Alloy uses `discovery.kubernetes`, `loki.source.kubernetes`, and `loki.write` with
+Alloy defaults except for the local Loki address. The `delivery_tool` label and the selectors
+documented below keep the result sets separate.
 
-For each configured rate (default 200, 1,000 and 5,000 lines/s), the script samples CPU and memory
+For each configured rate (default 200 and 1,000 lines/s), the script samples CPU and memory
 every 10 seconds, calculates delivered lines/s with a Loki metric query, finds the lowest and
 highest sequence per generator pod with separate one-line log queries, runs one 90-second Loki
 outage shared by both tools, and writes `test/e2e/benchmark/results/benchmark.csv` and
 `benchmark.md`. Loki limits a log query to 5,000 entries, so delivery is never counted by listing
 query results. The collector selector is
-`{service_name="benchmark-generator",delivery_tool="",pod="..."}`; Alloy is
-`{delivery_tool="alloy",pod="..."}`. Alloy keeps only `delivery_tool` and `pod` labels, while
-the collector also performs metrics and traces work that Alloy does not perform in this setup.
+`{service_name="benchmark-generator",k8s_pod_name="..."}`; Alloy is
+`{delivery_tool="alloy",instance="apps/<pod>:generator"}`. OTLP logs use `k8s_pod_name` as the
+collector's Loki index label; `loki.source.kubernetes` labels each stream with `instance`
+(`namespace/pod:container`) and `job`, and the harness adds `delivery_tool`. Both writers and every
+query use the `alloy-benchmark` tenant header. The base Loki test has `auth_enabled: false`, so
+the header is currently ignored, but keeping it equal prevents a tenant mismatch when auth is
+enabled. The collector also performs metrics and traces work that Alloy does not perform in this
+setup unless logs-only mode is enabled.
 The benchmark does not report `apiserver_request_total`: that metric has no client label, so it
 cannot attribute requests to either tool. Metrics-server is used for pod resource samples; it is
 not an Alloy built-in and is therefore an external measurement dependency, not an Alloy feature
 comparison.
+
+`BENCHMARK_LOGS_ONLY=1` is the default. In this mode the harness disables the collector's metrics
+and traces with `COLLECTOR_METRICS_ENABLED=false` and `COLLECTOR_TRACES_ENABLED=false`, removes
+their export URLs, and runs Alloy with no OTEL receiver or Tempo exporter. The benchmark manifests
+do not deploy Tempo, Mimir, or trace generators, and the harness scales the base e2e Tempo, Mimir
+and trace applications to zero. Set `BENCHMARK_LOGS_ONLY=0` only to diagnose
+collector signal overhead; that mode is not a logs-only comparison because Alloy remains configured
+for logs only. Every benchmark pod has bounded CPU and memory resources; the
+resource sampler retries for up to 120 seconds after a pod starts while metrics-server produces
+its first sample. A missing resource sample or Loki measurement is reported and makes the harness
+exit non-zero after writing the CSV and Markdown artifacts.
 
 The numbers below are intentionally a placeholder. Fill them from the generated CSV after running
 on the target kind host. They are not a production capacity claim: kind, local storage, image
@@ -75,5 +91,3 @@ durability after node loss or a Loki data-store failure.
 | Grafana Alloy | 200 | TBD | TBD | TBD | TBD | TBD | Fill from benchmark.csv |
 | Log Sentinel collector | 1,000 | TBD | TBD | TBD | TBD | TBD | Fill from benchmark.csv |
 | Grafana Alloy | 1,000 | TBD | TBD | TBD | TBD | TBD | Fill from benchmark.csv |
-| Log Sentinel collector | 5,000 | TBD | TBD | TBD | TBD | TBD | Fill from benchmark.csv |
-| Grafana Alloy | 5,000 | TBD | TBD | TBD | TBD | TBD | Fill from benchmark.csv |
