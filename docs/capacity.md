@@ -48,10 +48,19 @@ bounded series; their names and labels are listed in `docs/README.md`.
 For `N` readable namespaces, one metrics-enabled cycle makes `N` paginated list walks for pods,
 ReplicaSets, Jobs, metrics-server pods, deployments, statefulsets and events: `7N` logical list
 requests before pagination. Metrics-disabled cycles omit the metrics-server walk, giving `6N`.
-Each list walk can make up to `ceil(items/pageSize)` requests, with a page size of 250. Logs add
-one bounded `pods/log` request per selected container that has new data, up to
-`COLLECTOR_LOGS_MAX_SIZE` per cycle. Kubernetes API latency and log bytes are estimates until a
-real cluster run is recorded.
+Each list walk can make up to `ceil(items/pageSize)` requests, with a page size of 250. Logs keep one open `pods/log` follow request per selected container, at most
+`COLLECTOR_LOGS_MAX_STREAMS` (500), reopened at least hourly; new requests start at
+`COLLECTOR_LOGS_REQUEST_QPS` (5 per second), so 500 streams take about 100 seconds to open.
+Kubernetes API latency and log bytes are estimates until a real cluster run is recorded.
+
+## Log source memory
+
+The bounds of the log source, as upper limits: the queue holds at most
+`COLLECTOR_LOGS_BUFFER_MAX_SIZE` (8 MiB) of text in 4,096 items; the batch being sent at most
+`COLLECTOR_LOGS_MAX_SIZE` (1 MiB) of JSON, twice while it is encoded; each stream a 16 KiB read
+buffer, an 8 KiB line, an 8 KiB record and two goroutines. At 500 streams that is about 20 MiB
+for the streams, plus HTTP/2 buffers, about 30 MiB in all. Positions take about 150 bytes each,
+at most 20,000.
 
 ## Starting sizes
 

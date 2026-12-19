@@ -347,25 +347,90 @@ None of this was tested on a real OpenShift cluster yet.
 
 ## Container logs
 
-Set `COLLECTOR_LOGS_ENABLED=true` and `COLLECTOR_CENTRAL_OTLP_URL`, and allow `get` on
-`pods/log` in those namespaces. In every interval the collector asks the Kubernetes API for the new
-lines of each container and sends them to the central OTLP receiver, where they follow the same
-analysis as a log file. The service is named `cluster/namespace/workload`.
+Set `COLLECTOR_LOGS_ENABLED=true` and `COLLECTOR_CENTRAL_OTLP_URL` (or a logs export URL), and allow
+`get` on `pods/log` in those namespaces. The service is named `cluster/namespace/workload`.
 
-- Lines that continue a stack trace (indented, or starting with `Caused by:`) join the line before
-  them. The level is taken from JSON (`level`, `severity`, `lvl`), `level=` or a word such as
-  `ERROR` at the start of the line.
-- A line is sent once. If the central instance is unavailable nothing is kept in memory: the lines
-  are read again in the next cycle.
-- When a container restarts, the end of the previous run is sent first. It usually says why.
-- Nothing from before the collector started is sent.
-- Limits: 8 KiB per record, 256 KiB per container and read, `COLLECTOR_LOGS_MAX_SIZE` per cycle.
-  A cycle that reaches its limit continues with the next container in the following one. A
-  container more than 10 minutes behind jumps forward and is counted in `gaps`.
+### Streaming log source (logs-source)
 
-Not collected: init containers, pods that finished, and lines that the node rotated away between
-two cycles. For an application that writes more than a few MiB per minute, mount its log volume in
-Log Sentinel instead.
+The log source works like Grafana Alloy's `loki.source.kubernetes`, with the defaults of Alloy where
+Alloy has the setting:
+
+- **One stream per container.** Every container of a pod in `COLLECTOR_LOGS_NAMESPACES` (and not
+  excluded) has one `follow=true&timestamps=true` request. The containers come from the pods of the
+  last cycle, looked at every 5 seconds. A pod with an invalid UID, or two pods with the same UID, is
+  skipped and counted in `log_targets_invalid_total`.
+- **Where reading starts.** Without a saved position, the whole log the kubelet still has is read
+  (Alloy's default); `COLLECTOR_LOGS_TAIL_FROM_END=true` starts at the end instead. Afterwards a
+  stream resumes from its position: the timestamp of the last line and how many lines had exactly
+  that timestamp. The API answers from the start of that second; lines older than the position are
+  skipped, and so are only as many lines with the same timestamp as were already read. So a
+  reconnect repeats nothing, distinct lines with the same timestamp are all sent, and stdout and
+  stderr lines that arrive slightly out of order are kept.
+- **Reconnects.** A stream that ends or fails is opened again after a random wait from 10 ms,
+  doubling up to 1 minute; a stream that lasted a minute resets the wait. Every stream is reopened
+  after `COLLECTOR_LOGS_STREAM_MAX_AGE` (1 hour), so an API server that stops sending without
+  closing cannot stall it. Before Kubernetes 1.29 a stream could stop at a log rotation; with
+  `COLLECTOR_LOGS_ROTATION_DETECTION=auto` the collector asks the version once (`GET /version`) and,
+  on those versions, reopens a stream silent for 3 times its usual gap between lines (after 100
+  lines, at least 2 seconds). Request starts are limited to `COLLECTOR_LOGS_REQUEST_QPS` per second
+  with bursts of `COLLECTOR_LOGS_REQUEST_BURST` (client-go's 5 and 10).
+- **Permissions.** A 403 releases the stream; it is tried again after a minute, so a repaired
+  RoleBinding needs no restart. A 404 is tried again after 10 seconds while the pod is listed.
+- **Restarts.** When the restart count of a container rises, the end of the previous run (at most
+  256 KiB) is read first, from the position, then the new run. More than one restart between two
+  looks is counted in `log_missed_restarts_total`: Kubernetes keeps only the last previous run.
+- **More containers than `COLLECTOR_LOGS_MAX_STREAMS`.** Alloy has no such limit. Here, when
+  containers wait for a slot, the oldest streams (open for 30 seconds at least) give their slot,
+  up to `COLLECTOR_LOGS_REQUEST_BURST` at a time, to the containers that were read least recently.
+  Every container is read in turn; the waiting ones are behind, not lost, as long as the kubelet
+  keeps their file.
+- **Lines and records.** One line keeps at most 8 KiB of text after its timestamp; the rest is read
+  and discarded without being kept (`log_lines_total{result="truncated"}`). A line without a valid
+  timestamp, or with one more than a day ahead, is sent with the time it was read and does not move
+  the position. With `COLLECTOR_LOGS_MULTILINE_MODE=auto`, lines that continue a stack trace
+  (indented, or starting with `Caused by:`, `Suppressed:`, `... `, `created by ` and the Python and
+  .NET chaining sentences) join the line before them; `firstline` starts a record only at a line
+  matching `COLLECTOR_LOGS_MULTILINE_FIRSTLINE` (RE2); `off` sends every line. A record ends at the
+  next record, at `COLLECTOR_LOGS_MULTILINE_MAX_LINES` lines, at 8 KiB, at the end of a stream, or
+  `COLLECTOR_LOGS_MULTILINE_MAX_WAIT` after its last line, so a lone last line is never held.
+  The level comes from JSON (`level`, `severity`, `lvl`), `level=` or a word such as `ERROR`.
+- **Masking.** Every record is masked (credentials, tokens, e-mail addresses). The lines of a PEM
+  private key are never sent: the header line becomes `[REDACTED]` and the following lines are
+  dropped until the end line, also across records, reconnects and restarts of the collector. A key
+  without an end line ends at the first line that cannot be part of a key, or after 256 lines
+  (`log_private_keys_unterminated_total`).
+- **Batches and backpressure.** Records wait in a queue bounded by 4,096 items and
+  `COLLECTOR_LOGS_BUFFER_MAX_SIZE`. One batcher groups them by container and sends a batch when its
+  JSON reaches `COLLECTOR_LOGS_MAX_SIZE` or 5,000 records, or 1 second after its first record (like
+  `loki.write`). When the central receiver postpones a batch, the same batch is sent again; the
+  queue fills and the readers stop reading, so the kubelet's log files are the buffer. Lines are
+  lost only if the kubelet rotates a file away while its reader waits (as with Alloy). A batch
+  refused for good is split in halves until only the refused records are dropped
+  (`log_lines_total{result="dropped"}`). Export destinations admit the batch after central delivery;
+  a full export queue makes the readers wait too.
+- **Positions.** A position is committed only when the destinations have the lines. With
+  `COLLECTOR_LOGS_POSITIONS_DIRECTORY`, positions are kept in `positions.json` there (mode 0600, no
+  names, one SHA-256 per container), written every `COLLECTOR_LOGS_POSITIONS_SYNC_INTERVAL` and at
+  shutdown by replacing the file whole. After a restart, reading resumes from them: lines are sent
+  at least once. An unreadable file is renamed `positions.json.invalid` and reading starts afresh.
+  Positions of containers not seen for 24 hours are forgotten; at most 20,000 are kept. Use an
+  `emptyDir` to survive container restarts, a PVC to survive the pod. Without the directory,
+  positions live in memory only.
+- **Shutdown.** Streams stop, the records being assembled are handed over, the batcher delivers
+  what is queued, and the positions are saved, within `COLLECTOR_LOGS_DRAIN_TIMEOUT` (Alloy: 2
+  minutes). Set the pod's `terminationGracePeriodSeconds` above it.
+
+Self metrics: `log_targets_discovered`, `log_targets_waiting`, `log_streams_open`,
+`log_streams_forbidden`, `log_source_lag_seconds`, `log_buffer_bytes`, `log_buffer_records` and
+`log_positions_entries` (gauges); `log_lines_total{result}` (received, invalid, truncated,
+filtered, sent, dropped), `log_stream_reconnects_total`, `log_stream_stalls_total`,
+`log_streams_rotated_total`, `log_stream_failures_total{reason}`, `log_previous_reads_total{result}`,
+`log_missed_restarts_total`, `log_private_keys_unterminated_total`, `log_targets_invalid_total`,
+`log_targets_skipped_total` and `log_positions_write_failures_total`.
+
+Not collected yet: init and ephemeral containers and pods that finished, because the inventory
+lists only running pods' containers. For an application that writes more than a few MiB per
+second, mount its log volume in Log Sentinel instead.
 
 ## Log processing
 
@@ -1112,7 +1177,21 @@ Boot. The property is how the same setting is written there. There is no configu
 | `COLLECTOR_LOGS_ENABLED` | `logs.enabled` | `false` | `true`, `false` | Read and send container logs. |
 | `COLLECTOR_LOGS_EXPORT_URL` | `logs.export-url` | none | HTTP or HTTPS URL | OTLP/HTTP logs endpoint. |
 | `COLLECTOR_LOGS_NAMESPACES` | `logs.namespaces` | all monitored | Non-empty monitored subset | Namespaces whose logs are read. |
-| `COLLECTOR_LOGS_MAX_SIZE` | `logs.max-size` | `4MB` | `256KB` to `64MB` | Log text read in one cycle. |
+| `COLLECTOR_LOGS_MAX_SIZE` | `logs.max-size` | `1MB` | `256KB` to `64MB` | One log batch, as encoded JSON. |
+| `COLLECTOR_LOGS_MAX_STREAMS` | `logs.max-streams` | `500` | `1` to `5000` | Open follow streams; above it, containers take turns. |
+| `COLLECTOR_LOGS_BUFFER_MAX_SIZE` | `logs.buffer-max-size` | `8MB` | `1MB` to `256MB` | Log text waiting for the batcher; when full, the readers wait. |
+| `COLLECTOR_LOGS_TAIL_FROM_END` | `logs.tail-from-end` | `false` | `true`, `false` | Without a saved position, start at the end of a log instead of its beginning. |
+| `COLLECTOR_LOGS_STREAM_MAX_AGE` | `logs.stream-max-age` | `1h` | `1m` to `24h` | A follow stream is reopened after this time. |
+| `COLLECTOR_LOGS_DRAIN_TIMEOUT` | `logs.drain-timeout` | `2m` | `1s` to `1h` | At shutdown, time to deliver what was read and save the positions. |
+| `COLLECTOR_LOGS_POSITIONS_DIRECTORY` | `logs.positions-directory` | none (memory only) | Absolute path | Directory of `positions.json`, kept across restarts. |
+| `COLLECTOR_LOGS_POSITIONS_SYNC_INTERVAL` | `logs.positions-sync-interval` | `10s` | `1s` to `1h` | How often the positions file is written; needs the directory. |
+| `COLLECTOR_LOGS_MULTILINE_MODE` | `logs.multiline-mode` | `auto` | `auto`, `firstline`, `off` | How lines are joined into records. |
+| `COLLECTOR_LOGS_MULTILINE_FIRSTLINE` | `logs.multiline-firstline` | none | RE2 expression, at most 1024 bytes; only with `firstline` | A line that starts a record. |
+| `COLLECTOR_LOGS_MULTILINE_MAX_LINES` | `logs.multiline-max-lines` | `128` | `1` to `10000` | Lines in one record. |
+| `COLLECTOR_LOGS_MULTILINE_MAX_WAIT` | `logs.multiline-max-wait` | `3s` | `1s` to `1m` | A record is sent this long after its last line. |
+| `COLLECTOR_LOGS_REQUEST_QPS` | `logs.request-qps` | `5` | `1` to `1000` | Log requests started per second. |
+| `COLLECTOR_LOGS_REQUEST_BURST` | `logs.request-burst` | `10` | `1` to `1000` | Log requests started at once. |
+| `COLLECTOR_LOGS_ROTATION_DETECTION` | `logs.rotation-detection` | `auto` | `auto`, `always`, `disabled` | Reopen silent streams; `auto` only before Kubernetes 1.29. |
 | `COLLECTOR_LOGS_EXCLUDE_CONTAINERS` | `logs.exclude-containers` | none | At most 50 names or prefixes ending in `*` | Containers whose logs are not read. |
 | `COLLECTOR_LOGS_EXCLUDE_PODS` | `logs.exclude-pods` | none | At most 50 names or prefixes ending in `*` | Pods whose logs are not read. |
 | `COLLECTOR_LOGS_MIN_LEVEL` | `logs.min-level` | none | `trace`, `debug`, `info`, `warn`, `error`, `fatal` | Drop detected lines below this level; unknown levels are kept. |

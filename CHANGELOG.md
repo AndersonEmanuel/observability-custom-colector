@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+### Logs: streaming source
+
+- Container logs are streamed with one `follow=true` request per container, like Alloy's
+  `loki.source.kubernetes`, instead of a read per cycle; `COLLECTOR_LOGS_MAX_SIZE` now bounds one batch
+  (default `1MB`) sent at that size or after 1 second, grouped by container.
+- Reconnects resume from the last timestamp and the count of lines at it: no repeated lines, no lost
+  lines with equal timestamps or slightly out of order; randomized backoff from 10 ms to 1 minute,
+  streams reopened hourly and, before Kubernetes 1.29, when silent after a rotation.
+- A full queue or destination stops the readers instead of dropping lines; refused batches are split
+  until only the refused records are dropped; positions are committed after delivery.
+- Optional persistent positions (`COLLECTOR_LOGS_POSITIONS_DIRECTORY`), drain at shutdown, history
+  read from the start by default (`COLLECTOR_LOGS_TAIL_FROM_END`), stack traces joined across
+  timestamped lines with a bounded wait, private keys masked across lines, lines cut at 8 KiB while
+  read, request rate limits, fair turns above `COLLECTOR_LOGS_MAX_STREAMS`, 403 retried each minute.
+- New settings: `COLLECTOR_LOGS_MAX_STREAMS`, `BUFFER_MAX_SIZE`, `TAIL_FROM_END`, `STREAM_MAX_AGE`,
+  `DRAIN_TIMEOUT`, `POSITIONS_DIRECTORY`, `POSITIONS_SYNC_INTERVAL`, `MULTILINE_MODE`, `MULTILINE_FIRSTLINE`,
+  `MULTILINE_MAX_LINES`, `MULTILINE_MAX_WAIT`, `REQUEST_QPS`, `REQUEST_BURST` and `ROTATION_DETECTION`.
+
 ### Delivery
 
 - Added Alloy-style time-based retries for 429, 5xx and connection errors, gzip and 30s timeout

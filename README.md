@@ -92,7 +92,21 @@ scheme are refused; use the replacements below.
 | `COLLECTOR_LOGS_ENABLED` | `logs.enabled` | `false` | `true`, `false` | Read and send container logs. |
 | `COLLECTOR_LOGS_EXPORT_URL` | `logs.export-url` | none | HTTP or HTTPS URL | OTLP/HTTP logs endpoint. |
 | `COLLECTOR_LOGS_NAMESPACES` | `logs.namespaces` | all monitored | Non-empty monitored subset | Namespaces whose logs are read. |
-| `COLLECTOR_LOGS_MAX_SIZE` | `logs.max-size` | `4MB` | `256KB` to `64MB` | Log text read in one cycle. |
+| `COLLECTOR_LOGS_MAX_SIZE` | `logs.max-size` | `1MB` | `256KB` to `64MB` | One log batch, as encoded JSON. |
+| `COLLECTOR_LOGS_MAX_STREAMS` | `logs.max-streams` | `500` | `1` to `5000` | Open follow streams; above it, containers take turns. |
+| `COLLECTOR_LOGS_BUFFER_MAX_SIZE` | `logs.buffer-max-size` | `8MB` | `1MB` to `256MB` | Log text waiting for the batcher; when full, the readers wait. |
+| `COLLECTOR_LOGS_TAIL_FROM_END` | `logs.tail-from-end` | `false` | `true`, `false` | Without a saved position, start at the end of a log instead of its beginning. |
+| `COLLECTOR_LOGS_STREAM_MAX_AGE` | `logs.stream-max-age` | `1h` | `1m` to `24h` | A follow stream is reopened after this time. |
+| `COLLECTOR_LOGS_DRAIN_TIMEOUT` | `logs.drain-timeout` | `2m` | `1s` to `1h` | At shutdown, time to deliver what was read and save the positions. |
+| `COLLECTOR_LOGS_POSITIONS_DIRECTORY` | `logs.positions-directory` | none (memory only) | Absolute path | Directory of `positions.json`, kept across restarts. |
+| `COLLECTOR_LOGS_POSITIONS_SYNC_INTERVAL` | `logs.positions-sync-interval` | `10s` | `1s` to `1h` | How often the positions file is written; needs the directory. |
+| `COLLECTOR_LOGS_MULTILINE_MODE` | `logs.multiline-mode` | `auto` | `auto`, `firstline`, `off` | How lines are joined into records. |
+| `COLLECTOR_LOGS_MULTILINE_FIRSTLINE` | `logs.multiline-firstline` | none | RE2 expression, at most 1024 bytes; only with `firstline` | A line that starts a record. |
+| `COLLECTOR_LOGS_MULTILINE_MAX_LINES` | `logs.multiline-max-lines` | `128` | `1` to `10000` | Lines in one record. |
+| `COLLECTOR_LOGS_MULTILINE_MAX_WAIT` | `logs.multiline-max-wait` | `3s` | `1s` to `1m` | A record is sent this long after its last line. |
+| `COLLECTOR_LOGS_REQUEST_QPS` | `logs.request-qps` | `5` | `1` to `1000` | Log requests started per second. |
+| `COLLECTOR_LOGS_REQUEST_BURST` | `logs.request-burst` | `10` | `1` to `1000` | Log requests started at once. |
+| `COLLECTOR_LOGS_ROTATION_DETECTION` | `logs.rotation-detection` | `auto` | `auto`, `always`, `disabled` | Reopen silent streams; `auto` only before Kubernetes 1.29. |
 | `COLLECTOR_LOGS_EXCLUDE_CONTAINERS` | `logs.exclude-containers` | none | At most 50 names or prefixes ending in `*` | Containers whose logs are not read. |
 | `COLLECTOR_LOGS_EXCLUDE_PODS` | `logs.exclude-pods` | none | At most 50 names or prefixes ending in `*` | Pods whose logs are not read. |
 | `COLLECTOR_LOGS_MIN_LEVEL` | `logs.min-level` | none | `trace`, `debug`, `info`, `warn`, `error`, `fatal` | Drop detected lines below this level; unknown levels are kept. |

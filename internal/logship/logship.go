@@ -1,19 +1,24 @@
-// Package logship reads the container logs of the chosen namespaces and sends them as OTLP.
+// Package logship streams the container logs of the chosen namespaces and sends them as OTLP.
 //
-// Nothing is buffered. The position of a container advances only when its lines were accepted, so
-// what could not be sent is read again: the files kept by the kubelet are the buffer.
+// Like Grafana Alloy's loki.source.kubernetes, every container has one long-lived follow request
+// (kube.LogRequest.Follow). Its lines go through a bounded queue to one batcher, which sends a
+// batch at COLLECTOR_LOGS_MAX_SIZE or after 1 second, as loki.write does. A full queue stops the
+// readers instead of dropping lines: the kubelet's log files are the buffer. The position of a
+// container is committed only when the destinations have its lines, and can be kept in a file.
 package logship
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
+	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
+	"andersonemanuel/log-sentinel-collector/internal/config"
 	"andersonemanuel/log-sentinel-collector/internal/delivery"
 	"andersonemanuel/log-sentinel-collector/internal/export"
 	"andersonemanuel/log-sentinel-collector/internal/inventory"
@@ -22,285 +27,322 @@ import (
 	"andersonemanuel/log-sentinel-collector/internal/selfmetrics"
 )
 
-const (
-	maxContainerBytes = 256 * 1024
-	flushBytes        = 512 * 1024
-	flushRecords      = 5_000 // half of what the receiver accepts
-	// maxLag is how far behind a container may be before its oldest lines are given up.
-	maxLag = 10 * time.Minute
-)
+// queueRecords bounds the items between the readers and the batcher, together with the bytes of
+// COLLECTOR_LOGS_BUFFER_MAX_SIZE.
+const queueRecords = 4096
 
 // Source opens container logs.
 type Source interface {
 	Logs(context.Context, kube.LogRequest) (io.ReadCloser, error)
 }
 
-type key struct{ uniqueIdentifier, container string }
-
-type position struct {
-	last     time.Time
-	restarts int64
-	behind   bool // the last read did not reach the end of the log
+// versionSource tells the Kubernetes version, which decides whether streams need the rotation
+// check. kube.Client implements it.
+type versionSource interface {
+	ServerVersion(context.Context) (major, minor int, err error)
 }
 
-// Shipper sends the logs of a cluster. It is not safe for concurrent use.
+// Processor transforms the records of one container before they are batched; it may drop some.
+// It is called from the stream goroutines, so it must be safe for concurrent use. The records are
+// already masked, and the resource must not be changed.
+type Processor interface {
+	Process(records []otlp.LogRecord, resource otlp.Resource) []otlp.LogRecord
+}
+
+type keepRecords struct{}
+
+func (keepRecords) Process(records []otlp.LogRecord, _ otlp.Resource) []otlp.LogRecord {
+	return records
+}
+
+// LogSubmitter admits a batch to the export destinations. It returns nil only when every
+// destination has the batch, waits while a queue is full, and returns the context's error when the
+// context ends. export.Exporter implements it.
+type LogSubmitter interface {
+	SubmitLogs(context.Context, otlp.LogsRequest) error
+}
+
+type multilineMode int
+
+const (
+	multilineAuto multilineMode = iota
+	multilineFirstLine
+	multilineOff
+)
+
+// timing holds the durations; tests shorten them.
+type timing struct {
+	refresh, rotationSlice, forbiddenWait, goneWait  time.Duration
+	backoffMinimum, backoffMaximum                   time.Duration
+	deliveryBackoffMinimum, deliveryBackoffMaximum   time.Duration
+	batchWait, multilineWait, streamMaxAge, drainMax time.Duration
+	positionsSync, rotationMinimumGap                time.Duration
+}
+
+// pipeline is what the workers, the manager and the batcher share.
+type pipeline struct {
+	source    Source
+	queue     chan batchItem
+	budget    *budget
+	limiter   *limiter
+	drain     context.Context
+	processor Processor
+	minLevel  int32
+	multiline multilineMode
+	firstLine *regexp.Regexp
+	maxLines  int
+	rotation  *rotationCheck
+	metrics   *selfmetrics.Registry
+	log       *slog.Logger
+	timing    timing
+}
+
+func (pipeline *pipeline) count(name string, amount uint64, labels ...selfmetrics.Label) {
+	if pipeline.metrics != nil {
+		pipeline.metrics.Add(name, amount, labels...)
+	}
+}
+
+func (pipeline *pipeline) gauge(name string, value int) {
+	if pipeline.metrics != nil {
+		pipeline.metrics.Set(name, float64(value))
+	}
+}
+
+// rotationCheck says whether follow streams can stop at a log rotation without ending, which
+// Kubernetes fixed in 1.29 (kubernetes/kubernetes#115702). The version is asked once.
+type rotationCheck struct {
+	mode    string
+	source  versionSource
+	mu      sync.Mutex
+	known   bool
+	affects bool
+}
+
+func (check *rotationCheck) enabled(requestContext context.Context) bool {
+	switch check.mode {
+	case "always":
+		return true
+	case "disabled":
+		return false
+	}
+	if check.source == nil {
+		return false
+	}
+	check.mu.Lock()
+	defer check.mu.Unlock()
+	if !check.known {
+		major, minor, err := check.source.ServerVersion(requestContext)
+		if err != nil {
+			return true // unknown: check, as a false alarm only reopens a stream
+		}
+		check.known, check.affects = true, major < 1 || major == 1 && minor < 29
+	}
+	return check.affects
+}
+
+// Shipper sends the logs of a cluster.
 type Shipper struct {
 	cluster           string
 	namespaces        []string
-	maxBytes          int
+	excludeContainers []string
+	excludePods       []string
+	minLevel          string
+	maxBatchBytes     int
+	settings          config.LogSource
 	pods              *inventory.Inventory
 	source            Source
 	transport         delivery.Transport
 	exporter          export.Sink
+	submitter         LogSubmitter
+	processor         Processor
 	selfMetrics       *selfmetrics.Registry
 	log               *slog.Logger
-	now               func() time.Time
-	started           time.Time
-	positions         map[key]position
-	next              int // where the next cycle starts, so that a small budget reaches everyone
-	excludeContainers []string
-	excludePods       []string
-	minLevel          string
+	store             *positionStore
+	timing            timing
+	running           sync.Mutex
 }
 
-// SetExporter adds the optional destination without changing central delivery.
-func (shipper *Shipper) SetExporter(exporter export.Sink) { shipper.exporter = exporter }
+// New prepares the reader. It fails only when COLLECTOR_LOGS_POSITIONS_DIRECTORY cannot be used.
+func New(
+	cluster string, settings config.Logs, pods *inventory.Inventory, source Source, transport delivery.Transport,
+	log *slog.Logger,
+) (*Shipper, error) {
+	normalized := withDefaults(settings.LogSource)
+	store, setAside, err := openPositions(normalized.PositionsDirectory)
+	if err != nil {
+		return nil, err
+	}
+	if setAside {
+		log.Warn("log positions file was not valid and was set aside")
+	}
+	maxBatchBytes := settings.MaxBatchBytes
+	if maxBatchBytes <= 0 {
+		maxBatchBytes = 1 << 20
+	}
+	return &Shipper{
+		cluster: cluster, namespaces: slices.Clone(settings.Namespaces),
+		excludeContainers: slices.Clone(settings.ExcludeContainers), excludePods: slices.Clone(settings.ExcludePods),
+		minLevel: settings.MinLevel, maxBatchBytes: maxBatchBytes, settings: normalized, pods: pods, source: source,
+		transport: transport, processor: keepRecords{}, log: log, store: store,
+		timing: timing{
+			refresh: 5 * time.Second, rotationSlice: 30 * time.Second, forbiddenWait: time.Minute, goneWait: 10 * time.Second,
+			backoffMinimum: 10 * time.Millisecond, backoffMaximum: time.Minute,
+			deliveryBackoffMinimum: 500 * time.Millisecond, deliveryBackoffMaximum: 30 * time.Second,
+			batchWait: time.Second, multilineWait: normalized.MultilineMaxWait, streamMaxAge: normalized.StreamMaxAge,
+			drainMax: normalized.DrainTimeout, positionsSync: normalized.PositionsSyncInterval, rotationMinimumGap: rotationMinimumGap,
+		},
+	}, nil
+}
+
+// withDefaults fills the settings left at zero with the documented defaults.
+func withDefaults(settings config.LogSource) config.LogSource {
+	defaults := config.LogSource{
+		MaxStreams: 500, BufferMaxBytes: 8 << 20, StreamMaxAge: time.Hour, DrainTimeout: 2 * time.Minute,
+		PositionsSyncInterval: 10 * time.Second, MultilineMode: "auto", MultilineMaxLines: 128,
+		MultilineMaxWait: 3 * time.Second, RequestsPerSecond: 5, RequestBurst: 10, RotationDetection: "auto",
+	}
+	pick := func(value, fallback int) int {
+		if value <= 0 {
+			return fallback
+		}
+		return value
+	}
+	pickDuration := func(value, fallback time.Duration) time.Duration {
+		if value <= 0 {
+			return fallback
+		}
+		return value
+	}
+	settings.MaxStreams = pick(settings.MaxStreams, defaults.MaxStreams)
+	settings.BufferMaxBytes = pick(settings.BufferMaxBytes, defaults.BufferMaxBytes)
+	settings.MultilineMaxLines = pick(settings.MultilineMaxLines, defaults.MultilineMaxLines)
+	settings.RequestsPerSecond = pick(settings.RequestsPerSecond, defaults.RequestsPerSecond)
+	settings.RequestBurst = pick(settings.RequestBurst, defaults.RequestBurst)
+	settings.StreamMaxAge = pickDuration(settings.StreamMaxAge, defaults.StreamMaxAge)
+	settings.DrainTimeout = pickDuration(settings.DrainTimeout, defaults.DrainTimeout)
+	settings.PositionsSyncInterval = pickDuration(settings.PositionsSyncInterval, defaults.PositionsSyncInterval)
+	settings.MultilineMaxWait = pickDuration(settings.MultilineMaxWait, defaults.MultilineMaxWait)
+	if settings.MultilineMode == "" {
+		settings.MultilineMode = defaults.MultilineMode
+	}
+	if settings.RotationDetection == "" {
+		settings.RotationDetection = defaults.RotationDetection
+	}
+	return settings
+}
+
+// SetExporter adds the optional destinations. An exporter with SubmitLogs makes the readers wait
+// while its queues are full; one without it is only offered the batches.
+func (shipper *Shipper) SetExporter(exporter export.Sink) {
+	shipper.exporter = exporter
+	if submitter, ok := exporter.(LogSubmitter); ok {
+		shipper.submitter = submitter
+	}
+}
+
+// SetSubmitter sets the blocking admission to the export destinations.
+func (shipper *Shipper) SetSubmitter(submitter LogSubmitter) { shipper.submitter = submitter }
+
+// SetProcessor sets the record processing; nil keeps the records.
+func (shipper *Shipper) SetProcessor(processor Processor) {
+	if processor == nil {
+		processor = keepRecords{}
+	}
+	shipper.processor = processor
+}
 
 // SetSelfMetrics connects log counters to the local registry.
 func (shipper *Shipper) SetSelfMetrics(registry *selfmetrics.Registry) {
 	shipper.selfMetrics = registry
 }
 
-// New reads at most maxCycleBytes of log in each cycle.
-func New(
-	cluster string, namespaces []string, maxCycleBytes int, pods *inventory.Inventory,
-	source Source, transport delivery.Transport, log *slog.Logger,
-) *Shipper {
-	return NewWithFilters(cluster, namespaces, maxCycleBytes, nil, nil, "", pods, source, transport, log)
+var errFirstLine = errors.New("COLLECTOR_LOGS_MULTILINE_FIRSTLINE is required when COLLECTOR_LOGS_MULTILINE_MODE=firstline")
+
+func (shipper *Shipper) newPipeline(drainContext context.Context) (*pipeline, error) {
+	settings := shipper.settings
+	result := &pipeline{
+		source: shipper.source, queue: make(chan batchItem, queueRecords), budget: newBudget(settings.BufferMaxBytes),
+		limiter: newLimiter(settings.RequestsPerSecond, settings.RequestBurst), drain: drainContext,
+		processor: shipper.processor, minLevel: severityNumber(shipper.minLevel),
+		firstLine: settings.MultilineFirstLine, maxLines: settings.MultilineMaxLines,
+		rotation: &rotationCheck{mode: settings.RotationDetection}, metrics: shipper.selfMetrics, log: shipper.log,
+		timing: shipper.timing,
+	}
+	if versions, ok := shipper.source.(versionSource); ok {
+		result.rotation.source = versions
+	}
+	switch strings.ToLower(settings.MultilineMode) {
+	case "off":
+		result.multiline = multilineOff
+	case "firstline":
+		if result.firstLine == nil {
+			return nil, errFirstLine
+		}
+		result.multiline = multilineFirstLine
+	}
+	return result, nil
 }
 
-// NewWithFilters creates a shipper with bounded name and severity filters.
-func NewWithFilters(
-	cluster string, namespaces []string, maxCycleBytes int, excludeContainers, excludePods []string, minLevel string,
-	pods *inventory.Inventory, source Source, transport delivery.Transport, log *slog.Logger,
-) *Shipper {
-	return &Shipper{
-		cluster: cluster, namespaces: namespaces, maxBytes: maxCycleBytes, pods: pods,
-		source: source, transport: transport, log: log, now: time.Now,
-		positions:         map[key]position{},
-		excludeContainers: slices.Clone(excludeContainers), excludePods: slices.Clone(excludePods), minLevel: minLevel,
-	}
-}
-
-// Report counts what one cycle did.
-type Report struct {
-	Containers, Records, Bytes, Malformed int
-	// Failed containers could not be read, Forbidden ones for lack of permission on pods/log.
-	Failed, Forbidden int
-	// Gaps counts the containers whose oldest lines were given up.
-	Gaps     int
-	Filtered int
-	// Postponed means that the cycle ended before every container was read.
-	Postponed bool
-}
-
-// Run reads the logs every interval until cycleContext is done.
-func (shipper *Shipper) Run(cycleContext context.Context, interval time.Duration) {
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-	for cycleContext.Err() == nil {
-		limited, cancel := context.WithTimeout(cycleContext, interval)
-		report := shipper.Cycle(limited)
-		cancel()
-		if cycleContext.Err() != nil {
-			return
-		}
-		level := slog.LevelInfo
-		if report.Forbidden > 0 || report.Gaps > 0 {
-			level = slog.LevelWarn
-		}
-		shipper.log.Log(cycleContext, level, "container logs", "containers", report.Containers,
-			"records", report.Records, "bytes", report.Bytes, "failed", report.Failed,
-			"forbidden", report.Forbidden, "gaps", report.Gaps, "filtered", report.Filtered, "malformed", report.Malformed,
-			"postponed", report.Postponed)
-		select {
-		case <-cycleContext.Done():
-		case <-ticker.C:
-		}
-	}
-}
-
-type target struct {
-	pod       inventory.Pod
-	container inventory.Container
-}
-
-func (shipper *Shipper) targets() []target {
-	var result []target
-	for _, pod := range shipper.pods.Pods() {
-		if !slices.Contains(shipper.namespaces, pod.Namespace) {
-			continue
-		}
-		if excluded(pod.Name, shipper.excludePods) {
-			continue
-		}
-		for _, container := range pod.Containers {
-			if excluded(container.Name, shipper.excludeContainers) {
-				continue
-			}
-			result = append(result, target{pod, container})
-		}
-	}
-	return result
-}
-
-// batch collects containers until it is worth a request.
-type batch struct {
-	request   otlp.LogsRequest
-	positions map[key]position
-	bytes     int
-	records   int
-}
-
-// Cycle reads each container once, within the byte budget and the deadline of cycleContext.
-func (shipper *Shipper) Cycle(cycleContext context.Context) Report {
-	var report Report
-	now := shipper.now()
-	if shipper.started.IsZero() {
-		shipper.started = now
-	}
-	targets := shipper.targets()
-	shipper.forget(targets)
-	if len(targets) == 0 {
-		return report
-	}
-	pending := batch{positions: map[key]position{}}
-	first := shipper.next % len(targets)
-	for offset := range targets {
-		index := (first + offset) % len(targets)
-		if cycleContext.Err() != nil || report.Bytes >= shipper.maxBytes {
-			report.Postponed = true
-			shipper.next = index
-			break
-		}
-		shipper.read(cycleContext, targets[index], now, &pending, &report)
-		if pending.bytes >= flushBytes || pending.records >= flushRecords {
-			if !shipper.flush(cycleContext, &pending) {
-				report.Postponed = true
-				shipper.next = index
-				return report
-			}
-		}
-	}
-	if !shipper.flush(cycleContext, &pending) {
-		report.Postponed = true
-	}
-	return report
-}
-
-// forget drops the positions of the containers that no longer exist.
-func (shipper *Shipper) forget(targets []target) {
-	alive := make(map[key]bool, len(targets))
-	for _, item := range targets {
-		alive[key{item.pod.UID, item.container.Name}] = true
-	}
-	for known := range shipper.positions {
-		if !alive[known] {
-			delete(shipper.positions, known)
-		}
-	}
-}
-
-// read adds the new lines of one container to the batch, with the position they lead to.
-func (shipper *Shipper) read(cycleContext context.Context, item target, now time.Time, pending *batch, report *Report) {
-	positionKey := key{item.pod.UID, item.container.Name}
-	at, known := shipper.positions[positionKey]
-	if !known { // the history from before the collector is not sent
-		at = position{last: shipper.started.Add(-time.Minute), restarts: item.container.Restarts}
-	}
-	if oldest := now.Add(-maxLag); at.last.Before(oldest) {
-		if at.behind {
-			report.Gaps++
-		}
-		at.last = oldest
-	}
-	report.Containers++
-	var records []otlp.LogRecord
-	// After a restart, the end of the previous run explains it. It goes first.
-	runs := []bool{false}
-	if item.container.Restarts > at.restarts {
-		runs = []bool{true, false}
-	}
-	for _, previous := range runs {
-		found, more, err := shipper.readRun(cycleContext, item, previous, &at, report)
-		if err != nil {
-			if previous && reasonOf(err) != "http_403" {
-				continue // the previous run is gone: go on with the current one
-			}
-			report.Failed++
-			if reasonOf(err) == "http_403" {
-				report.Forbidden++
-			}
-			break
-		}
-		records = append(records, found...)
-		if at.behind = more; more {
-			break // the rest of this run is read in the next cycle, before the following one
-		}
-		at.restarts = item.container.Restarts
-	}
-	pending.positions[positionKey] = at
-	if len(records) == 0 {
+// Run reads the logs until runContext ends. Then, within COLLECTOR_LOGS_DRAIN_TIMEOUT, the
+// readers hand over what they read, the batcher delivers it, and the positions are saved.
+// The interval is that of the inventory; discovery looks at it at least every 5 seconds.
+func (shipper *Shipper) Run(runContext context.Context, interval time.Duration) {
+	shipper.running.Lock() // one run at a time
+	defer shipper.running.Unlock()
+	drainContext, stopDrain := context.WithCancel(context.WithoutCancel(runContext))
+	defer stopDrain()
+	pipeline, err := shipper.newPipeline(drainContext)
+	if err != nil {
+		shipper.log.Error("container logs not started", "reason", "invalid_settings")
 		return
 	}
-	attributes := otlp.ResourceAttributes(shipper.cluster, item.pod, item.pod.Workload,
-		"/"+item.container.Name)
-	attributes = append(attributes, otlp.String("k8s.container.name", item.container.Name))
-	pending.request.ResourceLogs = append(pending.request.ResourceLogs, otlp.ResourceLogs{
-		Resource:  otlp.Resource{Attributes: attributes},
-		ScopeLogs: []otlp.ScopeLogs{{LogRecords: records}},
-	})
-	pending.records += len(records)
-	for _, record := range records {
-		pending.bytes += len(record.Body.StringValue)
+	if interval > 0 {
+		pipeline.timing.refresh = min(pipeline.timing.refresh, interval)
 	}
-	report.Records += len(records)
+	sender := &batcher{
+		pipeline: pipeline, transport: shipper.transport, submitter: shipper.submitter, exporter: shipper.exporter,
+		store: shipper.store, maxBytes: shipper.maxBatchBytes,
+	}
+	var background sync.WaitGroup
+	background.Go(func() { sender.run(drainContext) })
+	if shipper.store.persistent() {
+		background.Go(func() { shipper.savePositions(runContext, pipeline) })
+	}
+	manager := newManager(shipper, pipeline)
+	stopped := make(chan struct{})
+	go func() {
+		<-runContext.Done()
+		select {
+		case <-stopped:
+		case <-time.After(pipeline.timing.drainMax):
+			stopDrain()
+		}
+	}()
+	manager.run(runContext)
+	close(pipeline.queue)
+	background.Wait()
+	close(stopped)
+	if shipper.store.save() != nil {
+		pipeline.count("log_positions_write_failures_total", 1)
+		shipper.log.Warn("log positions not saved")
+	}
 }
 
-// readRun reads one run of a container and moves the position. more says that the limit was hit.
-func (shipper *Shipper) readRun(
-	cycleContext context.Context, item target, previous bool, at *position, report *Report,
-) (records []otlp.LogRecord, more bool, err error) {
-	body, err := shipper.source.Logs(cycleContext, kube.LogRequest{
-		Namespace: item.pod.Namespace, Pod: item.pod.Name, Container: item.container.Name,
-		Since: at.last, Previous: previous, MaxBytes: maxContainerBytes,
-	})
-	if err != nil {
-		return nil, false, err
+func (shipper *Shipper) savePositions(runContext context.Context, pipeline *pipeline) {
+	ticker := time.NewTicker(pipeline.timing.positionsSync)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-runContext.Done():
+			return
+		case <-ticker.C:
+			if shipper.store.save() != nil {
+				pipeline.count("log_positions_write_failures_total", 1)
+				shipper.log.Warn("log positions not saved")
+			}
+		}
 	}
-	data, err := io.ReadAll(io.LimitReader(body, maxContainerBytes))
-	_ = body.Close()
-	if err != nil {
-		return nil, false, err
-	}
-	report.Bytes += len(data)
-	more = len(data) >= maxContainerBytes
-	result := parse(data, at.last, more)
-	report.Malformed += result.malformed
-	switch {
-	case !result.last.IsZero():
-		at.last = result.last
-	case more: // one second with more text than the limit: give up the rest of it
-		at.last = at.last.Truncate(time.Second).Add(time.Second)
-		report.Gaps++
-	}
-	var filtered int
-	result.records, filtered = filterLevels(result.records, shipper.minLevel)
-	report.Filtered += filtered
-	if shipper.selfMetrics != nil && filtered > 0 {
-		shipper.selfMetrics.Add("log_lines_total", uint64(filtered), selfmetrics.Label{Name: "result", Value: "filtered"})
-	}
-	return result.records, more, nil
 }
 
 func excluded(value string, filters []string) bool {
@@ -314,36 +356,6 @@ func excluded(value string, filters []string) bool {
 		}
 	}
 	return false
-}
-
-// flush sends the batch. The positions are kept only when the receiver has the lines, or refuses
-// them for good: those would block the container forever.
-func (shipper *Shipper) flush(cycleContext context.Context, pending *batch) bool {
-	if len(pending.request.ResourceLogs) > 0 {
-		body, err := json.Marshal(pending.request)
-		if err != nil {
-			return false
-		}
-		switch result, reason := shipper.transport.Send(cycleContext, body); result {
-		case delivery.Retry:
-			shipper.log.Warn("log delivery postponed", "reason", reason)
-			return false
-		case delivery.Rejected:
-			shipper.log.Warn("log records rejected", "reason", reason, "records", pending.records)
-		case delivery.Delivered:
-			if shipper.exporter != nil {
-				shipper.exporter.OfferLogs(pending.request)
-			}
-			if shipper.selfMetrics != nil {
-				shipper.selfMetrics.Add("log_lines_total", uint64(pending.records), selfmetrics.Label{Name: "result", Value: "sent"})
-			}
-		}
-	}
-	for positionKey, at := range pending.positions {
-		shipper.positions[positionKey] = at
-	}
-	*pending = batch{positions: map[key]position{}}
-	return true
 }
 
 func reasonOf(err error) string {

@@ -70,3 +70,14 @@ For several clusters in one Grafana, set a distinct `COLLECTOR_CLUSTER_NAME` per
 separate tenants when isolation is required, or a shared tenant with dashboards and queries
 filtered by the `cluster` label. Avoid duplicate series by never reusing a cluster name for two
 collectors.
+
+## Container log streams
+
+- `log_targets_waiting` above zero for long: raise `COLLECTOR_LOGS_MAX_STREAMS` (and maybe
+  `COLLECTOR_LOGS_REQUEST_QPS`); containers take turns and fall behind meanwhile.
+- `log_streams_forbidden` above zero: grant `get` on `pods/log`; the streams retry each minute.
+- `log_buffer_bytes` near `COLLECTOR_LOGS_BUFFER_MAX_SIZE` and a growing `log_source_lag_seconds`:
+  delivery is slower than the logs; readers wait, and lines are lost only if the kubelet rotates
+  a file away first.
+- `log_positions_write_failures_total` rising: the positions directory is full or read-only.
+- Before a rollout, keep `terminationGracePeriodSeconds` above `COLLECTOR_LOGS_DRAIN_TIMEOUT`.

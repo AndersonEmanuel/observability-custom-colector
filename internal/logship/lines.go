@@ -5,79 +5,19 @@ import (
 	"encoding/json"
 	"regexp"
 	"strings"
-	"time"
 
-	"andersonemanuel/log-sentinel-collector/internal/otlp"
 	"andersonemanuel/log-sentinel-collector/internal/telemetry"
 )
 
 const (
+	// maxRecordBytes bounds one record, also when stack-trace lines are joined.
 	maxRecordBytes = 8 * 1024
 	levelWindow    = 200 // a level is looked for at the start of a line only
-	beginKey       = "PRIVATE KEY-----"
+	// maxKeyLines ends a private key that never ends: a 16,384-bit RSA key has about 200 lines.
+	maxKeyLines = 256
+	// maxKeyLineBytes is longer than any line of a PEM block (64 characters).
+	maxKeyLineBytes = 128
 )
-
-// page is what one read of a container log produced.
-type page struct {
-	records []otlp.LogRecord
-	// last is the timestamp of the last complete line, or zero.
-	last time.Time
-	// malformed counts the lines without a timestamp.
-	malformed int
-}
-
-// parse reads kubelet lines ("<RFC 3339 time> <text>") newer than after. Continuation lines, such
-// as the frames of a stack trace, join the record they belong to. cut says that the data stopped
-// at the size limit, so an unfinished last line is left for the next read.
-func parse(data []byte, after time.Time, cut bool) page {
-	var result page
-	var text strings.Builder
-	var at time.Time
-	var level string
-	inKey := false
-	finish := func() {
-		if body := strings.TrimRight(telemetry.SanitizeText(text.String(), maxRecordBytes), " \t\r\n"); body != "" {
-			result.records = append(result.records, otlp.LogRecord{
-				TimeUnixNano:   otlp.Nanos(at.UnixNano()), // #nosec G115 -- after 1970, see below
-				SeverityNumber: severityNumber(level), SeverityText: level,
-				Body: otlp.Value{StringValue: body},
-			})
-		}
-		text.Reset()
-	}
-	for len(data) > 0 {
-		line, rest, complete := bytes.Cut(data, []byte("\n"))
-		if !complete && cut && (result.last.After(after) || result.malformed > 0) {
-			break
-		}
-		data = rest
-		stamp, content, _ := bytes.Cut(line, []byte(" "))
-		moment, err := time.Parse(time.RFC3339Nano, string(stamp[:min(len(stamp), 64)]))
-		if err != nil || moment.Year() < 1971 {
-			result.malformed++
-			continue
-		}
-		if !moment.After(after) {
-			continue // the API repeats the whole second
-		}
-		result.last = moment
-		if inKey { // the body of a private key, one line at a time
-			inKey = !bytes.Contains(content, []byte("-----END"))
-			continue
-		}
-		inKey = bytes.Contains(content, []byte(beginKey)) && !bytes.Contains(content, []byte("-----END"))
-		if text.Len() > 0 && continues(content) && text.Len()+len(content) < maxRecordBytes {
-			text.WriteByte('\n')
-			text.Write(content)
-			continue
-		}
-		finish()
-		at, level = moment, levelOf(content)
-		text.Write(content[:min(len(content), 2*maxRecordBytes)])
-	}
-	finish()
-	return result
-}
 
 func severityNumber(level string) int32 {
 	switch strings.ToUpper(level) {
@@ -98,27 +38,27 @@ func severityNumber(level string) int32 {
 	}
 }
 
-func filterLevels(records []otlp.LogRecord, minimum string) ([]otlp.LogRecord, int) {
-	if minimum == "" {
-		return records, 0
+// continues recognizes the lines that only make sense after the previous one: indented frames of
+// Java, Python, .NET and Go, and the causes of an exception.
+func continues(content []byte) bool {
+	if len(content) == 0 {
+		return false
 	}
-	threshold := severityNumber(minimum)
-	kept := records[:0]
-	filtered := 0
-	for _, record := range records {
-		if record.SeverityNumber != 0 && record.SeverityNumber < threshold {
-			filtered++
-			continue
+	if content[0] == ' ' || content[0] == '\t' {
+		return true
+	}
+	for _, prefix := range continuationPrefixes {
+		if bytes.HasPrefix(content, prefix) {
+			return true
 		}
-		kept = append(kept, record)
 	}
-	return kept, filtered
+	return false
 }
 
-// continues recognizes the lines that only make sense after the previous one.
-func continues(content []byte) bool {
-	return bytes.HasPrefix(content, []byte(" ")) || bytes.HasPrefix(content, []byte("\t")) ||
-		bytes.HasPrefix(content, []byte("Caused by:"))
+var continuationPrefixes = [][]byte{
+	[]byte("Caused by:"), []byte("Suppressed:"), []byte("... "),
+	[]byte("During handling of the above exception"), []byte("The above exception was the direct cause"),
+	[]byte("--- End of inner exception stack trace ---"), []byte("created by "),
 }
 
 var (
@@ -148,4 +88,31 @@ func levelOf(content []byte) string {
 		return string(match[1])
 	}
 	return string(levelWord.Find(head))
+}
+
+// beginsKey finds the header of a PEM private key whose end is not on the same line.
+func beginsKey(content []byte) bool {
+	return bytes.Contains(content, []byte("-----BEGIN")) && bytes.Contains(content, []byte("PRIVATE KEY-----")) &&
+		!bytes.Contains(content, []byte("-----END"))
+}
+
+func endsKey(content []byte) bool { return bytes.Contains(content, []byte("-----END")) }
+
+// keyMaterial recognizes what can be inside a PEM block: base64 lines, empty lines and the
+// Proc-Type and DEK-Info headers of an encrypted key. Anything else ends a key that has no end line.
+func keyMaterial(content []byte) bool {
+	trimmed := bytes.TrimSpace(content)
+	if len(trimmed) > maxKeyLineBytes {
+		return false
+	}
+	if bytes.HasPrefix(trimmed, []byte("Proc-Type:")) || bytes.HasPrefix(trimmed, []byte("DEK-Info:")) {
+		return true
+	}
+	for _, character := range trimmed {
+		if !(character >= 'A' && character <= 'Z' || character >= 'a' && character <= 'z' ||
+			character >= '0' && character <= '9' || character == '+' || character == '/' || character == '=') {
+			return false
+		}
+	}
+	return true
 }

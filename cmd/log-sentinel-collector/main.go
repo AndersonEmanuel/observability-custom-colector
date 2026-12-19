@@ -21,6 +21,7 @@ import (
 	"andersonemanuel/log-sentinel-collector/internal/health"
 	"andersonemanuel/log-sentinel-collector/internal/inventory"
 	"andersonemanuel/log-sentinel-collector/internal/kube"
+	"andersonemanuel/log-sentinel-collector/internal/logprocess"
 	"andersonemanuel/log-sentinel-collector/internal/logship"
 	"andersonemanuel/log-sentinel-collector/internal/otlp"
 	"andersonemanuel/log-sentinel-collector/internal/selfmetrics"
@@ -254,6 +255,25 @@ type selfMetricsSink interface {
 	OfferSelfMetrics([]selfmetrics.Sample)
 }
 
+// publishLogProcessing copies the counts of the log processing into the self metrics until the
+// context ends, and once more at the end.
+func publishLogProcessing(publishContext context.Context, processor *logprocess.Processor, registry *selfmetrics.Registry, interval time.Duration) {
+	if registry == nil {
+		return
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-publishContext.Done():
+			processor.PublishCounts(registry)
+			return
+		case <-ticker.C:
+			processor.PublishCounts(registry)
+		}
+	}
+}
+
 // offerSelfMetrics sends the self metrics on their own schedule, like Alloy's
 // prometheus.exporter.self: a failing Kubernetes API or a disabled metrics cycle does not stop them.
 func offerSelfMetrics(offerContext context.Context, sink selfMetricsSink, registry *selfmetrics.Registry, interval time.Duration) {
@@ -287,15 +307,25 @@ func newSignals(
 		if err != nil {
 			return nil, err
 		}
-		shipper := logship.NewWithFilters(settings.Cluster, settings.Logs.Namespaces, settings.Logs.MaxCycleBytes,
-			settings.Logs.ExcludeContainers, settings.Logs.ExcludePods, settings.Logs.MinLevel,
-			pods, reader, transport, log)
+		shipper, err := logship.New(settings.Cluster, *settings.Logs, pods, reader, transport, log)
+		if err != nil {
+			return nil, err
+		}
 		shipper.SetSelfMetrics(selfMetrics)
 		if exporter != nil {
 			shipper.SetExporter(exporter)
 		}
+		processor := logprocess.New(settings.Logs.Processing)
+		shipper.SetProcessor(processor)
 		work = append(work, func(cycleContext context.Context) error {
+			defer processor.Close()
+			published := make(chan struct{})
+			go func() {
+				defer close(published)
+				publishLogProcessing(cycleContext, processor, selfMetrics, settings.SamplingInterval)
+			}()
 			shipper.Run(cycleContext, settings.SamplingInterval)
+			<-published
 			return nil
 		})
 	}

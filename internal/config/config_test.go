@@ -113,7 +113,7 @@ func TestLoadLogsAndTraces(t *testing.T) {
 		t.Fatal(err)
 	}
 	if settings.OTLP.URL != "https://logs.example:4318" || settings.OTLP.TokenPath != settings.REST.TokenPath ||
-		!slices.Equal(settings.Logs.Namespaces, []string{"shop"}) || settings.Logs.MaxCycleBytes != 4<<20 ||
+		!slices.Equal(settings.Logs.Namespaces, []string{"shop"}) || settings.Logs.MaxBatchBytes != 1<<20 ||
 		len(settings.Traces.Namespaces) != 2 || settings.Traces.Port != 4318 {
 		t.Errorf("got %+v %+v %+v", settings.OTLP, settings.Logs, settings.Traces)
 	}

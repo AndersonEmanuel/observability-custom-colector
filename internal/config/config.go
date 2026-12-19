@@ -75,8 +75,9 @@ type OTLP struct {
 
 // Logs reads container logs in these namespaces.
 type Logs struct {
-	Namespaces        []string
-	MaxCycleBytes     int
+	Namespaces    []string
+	MaxBatchBytes int // COLLECTOR_LOGS_MAX_SIZE: one batch, like loki.write batch_size
+	LogSource
 	ExcludeContainers []string
 	ExcludePods       []string
 	MinLevel          string
@@ -755,14 +756,14 @@ func (environment lookup) logs(monitored []string) (*Logs, error) {
 		return nil, err
 	}
 	if !enabled {
-		return nil, environment.refuseWithout("COLLECTOR_LOGS_ENABLED", "COLLECTOR_LOGS_NAMESPACES", "COLLECTOR_LOGS_MAX_SIZE",
-			"COLLECTOR_LOGS_EXCLUDE_CONTAINERS", "COLLECTOR_LOGS_EXCLUDE_PODS", "COLLECTOR_LOGS_MIN_LEVEL")
+		return nil, environment.refuseWithout("COLLECTOR_LOGS_ENABLED", slices.Concat([]string{"COLLECTOR_LOGS_NAMESPACES", "COLLECTOR_LOGS_MAX_SIZE",
+			"COLLECTOR_LOGS_EXCLUDE_CONTAINERS", "COLLECTOR_LOGS_EXCLUDE_PODS", "COLLECTOR_LOGS_MIN_LEVEL"}, logSourceVariables)...)
 	}
 	namespaces, err := environment.subset("COLLECTOR_LOGS_NAMESPACES", monitored)
 	if err != nil {
 		return nil, err
 	}
-	size, err := environment.size("COLLECTOR_LOGS_MAX_SIZE", 4<<20, 256<<10, 64<<20)
+	size, err := environment.size("COLLECTOR_LOGS_MAX_SIZE", 1<<20, 256<<10, 64<<20)
 	if err != nil {
 		return nil, err
 	}
@@ -778,7 +779,7 @@ func (environment lookup) logs(monitored []string) (*Logs, error) {
 	if level != "" && !slices.Contains([]string{"trace", "debug", "info", "warn", "error", "fatal"}, level) {
 		return nil, errors.New("COLLECTOR_LOGS_MIN_LEVEL must be trace, debug, info, warn, error or fatal")
 	}
-	return &Logs{Namespaces: namespaces, MaxCycleBytes: size, ExcludeContainers: containers, ExcludePods: pods, MinLevel: level}, nil
+	return environment.logSource(&Logs{Namespaces: namespaces, MaxBatchBytes: size, ExcludeContainers: containers, ExcludePods: pods, MinLevel: level})
 }
 
 func (environment lookup) traces(monitored []string) (*Traces, error) {

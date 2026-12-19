@@ -213,7 +213,7 @@ func TestRunEndToEnd(t *testing.T) {
 	requestContext, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
 	kubernetes := httptest.NewTLSServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
-		if request.Method != http.MethodGet || !strings.Contains(request.URL.Path, "/namespaces/shop/") {
+		if request.Method != http.MethodGet || !strings.Contains(request.URL.Path, "/namespaces/shop/") && request.URL.Path != "/version" {
 			t.Errorf("unexpected request %s %s", request.Method, request.URL.Path)
 		}
 		if strings.HasSuffix(request.URL.Path, "/pods/pay-1/log") {
@@ -305,7 +305,7 @@ func TestRunStandaloneEndToEnd(t *testing.T) {
 	requestContext, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	kubernetes := httptest.NewTLSServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
-		if request.Method != http.MethodGet || !strings.Contains(request.URL.Path, "/namespaces/shop/") {
+		if request.Method != http.MethodGet || !strings.Contains(request.URL.Path, "/namespaces/shop/") && request.URL.Path != "/version" {
 			t.Errorf("unexpected Kubernetes request %s %s", request.Method, request.URL.Path)
 		}
 		if strings.HasSuffix(request.URL.Path, "/pods/my-app-dpl-2-7c9f8d6b5-x2k4q/log") {
