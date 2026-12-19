@@ -942,6 +942,15 @@ used without a restart. The Kafka password is not: restart the collector after c
 
 ## Delivery
 
+Disk-backed export queues are append-only and use CRC-32C records. A sender reads and checks the
+record body when it takes an item; a later checksum failure drops that item and increments the
+`items_dropped_total{reason="corrupt"}` counter. A segment is removed only after all of its
+records are acknowledged, so acknowledging one record does not rewrite the segment. The queue is
+at-least-once across restarts: acknowledgements are held in memory, and unacknowledged records of
+a partly acknowledged segment are replayed after a restart. Consequently an acknowledged record
+may be sent again after a restart. Linux uses a kernel advisory lock that is released if the
+collector crashes; non-Linux lock files are a development-only fallback.
+
 | Answer | What happens to the batch |
 | --- | --- |
 | 2xx, or the Kafka acknowledgement | Delivered. |

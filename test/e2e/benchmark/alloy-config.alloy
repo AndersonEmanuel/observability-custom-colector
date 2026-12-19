@@ -2,21 +2,21 @@ discovery.kubernetes "apps" {
   role = "pod"
   namespaces { names = ["apps"] }
 }
-discovery.relabel "benchmark_pods" {
+discovery.relabel "apps_pods" {
   targets = discovery.kubernetes.apps.targets
-  rule {
-    source_labels = ["__meta_kubernetes_pod_label_app"]
-    regex = "benchmark-generator"
-    action = "keep"
-  }
+  rule { source_labels = ["__meta_kubernetes_pod_name"] target_label = "pod" action = "replace" }
+}
+loki.relabel "minimal" {
+  forward_to = [loki.process.benchmark.receiver]
+  rule { action = "labelkeep" regex = "pod" }
 }
 loki.process "benchmark" {
   stage.static_labels { values = { delivery_tool = "alloy" } }
   forward_to = [loki.write.benchmark.receiver]
 }
 loki.source.kubernetes "benchmark" {
-  targets = discovery.relabel.benchmark_pods.output
-  forward_to = [loki.process.benchmark.receiver]
+  targets = discovery.relabel.apps_pods.output
+  forward_to = [loki.relabel.minimal.receiver]
 }
 loki.write "benchmark" {
   endpoint {

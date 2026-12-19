@@ -55,6 +55,7 @@ type endpoint struct {
 	configuration config.Destination
 	queue         queue
 	notify        chan struct{}
+	diskMu        sync.Mutex
 }
 
 // Exporter owns one independent worker queue per configured signal.
@@ -154,7 +155,7 @@ func New(settings config.Export, log *slog.Logger) (*Exporter, error) {
 				}
 				state.queue.corrupt = state.queue.disk.corrupt
 				for _, record := range state.queue.disk.records {
-					state.queue.items = append(state.queue.items, record.item)
+					state.queue.items = append(state.queue.items, item{id: record.id, count: record.count})
 				}
 				state.queue.bytes = state.queue.disk.bytes
 			}
@@ -300,22 +301,51 @@ func (exporter *Exporter) offer(signal int, encode func() []byte, count int) {
 		return
 	}
 	exporter.mu.Lock()
-	defer exporter.mu.Unlock()
-	if exporter.closing {
+	closing := exporter.closing
+	exporter.mu.Unlock()
+	if closing {
+		exporter.mu.Lock()
 		for index, destination := range exporter.endpoints[signal] {
 			destination.queue.dropped += count
 			exporter.addDropped(signal, index, count, "closed")
 		}
+		exporter.mu.Unlock()
 		exporter.log.Warn("collector export dropped", "signal", signalName(signal), "reason", "closed")
 		return
 	}
-	for index, destination := range exporter.endpoints[signal] {
+	exporter.mu.Lock()
+	destinations := append([]*endpoint(nil), exporter.endpoints[signal]...)
+	exporter.mu.Unlock()
+	compression := make(map[string][]byte)
+	compressionLimits := make(map[string]int)
+	for _, destination := range destinations {
+		setting := destination.configuration.Compression
+		if setting != "gzip" {
+			continue
+		}
+		limit := destination.configuration.QueueMaxSize
+		if limit == 0 {
+			limit = maxQueueBytes
+		}
+		if limit > compressionLimits[setting] {
+			compressionLimits[setting] = limit
+		}
+	}
+	for setting, limit := range compressionLimits {
+		compressed, compressionError := gzipBody(body, limit)
+		if compressionError == nil {
+			compression[setting] = compressed
+		}
+	}
+	for index, destination := range destinations {
 		queuedBody := body
 		if destination.configuration.Compression == "gzip" {
-			compressed, compressionError := gzipBody(body, destination.configuration.QueueMaxSize)
-			if compressionError != nil {
+			compressed, compressedOK := compression[destination.configuration.Compression]
+			if !compressedOK {
+				exporter.mu.Lock()
 				destination.queue.dropped += count
 				exporter.addDropped(signal, index, count, "queue_full")
+				exporter.mu.Unlock()
 				continue
 			}
 			queuedBody = compressed
@@ -325,30 +355,39 @@ func (exporter *Exporter) offer(signal int, encode func() []byte, count int) {
 			queueMaxSize = maxQueueBytes
 		}
 		if destination.queue.disk != nil {
+			destination.diskMu.Lock()
 			queued, appendError := destination.queue.disk.append(queuedBody, count)
+			destination.diskMu.Unlock()
 			if appendError != nil {
+				exporter.mu.Lock()
 				destination.queue.dropped += count
 				destination.queue.reason = "queue full"
 				exporter.addDropped(signal, index, count, "queue_full")
+				exporter.mu.Unlock()
 				continue
 			}
+			exporter.mu.Lock()
 			destination.queue.items = append(destination.queue.items, queued)
 			destination.queue.bytes = destination.queue.disk.bytes
 			exporter.setQueueMetric(signal, index, len(destination.queue.items))
 			exporter.notifySenders(destination)
+			exporter.mu.Unlock()
 			continue
 		}
+		exporter.mu.Lock()
 		if destination.queue.bytes+len(queuedBody) > queueMaxSize {
 			destination.queue.dropped += count
 			destination.queue.reason = "queue full"
 			exporter.addDropped(signal, index, count, "queue_full")
 			exporter.setQueueMetric(signal, index, len(destination.queue.items))
+			exporter.mu.Unlock()
 			continue
 		}
 		destination.queue.items = append(destination.queue.items, item{body: queuedBody, count: count})
 		destination.queue.bytes += len(queuedBody)
 		exporter.setQueueMetric(signal, index, len(destination.queue.items))
 		exporter.notifySenders(destination)
+		exporter.mu.Unlock()
 	}
 }
 
@@ -412,17 +451,41 @@ func (exporter *Exporter) deliverOne(requestContext context.Context, signal, end
 	destination.queue.items = destination.queue.items[1:]
 	destination.queue.bytes -= len(current.body)
 	exporter.setQueueMetric(signal, endpointIndex, len(destination.queue.items))
-	if destination.queue.disk != nil {
-		destination.queue.disk.reserve(current.id)
-	}
 	exporter.mu.Unlock()
+	var diskRecord diskRecord
+	if destination.queue.disk != nil {
+		destination.diskMu.Lock()
+		var reserved bool
+		diskRecord, reserved = destination.queue.disk.reserve(current.id)
+		if !reserved {
+			destination.diskMu.Unlock()
+			return false
+		}
+		current.body, _ = destination.queue.disk.readRecord(diskRecord)
+		if current.body == nil {
+			destination.queue.disk.dropCorrupt(current.id)
+			exporter.mu.Lock()
+			destination.queue.bytes = destination.queue.disk.bytes
+			destination.queue.corrupt++
+			destination.queue.dropped += current.count
+			exporter.addDropped(signal, endpointIndex, current.count, "corrupt")
+			exporter.mu.Unlock()
+			destination.diskMu.Unlock()
+			return true
+		}
+		destination.diskMu.Unlock()
+	}
 	ok, reason := exporter.client.sendDestination(requestContext, destination.configuration, current.body)
-	exporter.mu.Lock()
 	if destination.queue.disk != nil && reason != "canceled" {
+		destination.diskMu.Lock()
 		if err := destination.queue.disk.acknowledge(current.id); err != nil {
 			reason = "queue_ack_failed"
 			ok = false
 		}
+		destination.diskMu.Unlock()
+	}
+	exporter.mu.Lock()
+	if destination.queue.disk != nil {
 		destination.queue.bytes = destination.queue.disk.bytes
 	}
 	if ok {
@@ -432,6 +495,11 @@ func (exporter *Exporter) deliverOne(requestContext context.Context, signal, end
 			exporter.selfMetrics.Add("export_requests_total", 1, append(exporter.labels(signal, endpointIndex), selfmetrics.Label{Name: "result", Value: "success"})...)
 			exporter.selfMetrics.SetTimestamp("last_success_timestamp_seconds", time.Now(), exporter.labels(signal, endpointIndex)...)
 		}
+	} else if reason == "canceled" && destination.queue.disk != nil {
+		// The disk record was reserved but deliberately not acknowledged. It remains
+		// durable and will be replayed after a restart, so it was not dropped.
+		exporter.mu.Unlock()
+		return true
 	} else {
 		destination.queue.dropped += current.count
 		destination.queue.reason = reason
@@ -456,14 +524,18 @@ func (exporter *Exporter) addDropped(signal, endpointIndex, count int, reason st
 
 func (exporter *Exporter) dropAll(signal, endpointIndex int, destination *endpoint, reason string) {
 	exporter.mu.Lock()
-	for _, current := range destination.queue.items {
-		destination.queue.dropped += current.count
-	}
 	if destination.queue.disk == nil {
+		for _, current := range destination.queue.items {
+			destination.queue.dropped += current.count
+		}
 		destination.queue.items = nil
 		destination.queue.bytes = 0
+		exporter.setQueueMetric(signal, endpointIndex, 0)
+	} else {
+		// Disk records are durable until acknowledged. They are intentionally left
+		// on disk and are not counted as dropped during cancellation or shutdown.
+		exporter.setQueueMetric(signal, endpointIndex, len(destination.queue.items))
 	}
-	exporter.setQueueMetric(signal, endpointIndex, 0)
 	destination.queue.reason = reason
 	exporter.mu.Unlock()
 }

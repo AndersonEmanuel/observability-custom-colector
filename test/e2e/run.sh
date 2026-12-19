@@ -133,7 +133,7 @@ step 'measure collector restart gap'
 old_pod=$(kubectl -n log-sentinel-collector get pod -l app.kubernetes.io/component=collector -o jsonpath='{.items[0].metadata.name}')
 kubectl -n log-sentinel-collector delete pod "$old_pod" --wait=false
 deadline=$((SECONDS + 300))
-until kubectl -n log-sentinel-collector get pod -l app.kubernetes.io/component=collector -o jsonpath='{.items[0].status.containerStatuses[0].ready}' | grep -qx true; do
+until new_pod=$(kubectl -n log-sentinel-collector get pod -l app.kubernetes.io/component=collector -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.status.containerStatuses[0].ready}{"\n"}{end}' | awk -v old="$old_pod" '$1 != old && $2 == "true" { print $1; exit }') && [ -n "$new_pod" ]; do
     [ "$SECONDS" -lt "$deadline" ] || { echo 'collector did not become ready' >&2; exit 1; }
     sleep 2
 done

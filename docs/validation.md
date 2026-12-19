@@ -47,14 +47,21 @@ running. The harness loads the locally available `grafana/alloy:v1.23.0`, deploy
 collector, and gives both readers the same `apps` namespace and the same sequence-numbered log
 generator. Alloy uses `discovery.kubernetes`, `loki.source.kubernetes`, `loki.write`,
 `otelcol.receiver.otlp`, and `otelcol.exporter.otlphttp` with Alloy defaults except for local
-addresses. The `delivery_tool` label and the collector cluster label keep the result sets separate.
+addresses. The `delivery_tool` label and the selectors documented below keep the result sets separate.
 
 For each configured rate (default 200, 1,000 and 5,000 lines/s), the script samples CPU and memory
-every 10 seconds, calculates delivered lines/s and missing sequence numbers, runs a 90-second Loki
-outage, and writes `test/e2e/benchmark/results/benchmark.csv` and `benchmark.md`. It also attempts to
-read `apiserver_request_total`; `NA` means that the kind API server metrics endpoint was not
-available. Metrics-server is used for pod resource samples; it is not an Alloy built-in and is
-therefore an external measurement dependency, not an Alloy feature comparison.
+every 10 seconds, calculates delivered lines/s with a Loki metric query, finds the lowest and
+highest sequence per generator pod with separate one-line log queries, runs one 90-second Loki
+outage shared by both tools, and writes `test/e2e/benchmark/results/benchmark.csv` and
+`benchmark.md`. Loki limits a log query to 5,000 entries, so delivery is never counted by listing
+query results. The collector selector is
+`{service_name="benchmark-generator",delivery_tool="",pod="..."}`; Alloy is
+`{delivery_tool="alloy",pod="..."}`. Alloy keeps only `delivery_tool` and `pod` labels, while
+the collector also performs metrics and traces work that Alloy does not perform in this setup.
+The benchmark does not report `apiserver_request_total`: that metric has no client label, so it
+cannot attribute requests to either tool. Metrics-server is used for pod resource samples; it is
+not an Alloy built-in and is therefore an external measurement dependency, not an Alloy feature
+comparison.
 
 The numbers below are intentionally a placeholder. Fill them from the generated CSV after running
 on the target kind host. They are not a production capacity claim: kind, local storage, image
@@ -62,11 +69,11 @@ cache state, Kubernetes version, CPU contention, Loki retention and the selected
 all affect the result. The outage comparison measures this topology's queues and recovery, not
 durability after node loss or a Loki data-store failure.
 
-| Tool | Rate (lines/s) | CPU (mCPU) | Memory (MiB) | Delivered/s | Lost sequences | 90 s outage loss | API requests | Notes |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
-| Log Sentinel collector | 200 | TBD | TBD | TBD | TBD | TBD | TBD | Fill from benchmark.csv |
-| Grafana Alloy | 200 | TBD | TBD | TBD | TBD | TBD | TBD | Fill from benchmark.csv |
-| Log Sentinel collector | 1,000 | TBD | TBD | TBD | TBD | TBD | TBD | Fill from benchmark.csv |
-| Grafana Alloy | 1,000 | TBD | TBD | TBD | TBD | TBD | TBD | Fill from benchmark.csv |
-| Log Sentinel collector | 5,000 | TBD | TBD | TBD | TBD | TBD | TBD | Fill from benchmark.csv |
-| Grafana Alloy | 5,000 | TBD | TBD | TBD | TBD | TBD | TBD | Fill from benchmark.csv |
+| Tool | Rate (lines/s) | CPU (mCPU) | Memory (MiB) | Delivered/s | Lost sequences | 90 s outage loss | Notes |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| Log Sentinel collector | 200 | TBD | TBD | TBD | TBD | TBD | Fill from benchmark.csv |
+| Grafana Alloy | 200 | TBD | TBD | TBD | TBD | TBD | Fill from benchmark.csv |
+| Log Sentinel collector | 1,000 | TBD | TBD | TBD | TBD | TBD | Fill from benchmark.csv |
+| Grafana Alloy | 1,000 | TBD | TBD | TBD | TBD | TBD | Fill from benchmark.csv |
+| Log Sentinel collector | 5,000 | TBD | TBD | TBD | TBD | TBD | Fill from benchmark.csv |
+| Grafana Alloy | 5,000 | TBD | TBD | TBD | TBD | TBD | Fill from benchmark.csv |

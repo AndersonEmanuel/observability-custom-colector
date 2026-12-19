@@ -67,7 +67,11 @@ enabled; the export queues and central buffer can retain data during an outage.
 
 The collector's central buffer is bounded at 16 MiB compressed. Every export destination has its
 own `QUEUE_MAX_SIZE` queue (default 4 MiB, maximum 1 GiB) and `SENDERS` consumers (default 4,
-maximum 16). A disk queue configured with `QUEUE_DIRECTORY` uses the same bound on disk; the
+maximum 16). A disk queue configured with `QUEUE_DIRECTORY` uses the same bound on disk; its
+in-memory index is capped at 65,536 records (under about 6 MiB including the exporter’s compact
+item mirror),
+independently of `QUEUE_MAX_SIZE`. When that index is full, the disk queue reports queue-full
+while preserving the existing on-disk records. The
 worst configured case is
 3 signals x 4 destinations x 1 GiB = 12 GiB on disk, in addition to the central buffer, encoded batch
 and active request bodies. At defaults the worst case is 48 MiB, and one destination per signal

@@ -19,56 +19,26 @@ const (
 	queueRecordHeader  = 8
 	maxQueuePathBytes  = 4096
 	maxDiskRecordBytes = 4 << 20
+	maxQueueRecords    = 65536
 )
 
-type queueLock struct{ path string }
-
-func acquireQueueLock(directory string) (*queueLock, error) {
-	if len(directory) == 0 || len(directory) > maxQueuePathBytes || strings.IndexByte(directory, 0) >= 0 {
-		return nil, errors.New("COLLECTOR_EXPORT_QUEUE_DIRECTORY is invalid")
-	}
-	info, err := os.Lstat(directory)
-	if os.IsNotExist(err) {
-		if err = os.MkdirAll(directory, 0o700); err != nil {
-			return nil, errors.New("COLLECTOR_EXPORT_QUEUE_DIRECTORY cannot be created")
-		}
-		info, err = os.Lstat(directory)
-	}
-	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
-		return nil, errors.New("COLLECTOR_EXPORT_QUEUE_DIRECTORY must be a real directory")
-	}
-	if err = os.Chmod(directory, 0o700); err != nil {
-		return nil, errors.New("COLLECTOR_EXPORT_QUEUE_DIRECTORY permissions cannot be set")
-	}
-	path := filepath.Join(directory, ".lock")
-	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-	if err != nil {
-		return nil, errors.New("COLLECTOR_EXPORT_QUEUE_DIRECTORY is already in use")
-	}
-	if err = file.Close(); err != nil {
-		_ = os.Remove(path)
-		return nil, errors.New("COLLECTOR_EXPORT_QUEUE_DIRECTORY lock cannot be closed")
-	}
-	return &queueLock{path: path}, nil
-}
-
-func (lock *queueLock) release() {
-	if lock != nil {
-		_ = os.Remove(lock.path)
-	}
-}
+var queueChecksumTable = crc32.MakeTable(crc32.Castagnoli)
 
 type diskRecord struct {
-	item
-	id      uint64
-	segment string
+	id       uint64
+	segment  string
+	offset   int64
+	length   int
+	count    int
+	reserved bool
+	acked    bool
 }
 
 type diskQueue struct {
 	directory string
+	setting   string
 	maxBytes  int
 	records   []diskRecord
-	reserved  map[uint64]bool
 	nextID    uint64
 	sequence  int
 	bytes     int
@@ -76,23 +46,32 @@ type diskQueue struct {
 	lastSync  time.Time
 }
 
+func (queue *diskQueue) error(message string) error {
+	return errors.New(queue.setting + " " + message)
+}
+
+func queueSettingName(signal string, index int) string {
+	return fmt.Sprintf("COLLECTOR_%s_EXPORT_%d_QUEUE_DIRECTORY", strings.ToUpper(signal), index)
+}
+
 func openDiskQueue(root, signal string, index, maxBytes int) (*diskQueue, error) {
 	directory := filepath.Join(root, signal+"-"+strconv.Itoa(index))
+	setting := queueSettingName(signal, index)
 	if info, err := os.Lstat(directory); err == nil {
 		if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
-			return nil, errors.New("COLLECTOR_EXPORT_QUEUE_DIRECTORY contains a symlink")
+			return nil, errors.New(setting + " contains a symlink")
 		}
 	} else if os.IsNotExist(err) {
 		if err := os.Mkdir(directory, 0o700); err != nil {
-			return nil, errors.New("COLLECTOR_EXPORT_QUEUE_DIRECTORY signal directory cannot be created")
+			return nil, errors.New(setting + " signal directory cannot be created")
 		}
 	} else {
-		return nil, errors.New("COLLECTOR_EXPORT_QUEUE_DIRECTORY signal directory cannot be read")
+		return nil, errors.New(setting + " signal directory cannot be read")
 	}
-	queue := &diskQueue{directory: directory, maxBytes: maxBytes, reserved: map[uint64]bool{}}
+	queue := &diskQueue{directory: directory, setting: setting, maxBytes: maxBytes}
 	entries, err := os.ReadDir(directory)
 	if err != nil {
-		return nil, errors.New("COLLECTOR_EXPORT_QUEUE_DIRECTORY signal directory cannot be read")
+		return nil, errors.New(setting + " signal directory cannot be read")
 	}
 	paths := make([]string, 0, len(entries))
 	for _, entry := range entries {
@@ -104,16 +83,15 @@ func openDiskQueue(root, signal string, index, maxBytes int) (*diskQueue, error)
 		}
 		info, infoError := os.Lstat(filepath.Join(directory, entry.Name()))
 		if infoError != nil || !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 {
-			return nil, errors.New("COLLECTOR_EXPORT_QUEUE_DIRECTORY contains an invalid segment")
+			return nil, errors.New(setting + " contains an invalid segment")
 		}
 		paths = append(paths, filepath.Join(directory, entry.Name()))
 	}
 	sort.Strings(paths)
 	for _, path := range paths {
-		sequenceText := strings.TrimPrefix(filepath.Base(path), "segment-")
-		sequence, parseError := strconv.Atoi(sequenceText)
+		sequence, parseError := strconv.Atoi(strings.TrimPrefix(filepath.Base(path), "segment-"))
 		if parseError != nil || sequence < 0 {
-			return nil, errors.New("COLLECTOR_EXPORT_QUEUE_DIRECTORY contains an invalid segment name")
+			return nil, errors.New(setting + " contains an invalid segment name")
 		}
 		if sequence >= queue.sequence {
 			queue.sequence = sequence + 1
@@ -123,21 +101,22 @@ func openDiskQueue(root, signal string, index, maxBytes int) (*diskQueue, error)
 		}
 	}
 	if queue.bytes > maxBytes {
-		return nil, errors.New("COLLECTOR_EXPORT_QUEUE_DIRECTORY exceeds COLLECTOR_EXPORT_QUEUE_MAX_SIZE")
+		return nil, errors.New(setting + " exceeds COLLECTOR_EXPORT_QUEUE_MAX_SIZE")
 	}
 	return queue, nil
 }
 
 func (queue *diskQueue) readSegment(path string) error {
+	// Read and write: a damaged tail is truncated so that later appends are not hidden behind it.
 	file, err := os.OpenFile(path, os.O_RDWR, 0)
 	if err != nil {
-		return errors.New("COLLECTOR_EXPORT_QUEUE_DIRECTORY segment cannot be read")
+		return queue.error("segment cannot be read")
 	}
 	defer func() { _ = file.Close() }()
 	for {
-		validOffset, offsetError := file.Seek(0, io.SeekCurrent)
+		offset, offsetError := file.Seek(0, io.SeekCurrent)
 		if offsetError != nil {
-			return errors.New("COLLECTOR_EXPORT_QUEUE_DIRECTORY segment cannot be read")
+			return queue.error("segment cannot be read")
 		}
 		var header [4]byte
 		_, readError := io.ReadFull(file, header[:])
@@ -146,59 +125,69 @@ func (queue *diskQueue) readSegment(path string) error {
 		}
 		if readError != nil {
 			queue.corrupt++
-			_ = file.Truncate(validOffset)
+			_ = truncateQueueSegment(file, offset)
 			return nil
 		}
 		length := int(binary.BigEndian.Uint32(header[:]))
 		if length < 4 || length > queue.maxBytes || length > maxDiskRecordBytes+4 {
 			queue.corrupt++
-			_ = file.Truncate(validOffset)
+			_ = truncateQueueSegment(file, offset)
 			return nil
 		}
-		payload := make([]byte, length+4)
-		if _, readError = io.ReadFull(file, payload); readError != nil {
+		if len(queue.records) >= maxQueueRecords {
+			return errors.New("COLLECTOR_EXPORT_QUEUE_MAX_SIZE index capacity is exceeded")
+		}
+		var countBytes [4]byte
+		if _, readError = io.ReadFull(file, countBytes[:]); readError != nil {
 			queue.corrupt++
-			_ = file.Truncate(validOffset)
+			_ = truncateQueueSegment(file, offset)
 			return nil
 		}
-		body := payload[:length]
-		if crc32.Checksum(body, crc32.MakeTable(crc32.Castagnoli)) != binary.BigEndian.Uint32(payload[length:]) {
+		bodyLength := length - 4
+		fileInfo, statError := file.Stat()
+		if statError != nil || offset+4+int64(length)+4 > fileInfo.Size() {
 			queue.corrupt++
-			_ = file.Truncate(validOffset)
+			_ = truncateQueueSegment(file, offset)
 			return nil
 		}
-		count := int(binary.BigEndian.Uint32(body[:4]))
-		if count < 0 || count > 1<<30 {
+		if _, readError = file.Seek(int64(bodyLength+4), io.SeekCurrent); readError != nil {
+			return queue.error("segment cannot be read")
+		}
+		count := int(binary.BigEndian.Uint32(countBytes[:]))
+		if count > 1<<30 {
 			queue.corrupt++
-			_ = file.Truncate(validOffset)
+			_ = truncateQueueSegment(file, offset)
 			return nil
 		}
-		data := append([]byte(nil), body[4:]...)
 		queue.nextID++
-		queue.records = append(queue.records, diskRecord{item: item{body: data, count: count, id: queue.nextID}, id: queue.nextID, segment: path})
-		queue.bytes += len(payload) + 4
+		queue.records = append(queue.records, diskRecord{id: queue.nextID, segment: path, offset: offset, length: bodyLength, count: count})
+		queue.bytes += length + 4
 	}
+}
+
+func truncateQueueSegment(file *os.File, offset int64) error {
+	if err := file.Truncate(offset); err != nil {
+		return err
+	}
+	_, err := file.Seek(offset, io.SeekStart)
+	return err
 }
 
 func (queue *diskQueue) append(body []byte, count int) (item, error) {
 	if len(body) > maxDiskRecordBytes || len(body)+queueRecordHeader+4 > queue.maxBytes {
 		return item{}, errors.New("queue record is too large")
 	}
-	record := make([]byte, 4+4+len(body))
-	binary.BigEndian.PutUint32(record[:4], uint32(len(body)+4))
-	binary.BigEndian.PutUint32(record[4:8], uint32(count))
-	copy(record[8:], body)
-	checksum := crc32.Checksum(record[4:], crc32.MakeTable(crc32.Castagnoli))
-	encoded := make([]byte, len(record)+4)
-	copy(encoded, record)
-	binary.BigEndian.PutUint32(encoded[len(record):], checksum)
+	if len(queue.records) >= maxQueueRecords {
+		return item{}, errors.New("queue is full")
+	}
+	encoded := encodeQueueRecord(body, count)
 	if queue.bytes+len(encoded) > queue.maxBytes {
 		return item{}, errors.New("queue is full")
 	}
 	newSegment := len(queue.records) == 0 || queue.bytesInSegment(queue.records[len(queue.records)-1].segment)+len(encoded) > queueSegmentBytes
 	if newSegment && len(queue.records) > 0 {
 		if err := queue.syncSegments(); err != nil {
-			return item{}, errors.New("COLLECTOR_EXPORT_QUEUE_DIRECTORY segment cannot be synced")
+			return item{}, queue.error("segment cannot be synced")
 		}
 	}
 	if newSegment {
@@ -207,22 +196,50 @@ func (queue *diskQueue) append(body []byte, count int) (item, error) {
 	path := filepath.Join(queue.directory, fmt.Sprintf("segment-%06d", queue.sequence-1))
 	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600)
 	if err != nil {
-		return item{}, errors.New("COLLECTOR_EXPORT_QUEUE_DIRECTORY segment cannot be written")
+		return item{}, queue.error("segment cannot be written")
 	}
+	offset, seekError := file.Seek(0, io.SeekEnd)
 	_, writeError := file.Write(encoded)
-	if writeError == nil && (newSegment || queue.lastSync.IsZero() || time.Since(queue.lastSync) >= time.Second) {
+	if seekError == nil && writeError == nil && (newSegment || queue.lastSync.IsZero() || time.Since(queue.lastSync) >= time.Second) {
 		writeError = file.Sync()
 		queue.lastSync = time.Now()
 	}
 	closeError := file.Close()
-	if writeError != nil || closeError != nil {
-		return item{}, errors.New("COLLECTOR_EXPORT_QUEUE_DIRECTORY segment cannot be written")
+	if seekError != nil || writeError != nil || closeError != nil {
+		return item{}, queue.error("segment cannot be written")
 	}
 	queue.nextID++
-	queued := item{body: append([]byte(nil), body...), count: count, id: queue.nextID}
-	queue.records = append(queue.records, diskRecord{item: queued, id: queue.nextID, segment: path})
+	length := len(body) + 4
+	queue.records = append(queue.records, diskRecord{id: queue.nextID, segment: path, offset: offset, length: length - 4, count: count})
 	queue.bytes += len(encoded)
-	return queued, nil
+	return item{id: queue.nextID, count: count}, nil
+}
+
+func (queue *diskQueue) readRecord(record diskRecord) ([]byte, error) {
+	file, err := os.Open(record.segment)
+	if err != nil {
+		return nil, queue.error("segment cannot be read")
+	}
+	defer func() { _ = file.Close() }()
+	if _, err = file.Seek(record.offset, io.SeekStart); err != nil {
+		return nil, queue.error("segment cannot be read")
+	}
+	var header [4]byte
+	if _, err = io.ReadFull(file, header[:]); err != nil {
+		return nil, queue.error("segment cannot be read")
+	}
+	length := int(binary.BigEndian.Uint32(header[:]))
+	if length != record.length+4 || length < 4 || length > maxDiskRecordBytes+4 {
+		return nil, queue.error("segment cannot be read")
+	}
+	payload := make([]byte, length+4)
+	if _, err = io.ReadFull(file, payload); err != nil {
+		return nil, queue.error("segment cannot be read")
+	}
+	if crc32.Checksum(payload[:length], queueChecksumTable) != binary.BigEndian.Uint32(payload[length:]) {
+		return nil, queue.error("record checksum is invalid")
+	}
+	return append([]byte(nil), payload[4:length]...), nil
 }
 
 func (queue *diskQueue) syncSegments() error {
@@ -253,68 +270,73 @@ func (queue *diskQueue) syncSegments() error {
 func (queue *diskQueue) bytesInSegment(path string) int {
 	total := 0
 	for _, record := range queue.records {
-		if record.segment == path {
-			total += len(record.body) + queueRecordHeader + 4
+		if record.segment == path && !record.acked {
+			total += record.length + queueRecordHeader + 4
 		}
 	}
 	return total
 }
 
-func (queue *diskQueue) reserve(id uint64) { queue.reserved[id] = true }
+func (queue *diskQueue) reserve(id uint64) (diskRecord, bool) {
+	for index := range queue.records {
+		if queue.records[index].id == id && !queue.records[index].acked && !queue.records[index].reserved {
+			queue.records[index].reserved = true
+			return queue.records[index], true
+		}
+	}
+	return diskRecord{}, false
+}
 
 func (queue *diskQueue) acknowledge(id uint64) error {
-	delete(queue.reserved, id)
-	index := -1
-	for recordIndex, record := range queue.records {
-		if record.id == id {
-			index = recordIndex
-			break
+	for index := range queue.records {
+		if queue.records[index].id != id {
+			continue
 		}
-	}
-	if index < 0 {
+		queue.records[index].reserved = false
+		queue.records[index].acked = true
+		segment := queue.records[index].segment
+		allAcknowledged := true
+		for _, record := range queue.records {
+			if record.segment == segment && !record.acked {
+				allAcknowledged = false
+				break
+			}
+		}
+		if allAcknowledged {
+			if err := os.Remove(segment); err != nil && !os.IsNotExist(err) {
+				return queue.error("segment cannot be removed")
+			}
+		}
+		queue.removeAcknowledged()
 		return nil
 	}
-	segment := queue.records[index].segment
-	queue.records = append(queue.records[:index], queue.records[index+1:]...)
-	if queue.bytesInSegment(segment) == 0 {
-		if err := os.Remove(segment); err != nil && !os.IsNotExist(err) {
-			return errors.New("COLLECTOR_EXPORT_QUEUE_DIRECTORY segment cannot be removed")
-		}
-	} else if err := queue.rewriteSegment(segment); err != nil {
-		return err
-	}
-	queue.recalculateBytes()
 	return nil
 }
 
-func (queue *diskQueue) rewriteSegment(path string) error {
-	temporary := path + ".tmp"
-	file, err := os.OpenFile(temporary, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
-	if err != nil {
-		return errors.New("COLLECTOR_EXPORT_QUEUE_DIRECTORY segment cannot be rewritten")
+func (queue *diskQueue) dropCorrupt(id uint64) {
+	queue.corrupt++
+	for index := range queue.records {
+		if queue.records[index].id == id {
+			queue.records[index].acked = true
+			queue.records[index].reserved = false
+			break
+		}
 	}
+	queue.removeAcknowledged()
+}
+
+func (queue *diskQueue) removeAcknowledged() {
+	remaining := queue.records[:0]
 	for _, record := range queue.records {
-		if record.segment != path {
-			continue
-		}
-		encoded := encodeQueueRecord(record.body, record.count)
-		if _, err = file.Write(encoded); err != nil {
-			_ = file.Close()
-			_ = os.Remove(temporary)
-			return errors.New("COLLECTOR_EXPORT_QUEUE_DIRECTORY segment cannot be rewritten")
+		if !record.acked {
+			remaining = append(remaining, record)
 		}
 	}
-	if err = file.Sync(); err == nil {
-		err = file.Close()
-	} else {
-		_ = file.Close()
+	queue.records = remaining
+	queue.bytes = 0
+	for _, record := range queue.records {
+		queue.bytes += record.length + queueRecordHeader + 4
 	}
-	if err != nil || os.Rename(temporary, path) != nil {
-		_ = os.Remove(temporary)
-		return errors.New("COLLECTOR_EXPORT_QUEUE_DIRECTORY segment cannot be rewritten")
-	}
-	_ = os.Chmod(path, 0o600)
-	return nil
 }
 
 func encodeQueueRecord(body []byte, count int) []byte {
@@ -322,15 +344,8 @@ func encodeQueueRecord(body []byte, count int) []byte {
 	binary.BigEndian.PutUint32(record[:4], uint32(len(body)+4))
 	binary.BigEndian.PutUint32(record[4:8], uint32(count))
 	copy(record[8:], body)
-	checksum := crc32.Checksum(record[4:], crc32.MakeTable(crc32.Castagnoli))
+	checksum := crc32.Checksum(record[4:], queueChecksumTable)
 	result := append(record, make([]byte, 4)...)
 	binary.BigEndian.PutUint32(result[len(record):], checksum)
 	return result
-}
-
-func (queue *diskQueue) recalculateBytes() {
-	queue.bytes = 0
-	for _, record := range queue.records {
-		queue.bytes += len(record.body) + queueRecordHeader + 4
-	}
 }

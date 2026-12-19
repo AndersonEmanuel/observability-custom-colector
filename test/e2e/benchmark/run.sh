@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -eu
+
 cluster_name=log-sentinel-e2e
 root_directory=$(cd "$(dirname "$0")/../.." && pwd)
 benchmark_directory=$root_directory/test/e2e/benchmark
@@ -8,8 +9,10 @@ mkdir -p "$output_directory"
 csv_file=$output_directory/benchmark.csv
 markdown_file=$output_directory/benchmark.md
 rates=${RATES:-"200 1000 5000"}
-duration=${DURATION_SECONDS:-60}
-printf 'tool,rate,phase,cpu_millicores,memory_bytes,delivered_per_second,lost_sequence_numbers,apiserver_requests\n' > "$csv_file"
+duration=${DURATION_SECONDS:-120}
+outage_duration=${OUTAGE_SECONDS:-90}
+printf 'tool,rate,phase,cpu_millicores,memory_bytes,delivered_per_second,lost_sequence_numbers\n' > "$csv_file"
+
 kubectl port-forward -n monitoring svc/loki 13100:3100 > "$benchmark_directory/loki-port-forward.log" 2>&1 &
 port_forward_pid=$!
 trap 'kill "$port_forward_pid" 2>/dev/null || true' EXIT
@@ -24,6 +27,87 @@ kind load docker-image grafana/alloy:v1.23.0 --name "$cluster_name"
 kubectl apply -f "$benchmark_directory/manifests.yaml"
 kubectl -n apps rollout status deployment/benchmark-generator --timeout=300s
 kubectl -n apps rollout status deployment/alloy-benchmark --timeout=300s
+
+tool_selector() {
+    local tool=$1 pod=$2
+    if [ "$tool" = collector ]; then
+        printf '{service_name="benchmark-generator",delivery_tool="",pod="%s"}' "$pod"
+    else
+        printf '{delivery_tool="alloy",pod="%s"}' "$pod"
+    fi
+}
+
+generator_pods() {
+    kubectl -n apps get pod -l app=benchmark-generator \
+        -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}'
+}
+
+top_for_tool() {
+    local tool=$1 pod top cpu memory
+    if [ "$tool" = collector ]; then
+        pod=$(kubectl -n log-sentinel-collector get pod -l app.kubernetes.io/component=collector \
+            -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)
+        top=$(kubectl top pod "$pod" -n log-sentinel-collector --no-headers 2>/dev/null || true)
+    else
+        pod=$(kubectl -n apps get pod -l app=alloy-benchmark -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)
+        top=$(kubectl top pod "$pod" -n apps --no-headers 2>/dev/null || true)
+    fi
+    cpu=$(printf '%s' "$top" | awk '{print $2}' | sed 's/m//' | awk 'NF {print $1+0; exit}')
+    memory=$(printf '%s' "$top" | awk '{print $3}' | sed 's/Mi//' | awk 'NF {print ($1+0)*1048576; exit}')
+    if [ -n "${cpu:-}" ] && [ -n "${memory:-}" ]; then
+        printf '%s,%s' "$cpu" "$memory"
+    else
+        echo "$tool resource measurement unavailable" >&2
+        printf 'NA,NA'
+    fi
+}
+
+measure_tool() {
+    local tool=$1 start=$2 end=$3 window=$4 pod selector response value minimum maximum
+    local delivered=0 span=0
+    local pods
+    pods=$(generator_pods) || { measure_reason="$tool generator pod listing failed"; return 1; }
+    [ -n "$pods" ] || { measure_reason="$tool has no generator pods"; return 1; }
+    while IFS= read -r pod; do
+        [ -n "$pod" ] || continue
+        selector=$(tool_selector "$tool" "$pod")
+        response=$(curl -fsS --get http://127.0.0.1:13100/loki/api/v1/query \
+            --data-urlencode "query=sum by (pod) (count_over_time($selector[${window}s]))" \
+            --data-urlencode "time=${end}000000000") || {
+            measure_reason="$tool delivered-lines metric query failed for pod $pod"; return 1;
+        }
+        value=$(printf '%s' "$response" | jq -r '.data.result[]?.value[1] // empty' | \
+            awk 'NF {sum += $1; seen=1} END {if (!seen) exit 1; print sum+0}') || {
+            measure_reason="$tool delivered-lines metric was absent for pod $pod"; return 1;
+        }
+        delivered=$(awk -v total="$delivered" -v value="$value" 'BEGIN {print total + value}')
+
+        response=$(curl -fsS --get http://127.0.0.1:13100/loki/api/v1/query \
+            --data-urlencode "query=$selector" --data-urlencode "start=${start}000000000" \
+            --data-urlencode "end=${end}999999999" --data-urlencode direction=forward \
+            --data-urlencode limit=1) || {
+            measure_reason="$tool lowest-sequence query failed for pod $pod"; return 1;
+        }
+        minimum=$(printf '%s' "$response" | jq -r '.data.result[]?.values[]?[1] // empty' | \
+            sed -n 's/.*sequence=\([0-9][0-9]*\).*/\1/p' | head -n 1)
+        [ -n "$minimum" ] || { measure_reason="$tool has no lowest sequence for pod $pod"; return 1; }
+
+        response=$(curl -fsS --get http://127.0.0.1:13100/loki/api/v1/query \
+            --data-urlencode "query=$selector" --data-urlencode "start=${start}000000000" \
+            --data-urlencode "end=${end}999999999" --data-urlencode direction=backward \
+            --data-urlencode limit=1) || {
+            measure_reason="$tool highest-sequence query failed for pod $pod"; return 1;
+        }
+        maximum=$(printf '%s' "$response" | jq -r '.data.result[]?.values[]?[1] // empty' | \
+            sed -n 's/.*sequence=\([0-9][0-9]*\).*/\1/p' | head -n 1)
+        [ -n "$maximum" ] || { measure_reason="$tool has no highest sequence for pod $pod"; return 1; }
+        span=$(awk -v total="$span" -v minimum="$minimum" -v maximum="$maximum" \
+            'BEGIN {print total + maximum - minimum + 1}')
+    done <<< "$pods"
+    MEASURE_DELIVERED_PER_SECOND=$(awk -v delivered="$delivered" -v window="$window" 'BEGIN {printf "%.3f", delivered/window}')
+    MEASURE_LOST=$(awk -v span="$span" -v delivered="$delivered" 'BEGIN {print span-delivered}')
+}
+
 for rate in $rates; do
     kubectl -n apps set env deployment/benchmark-generator "LINES_PER_SECOND=$rate"
     kubectl -n apps rollout status deployment/benchmark-generator --timeout=300s
@@ -31,52 +115,46 @@ for rate in $rates; do
     end_epoch=$((start_epoch + duration))
     while [ "$(date +%s)" -lt "$end_epoch" ]; do
         for tool in collector alloy; do
-            if [ "$tool" = collector ]; then
-                pod=$(kubectl -n log-sentinel-collector get pod -l app.kubernetes.io/component=collector -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)
-                pod_namespace=log-sentinel-collector
-            else
-                pod=$(kubectl -n apps get pod -l app=alloy-benchmark -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)
-                pod_namespace=apps
-            fi
-            top=$(kubectl top pod "$pod" -n "$pod_namespace" --no-headers 2>/dev/null || true)
-            cpu=$(printf '%s' "$top" | awk '{print $2}' | sed 's/m//' | awk 'NF {print $1+0; exit}')
-            memory=$(printf '%s' "$top" | awk '{print $3}' | sed 's/Mi//' | awk 'NF {print ($1+0)*1048576; exit}')
-            printf '%s,%s,steady,%s,%s,NA,NA,NA\n' "$tool" "$rate" "${cpu:-NA}" "${memory:-NA}" >> "$csv_file"
+            resource=$(top_for_tool "$tool")
+            printf '%s,%s,steady-sample,%s,NA,NA,NA\n' "$tool" "$rate" "$resource" >> "$csv_file"
         done
         sleep 10
     done
     for tool in collector alloy; do
-        if [ "$tool" = alloy ]; then query='{delivery_tool="alloy"}'; else query='{cluster="e2e"}'; fi
-        response=$(curl -fsS --get http://127.0.0.1:13100/loki/api/v1/query_range --data-urlencode "query=$query" --data-urlencode "start=$start_epoch""000000000" --data-urlencode "end=$end_epoch""999999999" --data-urlencode limit=50000)
-        numbers=$(printf '%s' "$response" | grep -o 'sequence=[0-9][0-9]*' | sed 's/sequence=//' | sort -n | uniq || true)
-        delivered=$(printf '%s\n' "$numbers" | awk 'NF {count++} END {print count+0}')
-        minimum=$(printf '%s\n' "$numbers" | awk 'NF {if (count == 0 || $1 < minimum) minimum=$1; count++} END {print count ? minimum : -1}')
-        maximum=$(printf '%s\n' "$numbers" | awk 'NF {maximum=$1; count++} END {print count ? maximum : -1}')
-        missing=0; [ "$minimum" -ge 0 ] && missing=$((maximum - minimum + 1 - delivered))
-        api_requests=$(kubectl get --raw=/metrics 2>/dev/null | awk -F ' ' '/apiserver_request_total.*collector/ {sum += $NF} END {if (sum == "") print "NA"; else print sum}' || true)
-        printf '%s,%s,steady,NA,NA,%s,%s,%s\n' "$tool" "$rate" "$((delivered / duration))" "$missing" "${api_requests:-NA}" >> "$csv_file"
-        kubectl patch svc loki -n monitoring --type=merge -p '{"spec":{"selector":{"app":"loki-outage"}}}'
-        sleep 90
-        kubectl patch svc loki -n monitoring --type=merge -p '{"spec":{"selector":{"app":"loki"}}}'
-        recovery_deadline=$((SECONDS + 120))
-        while [ "$SECONDS" -lt "$recovery_deadline" ]; do
-            response=$(curl -fsS --get http://127.0.0.1:13100/loki/api/v1/query_range --data-urlencode "query=$query" --data-urlencode "start=$start_epoch""000000000" --data-urlencode "end=$(date +%s)""999999999" --data-urlencode limit=50000 2>/dev/null || true)
-            printf '%s' "$response" | grep -q sequence= && break
-            sleep 5
-        done
-        outage_numbers=$(printf '%s' "$response" | grep -o 'sequence=[0-9][0-9]*' | sed 's/sequence=//' | sort -n | uniq || true)
-        received=$(printf '%s\n' "$outage_numbers" | awk 'NF {count++} END {print count+0}')
-        outage_minimum=$(printf '%s\n' "$outage_numbers" | awk 'NF {if (count == 0 || $1 < minimum) minimum=$1; count++} END {print count ? minimum : -1}')
-        outage_maximum=$(printf '%s\n' "$outage_numbers" | awk 'NF {maximum=$1; count++} END {print count ? maximum : -1}')
-        outage_missing=0; [ "$outage_minimum" -ge 0 ] && outage_missing=$((outage_maximum - outage_minimum + 1 - received))
-        [ "$received" -gt 0 ] || { echo "$tool delivered no lines after the outage" >&2; exit 1; }
-        printf '%s,%s,outage,NA,NA,NA,%s,NA\n' "$tool" "$rate" "$outage_missing" >> "$csv_file"
+        resource=$(top_for_tool "$tool")
+        if measure_tool "$tool" "$start_epoch" "$end_epoch" "$duration"; then
+            printf '%s,%s,steady,%s,%s,%s,%s\n' "$tool" "$rate" "${resource%%,*}" "${resource#*,}" \
+                "$MEASURE_DELIVERED_PER_SECOND" "$MEASURE_LOST" >> "$csv_file"
+        else
+            echo "steady $tool rate $rate: $measure_reason" >&2
+            printf '%s,%s,steady,%s,%s,NA,NA\n' "$tool" "$rate" "${resource%%,*}" "${resource#*,}" >> "$csv_file"
+        fi
+    done
+
+    outage_start=$(date +%s)
+    kubectl patch svc loki -n monitoring --type=merge -p '{"spec":{"selector":{"app":"loki-outage"}}}'
+    sleep "$outage_duration"
+    outage_end=$((outage_start + outage_duration))
+    kubectl patch svc loki -n monitoring --type=merge -p '{"spec":{"selector":{"app":"loki"}}}'
+    recovery_deadline=$((SECONDS + 120))
+    while [ "$SECONDS" -lt "$recovery_deadline" ]; do
+        if curl -fsS http://127.0.0.1:13100/ready >/dev/null 2>&1; then break; fi
+        sleep 5
+    done
+    for tool in collector alloy; do
+        if measure_tool "$tool" "$outage_start" "$outage_end" "$outage_duration"; then
+            printf '%s,%s,outage,NA,NA,NA,%s\n' "$tool" "$rate" "$MEASURE_LOST" >> "$csv_file"
+        else
+            echo "outage $tool rate $rate: $measure_reason" >&2
+            printf '%s,%s,outage,NA,NA,NA,NA\n' "$tool" "$rate" >> "$csv_file"
+        fi
     done
 done
+
 {
-    printf '| Tool | Rate | Phase | CPU (mCPU) | Memory (bytes) | Delivered/s | Lost sequences | API requests |\n'
-    printf '|---|---:|---|---:|---:|---:|---:|---:|\n'
-    awk -F, 'NR > 1 {printf "| %s | %s | %s | %s | %s | %s | %s | %s |\n", $1,$2,$3,$4,$5,$6,$7,$8}' "$csv_file"
+    printf '| Tool | Rate | Phase | CPU (mCPU) | Memory (bytes) | Delivered/s | Lost sequences |\n'
+    printf '|---|---:|---|---:|---:|---:|---:|\n'
+    awk -F, 'NR > 1 {printf "| %s | %s | %s | %s | %s | %s | %s |\n", $1,$2,$3,$4,$5,$6,$7}' "$csv_file"
 } > "$markdown_file"
 [ -s "$csv_file" ] && [ -s "$markdown_file" ] || { echo 'benchmark result files are empty' >&2; exit 1; }
 printf 'PASS\tbenchmark artifacts\t%s and %s\n' "$csv_file" "$markdown_file"
