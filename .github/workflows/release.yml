@@ -12,9 +12,11 @@ jobs:
   release:
     runs-on: ubuntu-latest
     env:
-      GOCACHE: ${{ runner.temp }}/slm-gocache
       VERSION: ${{ github.ref_name }}
     steps:
+      # The runner context is not available in job-level env: set the cache path in a step.
+      - name: Go build cache path
+        run: echo "GOCACHE=$RUNNER_TEMP/slm-gocache" >> "$GITHUB_ENV"
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
         with:

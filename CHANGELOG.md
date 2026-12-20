@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+### Logs: finished containers, attributes, health
+
+- Logs of init and ephemeral containers are followed, and a finished container (a Job or CronJob
+  pod) is read once to the end, remembered in the positions and kept 15 s after its pod is gone.
+- Fields extracted by the processor become OTLP log attributes (structured metadata in Loki):
+  `COLLECTOR_LOGS_ATTRIBUTES` and `COLLECTOR_LOGS_STATIC_ATTRIBUTES`, at most 16 attributes and
+  2 KiB per record, masked, never overriding `service.name` or `k8s.*`. A valid extracted trace
+  or span id fills the record's `trace_id`/`span_id`.
+- `/readyz` and `component_healthy{component="logs"}` report a degraded log source (forbidden,
+  reconnecting, stream limit).
+
+### Traces, operations and supply chain
+
+- A span with an invalid parent id is sent as a root span and counted in
+  `trace_spans_repaired_total{reason="invalid_parent"}`, instead of being dropped.
+- Self metrics carry the `cluster` label.
+- Optional Service and ServiceMonitor for port 8081 (`deploy/openshift/servicemonitor.yaml`); the
+  NetworkPolicy admits the OpenShift monitoring namespaces.
+- `scripts/namespaces.sh` generates a read-only Role per namespace instead of binding `view`,
+  marks the traces label it adds and removes only its own (`unlabels`).
+- CI on every push: formatting, vet, modules, race detector, 85% coverage and `govulncheck`.
+- The release workflow no longer reads the runner context in job-level env, which GitHub rejected.
 ### Logs: streaming source
 
 - Container logs are streamed with one `follow=true` request per container, like Alloy's
