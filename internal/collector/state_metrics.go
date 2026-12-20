@@ -5,6 +5,7 @@ import (
 	"regexp"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"andersonemanuel/log-sentinel-collector/internal/kube"
@@ -138,6 +139,12 @@ func (builder *points) pod(cluster string, pod kube.Pod, state kube.Snapshot, cp
 		labels = append(labels, label("uid", metadata.UID))
 	}
 	kind, workload := state.Owners.Owner(metadata)
+	// The series of a pod name the application it belongs to, as the collector's log and trace
+	// resources do (service.name is the workload): Alloy users find them by service_name.
+	if telemetry.ValidName(workload) {
+		labels = append(labels, label("service_name", workload), label("workload", workload),
+			label("workload_type", strings.ToLower(word(kind, append(ownerKinds, "Pod")))))
+	}
 	info := []metricpoint.Label{label("created_by_kind", word(kind, append(ownerKinds, "Pod")))}
 	if telemetry.ValidName(workload) {
 		info = append(info, label("created_by_name", workload))

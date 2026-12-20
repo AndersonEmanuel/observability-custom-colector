@@ -366,3 +366,14 @@ func (transport *blockingTransport) Send(sendContext context.Context, _ []byte) 
 }
 
 func (transport *blockingTransport) Close() {}
+
+// The series of a pod carry the application they belong to, as the log and trace resources do, so
+// a Grafana user finds them by service_name.
+func TestPodSeriesNameTheirApplication(t *testing.T) {
+	points, _, _ := statePoints("prod-a", richSnapshot(t), now, newCPUEstimator())
+	for _, name := range []string{"kube_pod_info", "kube_pod_status_phase", "container_memory_working_set_bytes"} {
+		if _, ok := findPoint(points, name, "service_name", "pay", "workload", "pay", "workload_type", "deployment"); !ok {
+			t.Errorf("%s has no service_name, workload and workload_type of its Deployment", name)
+		}
+	}
+}
