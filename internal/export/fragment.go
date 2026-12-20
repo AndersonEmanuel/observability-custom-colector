@@ -44,7 +44,8 @@ const (
 	maxExternalLabels      = 32
 	maxExternalLabelsBytes = 4 << 10
 	maxLabelValueBytes     = 1024
-	chunkFraming           = 24 // the most bytes that the message headers of one chunk add
+	chunkFraming           = 24                    // the most bytes that the message headers of one chunk add
+	lokiEnvelopeSize       = len(`{"streams":[]}`) // what a Loki push request adds to its streams
 )
 
 // externalLabel is one validated name=value line of an EXTERNAL_LABELS_FILE.
@@ -171,11 +172,11 @@ type fragmentBuilder struct {
 	current           []*fragment
 	output            []planned
 	tooLarge          int
-	admitted          time.Time
 }
 
+// The admission time of a fragment is set when it is stored, not here (see Exporter.commit).
 func newFragmentBuilder(limit, maxStreams, shards int, json bool) *fragmentBuilder {
-	return &fragmentBuilder{limit: limit, maxStreams: maxStreams, json: json, current: make([]*fragment, shards), admitted: time.Now()}
+	return &fragmentBuilder{limit: limit, maxStreams: maxStreams, json: json, current: make([]*fragment, shards)}
 }
 
 func (builder *fragmentBuilder) add(shard int, chunk []byte, count int) {
@@ -189,7 +190,7 @@ func (builder *fragmentBuilder) add(shard int, chunk []byte, count int) {
 		current, separator = nil, 0
 	}
 	if current == nil {
-		current = &fragment{admitted: builder.admitted}
+		current = &fragment{}
 		builder.current[shard] = current
 	}
 	if separator == 1 {

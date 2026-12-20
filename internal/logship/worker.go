@@ -119,6 +119,9 @@ func (worker *worker) run(runContext context.Context) outcome {
 			worker.cursor.finished = false
 			worker.readPrevious(runContext)
 		}
+		// The new run is read from its start: the timestamps and the private-key state of the
+		// previous run, now handed over, do not apply to it.
+		worker.cursor, worker.keyLines = position{restarts: restarts}, 0
 	}
 	worker.cursor.finished = false
 	worker.cursor.restarts = restarts
@@ -321,24 +324,30 @@ func (worker *worker) accept(line physicalLine, resume *replay, now time.Time) {
 	if !line.stamp.IsZero() {
 		worker.cursor.advance(line.stamp)
 	}
+	content := line.content
+	if removableCharacters(content) {
+		// Escapes and controls are removed before the private-key checks, so that colors cannot
+		// hide a key header or end a key early. The cleaned line is the one assembled.
+		content = []byte(telemetry.CleanLog(string(content)))
+	}
 	if worker.cursor.inKey {
 		worker.keyLines++
-		if endsKey(line.content) {
+		if endsKey(content) {
 			worker.cursor.inKey, worker.keyLines = false, 0
 			return
 		}
-		if keyMaterial(line.content) && worker.keyLines <= maxKeyLines {
+		if keyMaterial(content) && worker.keyLines <= maxKeyLines {
 			return // never sent, never kept
 		}
 		// Not part of a key: the key had no end line. Read on, as the line is not secret.
 		worker.cursor.inKey, worker.keyLines = false, 0
 		worker.metric("log_private_keys_unterminated_total", 1)
 	}
-	if beginsKey(line.content) {
+	if beginsKey(content) {
 		worker.cursor.inKey, worker.keyLines = true, 0
 	}
-	if worker.pending.lines > 0 && worker.joins(line.content) {
-		worker.pending.text = append(append(worker.pending.text, '\n'), line.content...)
+	if worker.pending.lines > 0 && worker.joins(content) {
+		worker.pending.text = append(append(worker.pending.text, '\n'), content...)
 		worker.pending.lines++
 		worker.pending.updated = now
 	} else {
@@ -349,8 +358,8 @@ func (worker *worker) accept(line physicalLine, resume *replay, now time.Time) {
 		if at.IsZero() {
 			at = now
 		}
-		worker.pending = record{text: append(worker.pending.text[:0], line.content...), at: at,
-			level: levelOf(line.content), lines: 1, updated: now}
+		worker.pending = record{text: append(worker.pending.text[:0], content...), at: at,
+			level: levelOf(content), lines: 1, updated: now}
 	}
 	if worker.pipeline.multiline == multilineOff {
 		worker.flushAt(worker.cursor)

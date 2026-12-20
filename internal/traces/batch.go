@@ -25,6 +25,13 @@ type batcher struct {
 	items    chan *batchItem
 	done     chan struct{}
 	finished chan struct{}
+	// stopping is closed first by stop, to free the requests waiting for room in items.
+	stopping     chan struct{}
+	stoppingOnce sync.Once
+	// deliveries is the context of every batch sent. stop cancels it once shutdownTimeout has
+	// passed: the batches not sent by then are answered errRetry without being sent.
+	deliveries       context.Context
+	cancelDeliveries context.CancelFunc
 
 	closing sync.RWMutex
 	closed  bool
@@ -51,9 +58,11 @@ type batchPart struct {
 }
 
 func newBatcher(settings config.TracesBatch, deliver func(context.Context, otlp.TracesRequest) error) *batcher {
+	deliveries, cancelDeliveries := context.WithCancel(context.Background())
 	return &batcher{
 		settings: settings, deliver: deliver, items: make(chan *batchItem, batchQueue),
-		done: make(chan struct{}), finished: make(chan struct{}),
+		done: make(chan struct{}), finished: make(chan struct{}), stopping: make(chan struct{}),
+		deliveries: deliveries, cancelDeliveries: cancelDeliveries,
 	}
 }
 
@@ -70,6 +79,10 @@ func (pendingBatch *batcher) submit(requestContext context.Context, request otlp
 	select {
 	case pendingBatch.items <- item:
 		pendingBatch.closing.RUnlock()
+	case <-pendingBatch.stopping:
+		pendingBatch.closing.RUnlock()
+		release()
+		return errRetry
 	case <-requestContext.Done():
 		pendingBatch.closing.RUnlock()
 		release()
@@ -84,8 +97,11 @@ func (pendingBatch *batcher) submit(requestContext context.Context, request otlp
 	}
 }
 
-// stop sends what is pending and waits for the batching goroutine to end.
+// stop sends what is pending and waits for the batching goroutine to end. Past shutdownTimeout the
+// batch being sent is cancelled and the rest are answered errRetry, so a destination that does not
+// answer cannot hold the shutdown for longer.
 func (pendingBatch *batcher) stop() {
+	pendingBatch.stoppingOnce.Do(func() { close(pendingBatch.stopping) })
 	pendingBatch.closing.Lock()
 	alreadyClosed := pendingBatch.closed
 	pendingBatch.closed = true
@@ -93,7 +109,15 @@ func (pendingBatch *batcher) stop() {
 	if !alreadyClosed {
 		close(pendingBatch.done)
 	}
-	<-pendingBatch.finished
+	deadline := time.NewTimer(shutdownTimeout)
+	defer deadline.Stop()
+	select {
+	case <-pendingBatch.finished:
+	case <-deadline.C:
+		pendingBatch.cancelDeliveries()
+		<-pendingBatch.finished
+	}
+	pendingBatch.cancelDeliveries()
 }
 
 func (pendingBatch *batcher) run() {
@@ -185,10 +209,13 @@ func (pendingBatch *batcher) flush(trigger string) {
 	if len(pendingBatch.pending) == 0 {
 		pendingBatch.pending = nil
 	}
-	if pendingBatch.observe != nil {
-		pendingBatch.observe(trigger, taken)
+	err := errRetry
+	if pendingBatch.deliveries.Err() == nil {
+		if pendingBatch.observe != nil {
+			pendingBatch.observe(trigger, taken)
+		}
+		err = pendingBatch.deliver(pendingBatch.deliveries, mergeResources(parts))
 	}
-	err := pendingBatch.deliver(context.Background(), mergeResources(parts))
 	for _, part := range parts {
 		item := part.item
 		if err != nil && item.err == nil {

@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
@@ -239,23 +240,47 @@ type UsageResult struct {
 
 // ReadUsage reads metrics-server, namespace by namespace. A namespace that fails is left out of
 // Answered and does not cost the others; a cluster without metrics-server answers for none. Only
-// a refused credential or the end of usageContext is an error. It is safe for concurrent use.
+// a refused credential or the end of usageContext is an error: then the namespaces answered so far
+// are returned with it, and those not asked are counted in Unavailable. A namespace counts against
+// the item cap only once its list is complete. It is safe for concurrent use.
 func (client *Client) ReadUsage(usageContext context.Context, namespaces []string) (UsageResult, error) {
 	result := UsageResult{Usage: map[ContainerKey]Usage{}, Answered: map[string]bool{}}
 	items := 0
-	for _, namespace := range namespaces {
-		var staged []podMetrics
-		skipped := 0
+	for index, namespace := range namespaces {
+		if usageContext.Err() != nil {
+			result.Unavailable += len(namespaces) - index
+			return result, &Error{"pods.metrics", failureReason(usageContext.Err())}
+		}
+		staged := map[ContainerKey]Usage{}
+		stagedItems, skipped := 0, 0
 		path := "/apis/metrics.k8s.io/v1beta1/namespaces/" + url.PathEscape(namespace) + "/pods"
 		_, err := listNamespace(usageContext, client, "pods.metrics", path, nil, func(pod *podMetrics) {
-			if !telemetry.ValidName(pod.Metadata.Name) || pod.Metadata.Namespace != namespace || items >= client.maxItems {
+			if !telemetry.ValidName(pod.Metadata.Name) || pod.Metadata.Namespace != namespace ||
+				items+stagedItems >= client.maxItems {
 				skipped++
 				return
 			}
-			items++
-			staged = append(staged, *pod)
+			stagedItems++
+			timestamp, _ := ParseTime(pod.Timestamp)
+			window := parseWindow(pod.Window)
+			for _, container := range pod.Containers {
+				memory, memoryErr := ParseQuantity(container.Usage.Memory)
+				cpu, cpuErr := ParseQuantity(container.Usage.CPU)
+				if memoryErr != nil || cpuErr != nil || !telemetry.ValidName(container.Name) {
+					skipped++ // one malformed quantity skips this container only
+					continue
+				}
+				staged[ContainerKey{namespace, pod.Metadata.Name, container.Name}] = Usage{
+					MemoryBytes: memory, CPUMillicores: cpu * 1000,
+					PodUID: boundedText(pod.Metadata.UID, maxUID), Timestamp: timestamp, Window: window,
+				}
+			}
 		}, &skipped)
 		result.Skipped += skipped
+		if err != nil && usageContext.Err() != nil {
+			result.Unavailable += len(namespaces) - index
+			return result, &Error{"pods.metrics", failureReason(usageContext.Err())}
+		}
 		if failure, ok := errors.AsType[*Error](err); ok {
 			switch failure.Reason {
 			case "http_404", "http_405": // no metrics-server: asking the next namespace would not help
@@ -272,24 +297,9 @@ func (client *Client) ReadUsage(usageContext context.Context, namespaces []strin
 		if err != nil {
 			return result, err
 		}
+		items += stagedItems
 		result.Answered[namespace] = true
-		for _, pod := range staged {
-			timestamp, _ := ParseTime(pod.Timestamp)
-			window := parseWindow(pod.Window)
-			for _, container := range pod.Containers {
-				memory, memoryErr := ParseQuantity(container.Usage.Memory)
-				cpu, cpuErr := ParseQuantity(container.Usage.CPU)
-				if memoryErr != nil || cpuErr != nil || !telemetry.ValidName(container.Name) {
-					result.Skipped++ // one malformed quantity skips this container only
-					continue
-				}
-				key := ContainerKey{namespace, pod.Metadata.Name, container.Name}
-				result.Usage[key] = Usage{
-					MemoryBytes: memory, CPUMillicores: cpu * 1000,
-					PodUID: boundedText(pod.Metadata.UID, maxUID), Timestamp: timestamp, Window: window,
-				}
-			}
-		}
+		maps.Copy(result.Usage, staged)
 	}
 	return result, nil
 }

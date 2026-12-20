@@ -3,6 +3,7 @@ package kube
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -499,3 +500,235 @@ func TestActiveCountReadsBothShapes(t *testing.T) {
 }
 
 func jsonUnmarshal(raw string, target any) error { return json.Unmarshal([]byte(raw), target) }
+
+func TestSamplingKeepsPendingPublication(t *testing.T) {
+	discovery := NewDiscovery(&Client{namespaces: []string{"shop"}, maxItems: 10}, testOptions(), nil, false, time.Minute, nil)
+	input := discovery.sources[0]
+	for _, eventType := range []string{"ADDED", "DELETED"} {
+		discovery.snapshot(false) // the publisher has published everything so far
+		event := `{"type":"` + eventType + `","object":` + podItem("a", "shop", "2") + `}`
+		if err := discovery.apply(input, []byte(event)); err != nil {
+			t.Fatal(err)
+		}
+		discovery.snapshot(true) // the sampler reads between the change and the next publication
+		if !discovery.dirty {
+			t.Errorf("sampling consumed the publication of %s", eventType)
+		}
+		if discovery.snapshot(false); discovery.dirty {
+			t.Errorf("the publication of %s left it pending", eventType)
+		}
+	}
+}
+
+// listTogether runs the lists of the given sources until each has its request in flight, then
+// lets the server answer them all: every list has been admitted before any commits.
+func listTogether(t *testing.T, discovery *Discovery, sources []*source, arrived, release chan struct{}) {
+	t.Helper()
+	done := make(chan error, len(sources))
+	for _, input := range sources {
+		go func() { done <- discovery.list(t.Context(), input) }()
+	}
+	for range sources {
+		select {
+		case <-arrived:
+		case <-time.After(10 * time.Second):
+			close(release)
+			t.Fatal("the lists did not run together")
+		}
+	}
+	close(release)
+	for range sources {
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestSecurityConcurrentListsShareTheCacheBytes(t *testing.T) {
+	arrived, release := make(chan struct{}, 2), make(chan struct{})
+	client, _ := newTestClient(t, 10, func(writer http.ResponseWriter, request *http.Request) {
+		arrived <- struct{}{}
+		select {
+		case <-release:
+		case <-request.Context().Done():
+			return
+		}
+		namespace := strings.Split(request.URL.Path, "/")[4]
+		_, _ = fmt.Fprintf(writer, `{"metadata":{"resourceVersion":"1"},"items":[%s]}`, podItem("a", namespace, "1"))
+	})
+	discovery := NewDiscovery(client, testOptions(), nil, false, time.Minute, nil)
+	_, object, _ := decodeObject(discovery.sources[0], []byte(podItem("a", "shop", "1")))
+	discovery.options.CacheBytes = object.size // room for one pod
+	listTogether(t, discovery, discovery.sources[:2], arrived, release)
+	if discovery.cacheBytes > object.size || discovery.budgets["pods"].count != 1 || discovery.pendingBytes != 0 {
+		t.Fatalf("cache bytes %d, limit %d, pods %d, pending %d",
+			discovery.cacheBytes, object.size, discovery.budgets["pods"].count, discovery.pendingBytes)
+	}
+	if !discovery.sources[0].truncated && !discovery.sources[1].truncated {
+		t.Error("the pod left out was not reported")
+	}
+}
+
+func TestSecurityConcurrentListsShareTheObjectCap(t *testing.T) {
+	arrived, release := make(chan struct{}, 2), make(chan struct{})
+	client, _ := newTestClient(t, 5, func(writer http.ResponseWriter, request *http.Request) {
+		arrived <- struct{}{}
+		select {
+		case <-release:
+		case <-request.Context().Done():
+			return
+		}
+		namespace := strings.Split(request.URL.Path, "/")[4]
+		_, _ = fmt.Fprintf(writer, `{"metadata":{"resourceVersion":"1"},"items":[%s,%s,%s]}`,
+			podItem("a", namespace, "1"), podItem("b", namespace, "1"), podItem("c", namespace, "1"))
+	})
+	// Five pods over two namespaces: a share of two each, and one left for either.
+	discovery := NewDiscovery(client, testOptions(), nil, false, time.Minute, nil)
+	listTogether(t, discovery, discovery.sources[:2], arrived, release)
+	shop, pay := discovery.sources[0], discovery.sources[1]
+	if count := discovery.budgets["pods"].count; count != 5 || len(shop.objects)+len(pay.objects) != 5 {
+		t.Fatalf("%d pods kept, %d and %d", count, len(shop.objects), len(pay.objects))
+	}
+	if shop.truncated == pay.truncated || discovery.skipped != 1 {
+		t.Errorf("truncated %v and %v, skipped %d", shop.truncated, pay.truncated, discovery.skipped)
+	}
+	total := 0
+	for _, input := range discovery.sources {
+		total += input.bytes
+	}
+	if total != discovery.cacheBytes {
+		t.Errorf("cache bytes %d, sources hold %d", discovery.cacheBytes, total)
+	}
+}
+
+func TestSecurityListReservationHoldsWatchesBack(t *testing.T) {
+	discovery := NewDiscovery(&Client{namespaces: []string{"shop", "pay"}, maxItems: 10}, testOptions(), nil, false, time.Minute, nil)
+	_, object, _ := decodeObject(discovery.sources[0], []byte(podItem("a", "shop", "1")))
+	discovery.options.CacheBytes = object.size
+	listing, watched := discovery.sources[0], discovery.sources[1]
+	if !discovery.reserve(listing, 0, object.size) {
+		t.Fatal("an empty cache refused a list")
+	}
+	discovery.mutex.Lock()
+	discovery.store(watched, "b", object)
+	discovery.release(listing, object.size)
+	discovery.mutex.Unlock()
+	if len(watched.objects) != 0 || !watched.truncated || discovery.pendingBytes != 0 {
+		t.Errorf("a watch took the room a list reserved: %d objects, pending %d", len(watched.objects), discovery.pendingBytes)
+	}
+}
+
+func TestUsageDeadlineKeepsAnsweredNamespaces(t *testing.T) {
+	client, _ := newTestClient(t, 10, func(writer http.ResponseWriter, request *http.Request) {
+		if strings.Contains(request.URL.Path, "/pay/") { // a metrics-server that never answers
+			<-request.Context().Done()
+			return
+		}
+		_, _ = writer.Write([]byte(`{"items":[{"metadata":{"name":"a","namespace":"shop"},` +
+			`"containers":[{"name":"app","usage":{"memory":"1Mi","cpu":"1m"}}]}]}`))
+	})
+	discovery := NewDiscovery(client, testOptions(), nil, false, time.Minute, nil)
+	discovery.usageTimeout = time.Second
+	for _, input := range discovery.sources {
+		input.synced, input.authoritativeAt = true, time.Now()
+	}
+	parent, cancel := context.WithTimeout(t.Context(), 20*time.Second) // below the 30 s of one request
+	defer cancel()
+	state, err := discovery.Read(parent)
+	if err != nil || parent.Err() != nil {
+		t.Fatalf("a slow metrics-server failed the read: %v, parent %v", err, parent.Err())
+	}
+	if !state.MetricsIn["shop"] || state.MetricsIn["pay"] || len(state.Usage) != 1 {
+		t.Errorf("usage %v of %v", state.Usage, state.MetricsIn)
+	}
+	cancel()
+	if _, err := discovery.Read(parent); err == nil {
+		t.Error("the end of the read itself was ignored")
+	}
+}
+
+func TestSecurityOversizedListItemsAreSkipped(t *testing.T) {
+	// Small elements that typed decoding would turn into many large structs.
+	expanding := `{"metadata":{"name":"expanding","namespace":"shop"},"status":{"containerStatuses":[` +
+		strings.Repeat("{},", maxItemEntries) + `{}]}}`
+	padded := `{"metadata":{"name":"padded","namespace":"shop"},"padding":"` + strings.Repeat("x", maxItemBytes) + `"}`
+	fake := newCluster()
+	fake.set("shop/pods", `{"metadata":{"resourceVersion":"1"},"items":[`+expanding+","+padded+","+podItem("valid", "shop", "2")+`]}`)
+	client, _ := newTestClient(t, 10, fake.handler(t))
+	discovery := NewDiscovery(client, testOptions(), nil, false, time.Minute, nil)
+	input := discovery.sources[0]
+	if err := discovery.list(t.Context(), input); err != nil {
+		t.Fatal(err)
+	}
+	if len(input.objects) != 1 || input.objects["valid"].value == nil || discovery.skipped != 2 {
+		t.Fatalf("kept %d, skipped %d", len(input.objects), discovery.skipped)
+	}
+	event := `{"type":"ADDED","object":` + strings.Replace(expanding, `"namespace":"shop"`, `"namespace":"shop","resourceVersion":"3"`, 1) + `}`
+	if err := discovery.apply(input, []byte(event)); err != nil || len(input.objects) != 1 || discovery.skipped != 3 {
+		t.Errorf("a watched object past the bounds was kept: %v, %d objects", err, len(input.objects))
+	}
+}
+
+func TestSecurityObjectPastTheItemWindowBreaksTheList(t *testing.T) {
+	huge := `{"metadata":{"name":"huge","namespace":"shop"},"padding":"` + strings.Repeat("x", itemWindow) + `"}`
+	fake := newCluster()
+	fake.set("shop/pods", `{"metadata":{"resourceVersion":"1"},"items":[`+podItem("valid", "shop", "2")+","+huge+`]}`)
+	client, _ := newTestClient(t, 10, fake.handler(t))
+	discovery := NewDiscovery(client, testOptions(), nil, false, time.Minute, nil)
+	input := discovery.sources[0]
+	discovery.store(input, "before", cachedObject{size: 1})
+	err := discovery.list(t.Context(), input)
+	if failure, ok := errors.AsType[*Error](err); !ok || failure.Reason != "invalid_response" {
+		t.Fatalf("%v", err)
+	}
+	if _, kept := input.objects["before"]; !kept || len(input.objects) != 1 {
+		t.Error("a broken list replaced the cache")
+	}
+}
+
+func TestSecurityMissingItemsDoesNotClearCache(t *testing.T) {
+	fake := newCluster()
+	client, _ := newTestClient(t, 10, fake.handler(t))
+	discovery := NewDiscovery(client, testOptions(), nil, false, time.Minute, nil)
+	input := discovery.sources[0]
+	discovery.store(input, "a", cachedObject{size: 1})
+	fake.set("shop/pods", `{"metadata":{"resourceVersion":"2"}}`)
+	if err := discovery.list(t.Context(), input); err == nil || len(input.objects) != 1 {
+		t.Error("a list without items replaced the cache")
+	}
+	fake.set("shop/pods", `{"metadata":{"resourceVersion":"3"},"items":null}`)
+	if err := discovery.list(t.Context(), input); err != nil || len(input.objects) != 0 {
+		t.Errorf("an explicit null list was refused: %v", err)
+	}
+}
+
+func TestShortEmptyWatchesDoNotRefreshPods(t *testing.T) {
+	client, _ := newTestClient(t, 10, func(writer http.ResponseWriter, _ *http.Request) {
+		writer.WriteHeader(http.StatusOK) // a broken proxy: 200, then the end of the stream
+	})
+	discovery := NewDiscovery(client, testOptions(), nil, false, time.Minute, nil)
+	input := discovery.sources[0]
+	previous := time.Now().Add(-time.Hour)
+	input.version, input.authoritativeAt = "1", previous
+	for attempt := 1; attempt <= maxPrematureEnds; attempt++ {
+		if events, err := discovery.watch(t.Context(), input); err != nil || events != 0 {
+			t.Fatalf("%d events, %v", events, err)
+		}
+		if !input.authoritativeAt.Equal(previous) {
+			t.Fatal("an empty stream refreshed the pods")
+		}
+		if (input.version == "") != (attempt == maxPrematureEnds) {
+			t.Fatalf("attempt %d: version %q", attempt, input.version)
+		}
+	}
+	// A quiet stream that stayed open as long as a healthy one does refresh them.
+	clock := time.Now()
+	discovery.now = func() time.Time {
+		clock = clock.Add(healthyWatch)
+		return clock
+	}
+	input.version = "1"
+	if _, err := discovery.watch(t.Context(), input); err != nil || !input.authoritativeAt.Equal(clock) {
+		t.Errorf("a long quiet stream did not refresh the pods: %v", err)
+	}
+}

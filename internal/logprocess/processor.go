@@ -193,7 +193,7 @@ func (processor *Processor) extract(body string, values *fieldValues, profile *c
 func (processor *Processor) mask(body string) string {
 	settings := processor.settings
 	if settings.Replace != nil {
-		body = settings.Replace.Expression.ReplaceAllLiteralString(body, settings.Replace.Value)
+		body = telemetry.ReplaceLiteral(body, settings.Replace.Expression, settings.Replace.Value)
 	}
 	if len(settings.Redactions) > 0 {
 		var replaced int

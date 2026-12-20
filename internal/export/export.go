@@ -30,7 +30,6 @@ const (
 
 const (
 	defaultQueueMaxItems   = 4096
-	defaultDrainTimeout    = 15 * time.Second
 	maxBatchFragments      = 1024
 	warningInterval        = 10 * time.Second
 	minimumStorageBackoff  = 50 * time.Millisecond
@@ -131,9 +130,6 @@ func NewWithSelfMetrics(settings config.Export, log *slog.Logger, registry *self
 				go exporter.work(current)
 			}
 		}
-	}
-	if exporter.drainTimeout == 0 {
-		exporter.drainTimeout = defaultDrainTimeout
 	}
 	return exporter, nil
 }
@@ -258,6 +254,10 @@ func newDestination(setting config.Destination, allowExternal bool, signal, inde
 		if batch <= 0 {
 			batch = 1 << 20
 		}
+		if target.loki {
+			// The request envelope counts toward BATCH_SIZE too.
+			batch -= lokiEnvelopeSize
+		}
 		target.fragmentLimit = min(target.fragmentLimit, batch)
 		target.batchLimit, target.batchWait = batch, setting.BatchWait
 	}
@@ -272,6 +272,9 @@ func newDestination(setting config.Destination, allowExternal bool, signal, inde
 // its workers read from disk, plus one compressed copy of every request being sent.
 func (target *destination) memoryNeed() int {
 	request := max(target.fragmentLimit, target.batchLimit)
+	if target.loki {
+		request += lokiEnvelopeSize
+	}
 	perWorker := request
 	if target.configuration.Compression == "gzip" {
 		perWorker += request
@@ -430,7 +433,7 @@ func (exporter *Exporter) offerMetricBody(body []byte, count int) {
 			return nil, count
 		}
 		shardIndex := int(turn % uint64(len(target.shards))) // #nosec G115 -- small
-		return []planned{{shardIndex, &fragment{body: body, size: len(body), count: count, streams: 1, admitted: time.Now()}}}, 0
+		return []planned{{shardIndex, &fragment{body: body, size: len(body), count: count, streams: 1}}}, 0
 	})
 }
 
@@ -498,6 +501,19 @@ func (exporter *Exporter) admit(ctx context.Context, signal int, blocking bool, 
 		}
 		exporter.recordBlocked(targets, waiting, started)
 	}
+	// handed counts, per destination, the fragments given to commit, which releases the
+	// reservation of a fragment it cannot store. On an early return the reservations of every
+	// fragment not yet handed over are released here, whichever destination they belong to.
+	handed := make([]int, len(targets))
+	defer func() {
+		for index, target := range targets {
+			if reserved[index] {
+				for _, rest := range plans[index][handed[index]:] {
+					target.shards[rest.shard].unreserve(exporter, rest.fragment)
+				}
+			}
+		}
+	}()
 	for index, target := range targets {
 		waitForSpace := blocking && target.configuration.QueueBlockOnOverflow
 		for position, item := range plans[index] {
@@ -511,12 +527,8 @@ func (exporter *Exporter) admit(ctx context.Context, signal int, blocking bool, 
 					return err
 				}
 			}
+			handed[index] = position + 1
 			if err := exporter.commit(ctx, current, item.fragment, blocking); err != nil {
-				if reserved[index] {
-					for _, rest := range plans[index][position+1:] {
-						target.shards[rest.shard].unreserve(exporter, rest.fragment)
-					}
-				}
 				if errors.Is(err, errStorage) {
 					exporter.drop(target, reasonQueueWriteFailed, item.fragment.count, item.fragment.size, 0)
 					continue
@@ -618,11 +630,15 @@ func (exporter *Exporter) recordBlocked(targets []*destination, waiting []int, s
 
 // commit stores a reserved fragment in its shard. A disk write that fails is retried with
 // Alloy's WAL backoff (50ms to 30s) while a blocking caller waits; a non-blocking offer drops it.
+// The admission time is taken here, after any wait for space or for the disk, so that the time a
+// caller was blocked never counts toward WAL_MAX_SEGMENT_AGE or BATCH_WAIT.
 func (exporter *Exporter) commit(ctx context.Context, current *shard, item *fragment, blocking bool) error {
 	target := current.owner
+	item.admitted = time.Now()
 	if current.disk != nil {
 		delay := minimumStorageBackoff
 		for {
+			item.admitted = time.Now()
 			err := current.disk.append(item)
 			if err == nil {
 				target.metrics.add(&target.metrics.recordsWritten, 1)

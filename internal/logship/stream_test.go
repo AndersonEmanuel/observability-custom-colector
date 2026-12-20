@@ -146,6 +146,41 @@ func TestSecurityPrivateKeysAcrossTimestampedLinesNeverLeave(t *testing.T) {
 	}
 }
 
+func TestSecurityTerminalEscapesCannotHideAPrivateKey(t *testing.T) {
+	source := newKubelet()
+	payload := "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7"
+	source.write("app",
+		line(0, "-----BEGIN \x1b[1mPRIVATE KEY-----"),
+		line(1, payload),
+		line(1, "-----END PRIVATE KEY-----"),
+		line(2, "first"),
+		line(3, "-----BE\x1b[0mGIN RSA PRIVATE‎ KEY-----"),
+		line(3, payload),
+		line(3, "-----END RSA PRIVATE KEY-----"),
+		line(4, "second"),
+		line(5, "-----BEGIN EC PRIVATE KEY-----"),
+		line(5, payload[:20]+"\x1b[0m"+payload[20:]),
+		line(5, payload),
+		line(5, "-----END EC PRIVATE KEY-----"),
+		line(6, "third"))
+	transport := &recordingTransport{}
+	shipper := newTestShipper(t, offLines(), source, transport, testPod("pay", 0, "app"))
+	stop := runShipper(t, shipper)
+	eventually(t, "records", func() bool { return len(transport.sent()) >= 6 })
+	time.Sleep(20 * time.Millisecond)
+	stop()
+	got := transport.bodies()
+	for _, body := range got {
+		if strings.Contains(body, payload[:20]) || strings.Contains(body, payload[20:]) {
+			t.Errorf("key material sent: %q", got)
+			break
+		}
+	}
+	if len(got) != 6 || got[1] != "first" || got[3] != "second" || got[5] != "third" {
+		t.Errorf("got %q", got)
+	}
+}
+
 func TestSecurityOversizedLinesAreCutAndFutureTimestampsDoNotMoveThePosition(t *testing.T) {
 	source := newKubelet()
 	future := time.Now().Add(48 * time.Hour).UTC().Format(time.RFC3339Nano)
@@ -238,6 +273,38 @@ func TestTheEndOfACrashedRunIsReadBeforeTheNewRun(t *testing.T) {
 	}
 	if !strings.Contains(render(t, registry), "log_sentinel_collector_log_missed_restarts_total 1") {
 		t.Error("the missed restart was not counted")
+	}
+}
+
+func TestSecurityANewRunStartsWithoutThePreviousRunsPosition(t *testing.T) {
+	source := newKubelet()
+	payload := "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7"
+	run := []string{line(0, "first"), line(time.Second, "-----BEGIN PRIVATE KEY-----"), line(time.Second, payload)}
+	source.write("app", run...)
+	transport := &recordingTransport{}
+	pods := &inventory.Inventory{}
+	pods.Set([]inventory.Pod{testPod("pay", 0, "app")})
+	shipper := newTestShipper(t, offLines(), source, transport)
+	shipper.pods = pods
+	stop := runShipper(t, shipper)
+	eventually(t, "first run", func() bool { return len(transport.sent()) == 2 })
+	// The run crashed inside a key. The new run starts with a word that looks like key material,
+	// repeats the last timestamp of the old run and has a clock set back.
+	source.mu.Lock()
+	source.previous["app"] = run
+	source.current["app"] = []string{line(1500*time.Millisecond, "Started"), line(time.Second, "same second"),
+		line(500*time.Millisecond, "clock corrected"), line(2*time.Second, "now ready")}
+	source.mu.Unlock()
+	pods.Set([]inventory.Pod{testPod("pay", 1, "app")})
+	eventually(t, "the new run", func() bool { return slices.Contains(transport.bodies(), "now ready") })
+	time.Sleep(20 * time.Millisecond)
+	stop()
+	want := []string{"first", "[REDACTED]", "Started", "same second", "clock corrected", "now ready"}
+	if got := transport.bodies(); !slices.Equal(got, want) {
+		t.Errorf("got %q", got)
+	}
+	if at, _ := shipper.store.get(identity("prod-a", testPod("pay", 1), "app")); at.restarts != 1 || at.inKey || !at.last.Equal(start.Add(2*time.Second)) {
+		t.Errorf("position %+v", at)
 	}
 }
 

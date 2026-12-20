@@ -196,3 +196,14 @@ func TestTheNewestFinishedBuildOfEachConfigIsKept(t *testing.T) {
 		slices.Reverse(builds)
 	}
 }
+
+func TestSecurityInvalidResourceTimeSkipsOnlyOneItem(t *testing.T) {
+	fake := newCluster()
+	fake.set("shop/jobs", `{"items":[{"metadata":{"name":"bad","namespace":"shop","creationTimestamp":"invalid"}},`+
+		`{"metadata":{"name":"good","namespace":"shop"}}]}`)
+	client, _ := newTestClient(t, 10, fake.handler(t))
+	state, err := client.ReadResources(t.Context(), []string{"jobs"})
+	if err != nil || len(state.Jobs) != 1 || state.Jobs[0].Name != "good" || state.Skipped != 1 || len(state.Failures) != 0 {
+		t.Fatalf("%+v, %v", state, err)
+	}
+}

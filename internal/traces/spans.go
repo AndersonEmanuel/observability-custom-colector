@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"unicode"
 
 	"andersonemanuel/log-sentinel-collector/internal/otlp"
 	"andersonemanuel/log-sentinel-collector/internal/telemetry"
@@ -93,6 +94,15 @@ func (collectedSpans *collected) sampled(basis uint16) (*collected, int) {
 			} else {
 				dropped++
 			}
+		}
+		// The discarded spans must not stay referenced while the kept ones wait for delivery: only
+		// the kept ones count against COLLECTOR_TRACES_MAX_PENDING_SPANS.
+		clear(group.spans[len(spans):])
+		switch {
+		case len(spans) == 0:
+			spans = nil
+		case len(spans) < cap(spans)/4:
+			spans = slices.Clone(spans)
 		}
 		group.spans = spans
 	}
@@ -212,7 +222,7 @@ func cleanAttributes(raw map[string]string) []otlp.Attribute {
 			strings.HasPrefix(lower, "k8s.") {
 			continue
 		}
-		if !attributeKey.MatchString(key) ||
+		if !attributeKey.MatchString(key) || telemetry.SensitiveName(key) ||
 			slices.ContainsFunc(sensitiveKeys, func(part string) bool { return strings.Contains(lower, part) }) {
 			continue
 		}
@@ -247,7 +257,10 @@ func withoutQuery(value string) string {
 func withoutLiterals(statement, system string) string {
 	system = strings.ToLower(system)
 	if strings.Contains(system, "redis") || strings.Contains(system, "memcached") {
-		command, _, _ := strings.Cut(strings.TrimSpace(statement), " ")
+		command := strings.TrimSpace(statement)
+		if end := strings.IndexFunc(command, unicode.IsSpace); end >= 0 {
+			command = command[:end]
+		}
 		return command
 	}
 	var out strings.Builder

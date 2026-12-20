@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+### Senior review: high-severity fixes
+
+- Logs: a nested JSON source path is masked when any of its parts names a credential; escapes and
+  controls are removed before the private-key checks; a restarted container's new run is read
+  from its start; a configured replacement cannot grow a record past the 16 KiB masking bound.
+- Export: a cancelled admission releases the reservations of every destination; a record whose
+  file cannot be removed stays charged and is retried; Loki's HTTP 260 (ingestion blocked) is a
+  retried failure for logs; the admission time is taken after any wait; an interrupted manifest
+  write no longer blocks the next start; Loki's envelope counts toward `BATCH_SIZE`;
+  `QUEUE_DRAIN_TIMEOUT=0s` is kept.
+- Central delivery: an HTTP 101 answer is closed unread and retried.
+- Kubernetes: sampling no longer swallows a pending inventory publication; concurrent lists and
+  watches share the cache byte budget; usage reads have one sampling interval as deadline; an
+  object over 1 MiB or 32,768 elements is skipped before typed decoding; short empty watches no
+  longer keep pods fresh; partial lists are not published; a bad timestamp skips one object;
+  a list without `items` is an error.
+- Traces: JSON is decoded incrementally with limits before allocation; sampling releases the
+  discarded spans; credential-named attributes are dropped; key-value store statements are cut
+  at any whitespace; shutdown of the batcher is bounded to 5 s; standalone traces require
+  `QUEUE_BLOCK_ON_OVERFLOW=true`.
+- The pipeline profile test drains the exporter and counts the self metrics.
 ### Logs: finished containers, attributes, health
 
 - Logs of init and ephemeral containers are followed, and a finished container (a Job or CronJob

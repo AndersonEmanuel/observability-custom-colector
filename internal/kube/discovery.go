@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"math/rand/v2"
 	"net/url"
 	"slices"
@@ -50,7 +51,7 @@ type source struct {
 	bytes                 int
 	version               string
 	// authoritativeAt is the last moment the cache was known to match the cluster: the end of a
-	// list, or a watch event or stream end.
+	// list, a watch event or bookmark, or the clean end of a watch that lasted healthyWatch.
 	authoritativeAt time.Time
 	listedAt        time.Time
 	streaming       bool
@@ -59,6 +60,7 @@ type source struct {
 	absent          bool // the cluster does not have this API
 	truncated       bool
 	failed          bool
+	prematureEnds   int // short watches in a row that ended cleanly without an event
 }
 
 // kindBudget shares the object cap of one resource among the namespaces: each has a fair share
@@ -86,6 +88,8 @@ type Discovery struct {
 	client       *Client
 	options      config.Discovery
 	pollInterval time.Duration
+	// usageTimeout bounds one metrics-server read, over every namespace: the sampling interval.
+	usageTimeout time.Duration
 	registry     *selfmetrics.Registry
 	now          func() time.Time
 	sources      []*source
@@ -93,10 +97,12 @@ type Discovery struct {
 	urgent       chan struct{}
 	framedBytes  atomic.Int64 // bytes of watch events being read, over every stream
 
-	mutex         sync.Mutex
-	budgets       map[string]*kindBudget
-	stateKinds    map[string]bool
-	cacheBytes    int
+	mutex      sync.Mutex
+	budgets    map[string]*kindBudget
+	stateKinds map[string]bool
+	cacheBytes int
+	// pendingBytes is what the lists in progress add to cacheBytes once they are committed.
+	pendingBytes  int
 	streams       int
 	dirty         bool
 	lastPublished time.Time
@@ -112,7 +118,7 @@ func NewDiscovery(
 ) *Discovery {
 	discovery := &Discovery{
 		client: client, options: options, pollInterval: pollInterval, registry: registry,
-		now: time.Now, listSlots: make(chan struct{}, max(1, options.ListConcurrency)),
+		usageTimeout: pollInterval, now: time.Now, listSlots: make(chan struct{}, max(1, options.ListConcurrency)),
 		urgent: make(chan struct{}, 1), budgets: map[string]*kindBudget{}, stateKinds: map[string]bool{},
 	}
 	kinds := []string{"pods", "replicasets", "jobs"}
@@ -175,8 +181,12 @@ func (discovery *Discovery) query(input *source) url.Values {
 }
 
 // decodeObject reads one object of the source's resource. It is not ok for an object of another
-// namespace, an invalid name, or fields of the wrong types.
+// namespace, an invalid name, fields of the wrong types, or an object past the item bounds, which
+// is refused before any Go value is built from it.
 func decodeObject(input *source, raw []byte) (string, cachedObject, bool) {
+	if !withinItemBounds(raw) {
+		return "", cachedObject{}, false
+	}
 	var value any
 	var metadata *Metadata
 	switch input.kind {
@@ -218,10 +228,19 @@ func (discovery *Discovery) list(parent context.Context, input *source) error {
 	budget := discovery.budgets[input.kind]
 	othersCount := budget.count - len(input.objects)
 	othersReserved := budget.reserved - budget.unused(len(input.objects))
-	freeBytes := discovery.options.CacheBytes - (discovery.cacheBytes - input.bytes)
 	discovery.mutex.Unlock()
 	staged := map[string]cachedObject{}
 	size, malformed, capped := 0, 0, 0
+	// The bytes staged past the cached copy of this source are reserved as they are accepted, so
+	// lists that run together, and watches meanwhile, never promise the same room twice.
+	reserved := true
+	defer func() {
+		if reserved {
+			discovery.mutex.Lock()
+			discovery.release(input, size)
+			discovery.mutex.Unlock()
+		}
+	}()
 	version, err := listNamespace(listContext, discovery.client, input.kind, input.path, discovery.query(input),
 		func(raw *json.RawMessage) {
 			name, object, ok := decodeObject(input, *raw)
@@ -230,7 +249,7 @@ func (discovery *Discovery) list(parent context.Context, input *source) error {
 				return
 			}
 			if !budget.allows(len(staged), othersCount, othersReserved, discovery.client.maxItems) ||
-				size+object.size > freeBytes {
+				!discovery.reserve(input, size, object.size) {
 				capped++ // never read as a deletion: the object exists, there is no room for it
 				return
 			}
@@ -239,12 +258,18 @@ func (discovery *Discovery) list(parent context.Context, input *source) error {
 		}, &malformed)
 	discovery.add("kubernetes_requests_total", 1, selfmetrics.Label{Name: "operation", Value: "list"}, result(err))
 	discovery.add("kubernetes_objects_skipped_total", malformed, selfmetrics.Label{Name: "reason", Value: "malformed"})
-	discovery.add("kubernetes_objects_skipped_total", capped, selfmetrics.Label{Name: "reason", Value: "capacity"})
 	if err != nil {
+		discovery.add("kubernetes_objects_skipped_total", capped, selfmetrics.Label{Name: "reason", Value: "capacity"})
 		return err
 	}
 	discovery.mutex.Lock()
 	defer discovery.mutex.Unlock()
+	discovery.release(input, size)
+	reserved = false
+	// Other lists of the same kind may have committed since the admission above: check the
+	// staged objects against the accounting as it is now, and leave out what no longer fits.
+	capped += discovery.trim(input, staged, &size)
+	discovery.add("kubernetes_objects_skipped_total", capped, selfmetrics.Label{Name: "reason", Value: "capacity"})
 	discovery.replace(input, staged, size)
 	now := discovery.now()
 	input.version, input.listedAt, input.authoritativeAt = version, now, now
@@ -256,9 +281,54 @@ func (discovery *Discovery) list(parent context.Context, input *source) error {
 		}
 	}
 	input.synced, input.denied, input.failed, input.truncated = true, false, false, capped > 0
+	input.prematureEnds = 0
 	discovery.skipped += malformed + capped
 	discovery.dirty = true
 	return nil
+}
+
+// growth is how many bytes a list holding staged bytes adds to the cache when it replaces cached.
+func growth(staged, cached int) int { return max(0, staged-cached) }
+
+// reserve admits more bytes into the list of input, which has staged bytes so far, when the cache
+// can still hold them once every list in progress is committed. It takes the mutex.
+func (discovery *Discovery) reserve(input *source, staged, more int) bool {
+	discovery.mutex.Lock()
+	defer discovery.mutex.Unlock()
+	before, after := growth(staged, input.bytes), growth(staged+more, input.bytes)
+	if discovery.cacheBytes+discovery.pendingBytes-before+after > discovery.options.CacheBytes {
+		return false
+	}
+	discovery.pendingBytes += after - before
+	return true
+}
+
+// release gives back what the list of input, with staged bytes, reserved. The mutex is held, and
+// input.bytes has not changed since the list started: no other worker changes this source.
+func (discovery *Discovery) release(input *source, staged int) {
+	discovery.pendingBytes -= growth(staged, input.bytes)
+}
+
+// trim removes from staged the objects that the object and byte caps no longer allow, as they are
+// now, last names first, and returns how many it removed. The mutex is held.
+func (discovery *Discovery) trim(input *source, staged map[string]cachedObject, size *int) int {
+	budget := discovery.budgets[input.kind]
+	othersCount := budget.count - len(input.objects)
+	othersReserved := budget.reserved - budget.unused(len(input.objects))
+	// The most objects allows accepts: its share, or what the others leave.
+	most := max(budget.share, discovery.client.maxItems-othersCount-othersReserved)
+	freeBytes := discovery.options.CacheBytes - discovery.pendingBytes - (discovery.cacheBytes - input.bytes)
+	if len(staged) <= most && *size <= freeBytes {
+		return 0
+	}
+	names := slices.Sorted(maps.Keys(staged))
+	removed := 0
+	for index := len(names) - 1; index >= 0 && (len(staged) > most || *size > freeBytes); index-- {
+		*size -= staged[names[index]].size
+		delete(staged, names[index])
+		removed++
+	}
+	return removed
 }
 
 // replace swaps the cached objects of a source and keeps the accounting. The mutex is held.
@@ -467,8 +537,13 @@ func (discovery *Discovery) Read(readContext context.Context) (Snapshot, error) 
 				readable = append(readable, namespace)
 			}
 		}
-		usage, err := discovery.client.ReadUsage(readContext, readable)
-		if err != nil {
+		// metrics-server has one sampling interval at most: a slow one must not hold the cycle past
+		// liveness. When that budget ends, the namespaces answered so far are kept and the others
+		// have unknown usage; only the end of readContext itself fails the read.
+		usageContext, cancel := context.WithTimeout(readContext, discovery.usageTimeout)
+		defer cancel()
+		usage, err := discovery.client.ReadUsage(usageContext, readable)
+		if err != nil && (readContext.Err() != nil || usageContext.Err() == nil) {
 			return Snapshot{}, err
 		}
 		state.Usage, state.MetricsIn, state.Skipped = usage.Usage, usage.Answered, state.Skipped+usage.Skipped
@@ -483,9 +558,8 @@ func (discovery *Discovery) snapshot(full bool) Snapshot {
 	discovery.mutex.Lock()
 	defer discovery.mutex.Unlock()
 	now := discovery.now()
-	discovery.dirty = false
-	if !full {
-		discovery.lastPublished = now
+	if !full { // only a publication consumes a pending change; the sampler does not publish
+		discovery.dirty, discovery.lastPublished = false, now
 	}
 	state := Snapshot{Owners: Controllers{}, FreshUntil: map[string]time.Time{}, Complete: true}
 	if full { // the sampler reports what was skipped since its last read

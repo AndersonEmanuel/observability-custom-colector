@@ -98,6 +98,43 @@ func levelOf(content []byte) string {
 	return string(levelWord.Find(head))
 }
 
+// removableCharacters reports whether telemetry.CleanLog would remove something from a valid UTF-8
+// line: an escape or control character (C0 but tab and line breaks, DEL, C1) or a
+// bidirectional control. The usual printable ASCII line costs one range check per byte.
+func removableCharacters(content []byte) bool {
+	for index := 0; index < len(content); index++ {
+		character := content[index]
+		if character >= 0x20 && character < 0x7f {
+			continue
+		}
+		switch {
+		case character < 0x20:
+			if character != '\t' && character != '\n' && character != '\r' {
+				return true
+			}
+		case character == 0x7f:
+			return true
+		case character == 0xc2: // U+0080 to U+009F
+			if index+1 < len(content) && content[index+1] >= 0x80 && content[index+1] <= 0x9f {
+				return true
+			}
+		case character == 0xd8: // U+061C
+			if index+1 < len(content) && content[index+1] == 0x9c {
+				return true
+			}
+		case character == 0xe2: // U+200E, U+200F, U+202A to U+202E, U+2066 to U+2069
+			if index+2 < len(content) {
+				second, third := content[index+1], content[index+2]
+				if second == 0x80 && (third == 0x8e || third == 0x8f || third >= 0xaa && third <= 0xae) ||
+					second == 0x81 && third >= 0xa6 && third <= 0xa9 {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 // beginsKey finds the header of a PEM private key whose end is not on the same line.
 func beginsKey(content []byte) bool {
 	return bytes.Contains(content, []byte("-----BEGIN")) && bytes.Contains(content, []byte("PRIVATE KEY-----")) &&

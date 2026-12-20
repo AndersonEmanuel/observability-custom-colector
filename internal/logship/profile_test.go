@@ -8,6 +8,7 @@ import (
 	"os"
 	"runtime/metrics"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -17,6 +18,7 @@ import (
 	"andersonemanuel/log-sentinel-collector/internal/export"
 	"andersonemanuel/log-sentinel-collector/internal/inventory"
 	"andersonemanuel/log-sentinel-collector/internal/logprocess"
+	"andersonemanuel/log-sentinel-collector/internal/selfmetrics"
 )
 
 // TestProfilePipeline ships lines through the production path (stream reading, processing,
@@ -45,7 +47,8 @@ func TestProfilePipeline(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	exporter, err := export.New(*settings.Export, slog.New(slog.DiscardHandler))
+	registry := selfmetrics.NewForCluster("profile", settings.Cluster)
+	exporter, err := export.NewWithSelfMetrics(*settings.Export, slog.New(slog.DiscardHandler), registry)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -64,6 +67,7 @@ func TestProfilePipeline(t *testing.T) {
 		t.Fatal(err)
 	}
 	shipper.SetExporter(exporter)
+	shipper.SetSelfMetrics(registry)
 	processor := logprocess.New(settings.Logs.Processing)
 	defer processor.Close()
 	shipper.SetProcessor(processor)
@@ -73,9 +77,31 @@ func TestProfilePipeline(t *testing.T) {
 	for processor.Counts().Kept < uint64(count) && time.Now().Before(deadline) {
 		time.Sleep(10 * time.Millisecond)
 	}
+	reached := processor.Counts().Kept == uint64(count)
 	stop()
+	exporter.Close()
 	elapsed, used := time.Since(begin), processCPU()-startCPU
-	t.Logf("%d lines kept, %d requests, %v wall, %v CPU, %.1f µs CPU per line", processor.Counts().Kept,
+	if !reached || processor.Counts().Kept != uint64(count) {
+		t.Fatalf("kept %d, expected %d before deadline", processor.Counts().Kept, count)
+	}
+	var report strings.Builder
+	if err := exporter.WriteMetrics(&report); err != nil {
+		t.Fatal(err)
+	}
+	delivered := float64(0)
+	for line := range strings.SplitSeq(report.String(), "\n") {
+		if strings.Contains(line, "export_sent_entries_total{") {
+			_, value, _ := strings.Cut(line, "} ")
+			delivered, err = strconv.ParseFloat(value, 64)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if delivered != float64(count) {
+		t.Fatalf("delivered %g, expected %d", delivered, count)
+	}
+	t.Logf("%d lines kept, %d requests, %v wall, %v CPU, %.3f µs CPU per line", processor.Counts().Kept,
 		received.Load(), elapsed, used, float64(used.Microseconds())/float64(count))
 }
 

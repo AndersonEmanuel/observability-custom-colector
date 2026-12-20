@@ -473,16 +473,16 @@ func each[T any, P interface {
 		if resourceReader.cycleContext.Err() != nil {
 			return complete
 		}
+		var staged []*T
 		skipped := resourceReader.client.skipped
 		path := base + "/namespaces/" + url.PathEscape(namespace) + "/" + kind
 		_, err := listNamespace(resourceReader.cycleContext, resourceReader.client, kind, path, nil, func(object *T) {
 			in, name := P(object).identity()
-			if !telemetry.ValidName(name) || in != namespace || resourceReader.items >= resourceReader.client.maxItems {
+			if !telemetry.ValidName(name) || in != namespace || resourceReader.items+len(staged) >= resourceReader.client.maxItems {
 				resourceReader.client.skipped++
 				return
 			}
-			resourceReader.items++
-			keep(object)
+			staged = append(staged, object)
 		}, &resourceReader.client.skipped)
 		if failure, ok := errors.AsType[*Error](err); ok {
 			if failure.Reason != "http_404" { // 404: the cluster does not have this API
@@ -490,7 +490,13 @@ func each[T any, P interface {
 			}
 			continue
 		}
-		complete[namespace] = err == nil && skipped == resourceReader.client.skipped
+		if err == nil {
+			for _, object := range staged {
+				keep(object)
+			}
+			resourceReader.items += len(staged)
+			complete[namespace] = skipped == resourceReader.client.skipped
+		}
 	}
 	return complete
 }

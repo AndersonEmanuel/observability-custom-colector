@@ -8,6 +8,7 @@ import (
 	"io"
 	"strconv"
 	"strings"
+	"time"
 
 	"andersonemanuel/log-sentinel-collector/internal/selfmetrics"
 )
@@ -15,6 +16,9 @@ import (
 // watchReadSize is the buffer of one watch stream. An event longer than it is assembled in parts,
 // within the event and buffer limits.
 const watchReadSize = 32 << 10
+
+// maxPrematureEnds is how many short empty watches in a row make a source be listed again.
+const maxPrematureEnds = 3
 
 var errEventTooLarge = errors.New("watch event too large")
 
@@ -43,9 +47,11 @@ func (discovery *Discovery) watch(parent context.Context, input *source) (int, e
 		return 0, err
 	}
 	defer func() { _ = body.Close() }()
+	// An accepted watch does not make the cache authoritative by itself: the server may replay
+	// changes since the version, and a broken proxy may answer 200 and end at once.
 	discovery.mutex.Lock()
 	input.streaming, input.failed = true, false
-	input.authoritativeAt = discovery.now()
+	started := discovery.now()
 	discovery.mutex.Unlock()
 	defer func() {
 		discovery.mutex.Lock()
@@ -57,9 +63,7 @@ func (discovery *Discovery) watch(parent context.Context, input *source) (int, e
 	for {
 		raw, err := discovery.frame(reader)
 		if errors.Is(err, io.EOF) && len(raw) == 0 {
-			discovery.mutex.Lock()
-			input.authoritativeAt = discovery.now()
-			discovery.mutex.Unlock()
+			discovery.ended(input, applied, started)
 			return applied, nil
 		}
 		if err != nil {
@@ -72,6 +76,24 @@ func (discovery *Discovery) watch(parent context.Context, input *source) (int, e
 			return applied, err
 		}
 		applied++
+	}
+}
+
+// ended records the clean end of a watch that applied events and started at started. Only a stream
+// that applied an event or bookmark, or stayed open healthyWatch, shows that the cache matches the
+// cluster. A short empty one does not; after maxPrematureEnds of them in a row, the source is
+// listed again instead of resumed.
+func (discovery *Discovery) ended(input *source, applied int, started time.Time) {
+	discovery.mutex.Lock()
+	defer discovery.mutex.Unlock()
+	now := discovery.now()
+	if applied > 0 || now.Sub(started) >= healthyWatch {
+		input.authoritativeAt, input.prematureEnds = now, 0
+		return
+	}
+	input.prematureEnds++
+	if input.prematureEnds >= maxPrematureEnds {
+		input.version, input.prematureEnds = "", 0
 	}
 }
 
@@ -196,7 +218,8 @@ func (discovery *Discovery) store(input *source, name string, object cachedObjec
 	budget := discovery.budgets[input.kind]
 	count := len(input.objects)
 	othersReserved := budget.reserved - budget.unused(count)
-	fits := discovery.cacheBytes-old.size+object.size <= discovery.options.CacheBytes
+	// The room reserved by lists in progress is not free.
+	fits := discovery.cacheBytes+discovery.pendingBytes-old.size+object.size <= discovery.options.CacheBytes
 	if !known && !budget.allows(count, budget.count-count, othersReserved, discovery.client.maxItems) || !fits {
 		discovery.skipped++
 		input.truncated = true

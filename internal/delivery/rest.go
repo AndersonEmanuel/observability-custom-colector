@@ -129,6 +129,11 @@ func (rest *REST) post(requestContext context.Context, body []byte) (int, time.D
 		return 0, -1
 	}
 	defer func() { _ = response.Body.Close() }()
+	if response.StatusCode < 200 {
+		// After 101 the body is the upgraded connection, outside the request's timeout: a peer
+		// that then stays silent would block a read for good, so it is closed unread.
+		return response.StatusCode, -1
+	}
 	_, _ = io.CopyN(io.Discard, response.Body, 64*1024) // lets the connection be reused
 	return response.StatusCode, retryAfter(response.Header.Get("Retry-After"))
 }

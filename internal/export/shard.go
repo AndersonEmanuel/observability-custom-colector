@@ -323,37 +323,57 @@ func without(items, removed []*fragment) []*fragment {
 
 // removeRecords deletes terminal disk records and frees their space, outside of a batch.
 func (exporter *Exporter) removeRecords(current *shard, items []*fragment) {
-	target := current.owner
+	removed := exporter.acknowledge(current, items)
 	current.mu.Lock()
-	for _, item := range items {
+	for _, item := range removed {
 		current.bytes -= item.physical
 		current.items--
 	}
 	current.mu.Unlock()
-	for _, item := range items {
-		if current.disk.remove(item) != nil {
-			target.metrics.add(&target.metrics.acknowledgeFailures, 1)
-		} else {
-			target.metrics.add(&target.metrics.reclaimedBytes, item.physical)
-		}
-	}
 	exporter.capacityReleased()
 }
 
 // dispose ends a batch: its disk records are removed, its queue space is freed.
 func (exporter *Exporter) dispose(current *shard, batch []*fragment) {
-	target := current.owner
 	if current.disk != nil {
 		for _, item := range batch {
 			item.body = nil
-			if current.disk.remove(item) != nil {
-				target.metrics.add(&target.metrics.acknowledgeFailures, 1)
-			} else {
-				target.metrics.add(&target.metrics.reclaimedBytes, item.physical)
-			}
 		}
+		batch = exporter.acknowledge(current, batch)
 	}
 	current.release(exporter, batch)
+}
+
+// acknowledge removes the disk records of terminal fragments and returns those whose file is gone.
+// A file that cannot be removed stays charged to the queue, so that QUEUE_MAX_SIZE still bounds the
+// directory, and its removal is retried with the WAL backoff (50ms to 30s) until it succeeds or
+// the hard stop. A record left on disk then is sent again at the next start.
+func (exporter *Exporter) acknowledge(current *shard, items []*fragment) []*fragment {
+	target := current.owner
+	removed := make([]*fragment, 0, len(items))
+	delay := minimumStorageBackoff
+	for {
+		var failed []*fragment
+		for _, item := range items {
+			err := current.disk.remove(item)
+			if errors.Is(err, errStorage) {
+				target.metrics.add(&target.metrics.acknowledgeFailures, 1)
+				failed = append(failed, item)
+				continue
+			}
+			if err != nil {
+				// The file is gone; only the durability of its removal is in doubt.
+				target.metrics.add(&target.metrics.acknowledgeFailures, 1)
+			}
+			target.metrics.add(&target.metrics.reclaimedBytes, item.physical)
+			removed = append(removed, item)
+		}
+		if len(failed) == 0 || !sleep(exporter.hard, delay) {
+			return removed
+		}
+		items = failed
+		delay = min(delay*2, maximumStorageBackoff)
+	}
 }
 
 func (exporter *Exporter) succeeded(target *destination, count int) {

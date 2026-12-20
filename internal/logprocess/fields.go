@@ -23,28 +23,39 @@ type fieldValues struct {
 
 func newFieldSet(settings config.LogsProcessing) fieldSet {
 	set := fieldSet{index: map[string]int{}}
-	add := func(name, sourceKey string) {
+	add := func(name string, sourceSensitive bool) {
 		if _, duplicate := set.index[name]; duplicate {
 			return
 		}
 		set.index[name] = len(set.names)
 		set.names = append(set.names, name)
-		set.sensitive = append(set.sensitive, telemetry.SensitiveName(name) || telemetry.SensitiveName(sourceKey))
+		set.sensitive = append(set.sensitive, telemetry.SensitiveName(name) || sourceSensitive)
 	}
 	for _, mapping := range settings.JSON.Fields {
-		add(mapping.Name, mapping.Source[strings.LastIndexByte(mapping.Source, '.')+1:])
+		add(mapping.Name, sensitivePath(mapping.Source))
 	}
 	for _, mapping := range settings.Logfmt.Fields {
-		add(mapping.Name, mapping.Source)
+		add(mapping.Name, telemetry.SensitiveName(mapping.Source))
 	}
 	if settings.Regex.Expression != nil {
 		for _, name := range settings.Regex.Expression.SubexpNames()[1:] {
 			if name != "" {
-				add(name, name)
+				add(name, false)
 			}
 		}
 	}
 	return set
+}
+
+// sensitivePath reports whether any key of a dotted JSON path names a credential: the value of
+// credentials.value is as secret as the value of password.
+func sensitivePath(source string) bool {
+	for component := range strings.SplitSeq(source, ".") {
+		if telemetry.SensitiveName(component) {
+			return true
+		}
+	}
+	return false
 }
 
 func (set fieldSet) newValues() *fieldValues {

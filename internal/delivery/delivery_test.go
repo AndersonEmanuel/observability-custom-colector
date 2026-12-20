@@ -287,3 +287,33 @@ func TestBufferFrontRefusesAnOversizedCompressedBatch(t *testing.T) {
 		t.Fatal("an oversized compressed batch was accepted")
 	}
 }
+
+// upgradedConnection answers 101 and records whether its body, the upgraded connection, was read.
+type upgradedConnection struct{ read, closed bool }
+
+func (connection *upgradedConnection) RoundTrip(*http.Request) (*http.Response, error) {
+	return &http.Response{StatusCode: http.StatusSwitchingProtocols, Header: http.Header{}, Body: connection}, nil
+}
+
+func (connection *upgradedConnection) Read([]byte) (int, error) {
+	connection.read = true
+	return 0, io.EOF
+}
+
+func (connection *upgradedConnection) Close() error {
+	connection.closed = true
+	return nil
+}
+
+func TestSecurityUpgradedConnectionIsClosedUnread(t *testing.T) {
+	rest := newHTTP("http://localhost", secretFile(t, "token"), 1, false)
+	connection := new(upgradedConnection)
+	rest.client.Transport = connection
+	status, _ := rest.post(t.Context(), nil)
+	if status != http.StatusSwitchingProtocols || connection.read || !connection.closed {
+		t.Fatal("an upgraded connection must be closed without reading from it")
+	}
+	if result, reason := rest.Send(t.Context(), nil); result != Retry || reason != "http_101" {
+		t.Fatalf("101 gave %v %q", result, reason)
+	}
+}

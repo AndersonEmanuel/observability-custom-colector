@@ -528,7 +528,15 @@ func (environment lookup) export(settings *Settings) error {
 			return Destination{}, fmt.Errorf("%s must be true or false", allowName)
 		}
 		destination.AllowExternal = allowRaw == "true"
-		return delivery(destination, resolve, settingPrefix)
+		destination, err := delivery(destination, resolve, settingPrefix)
+		if err == nil && !destination.QueueBlockOnOverflow && signalOf(settingPrefix) == "TRACES" &&
+			settings.Traces != nil && settings.REST == nil && settings.Kafka == nil {
+			// Without a central instance the receiver answers the application once the destinations
+			// admitted its spans: a queue that drops them when full would acknowledge lost spans.
+			_, blockName := resolve("QUEUE_BLOCK_ON_OVERFLOW", "")
+			return Destination{}, fmt.Errorf("%s must be true for traces without a central instance", blockName)
+		}
+		return destination, err
 	}
 	signals := []struct {
 		word, singleURL, authorizationName, tenantName string

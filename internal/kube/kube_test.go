@@ -349,3 +349,54 @@ func TestNewClientNamesTheBrokenFile(t *testing.T) {
 		t.Errorf("got %v", err)
 	}
 }
+
+func TestFailedPagesReleaseTheItemCap(t *testing.T) {
+	client, _ := newTestClient(t, 1, func(writer http.ResponseWriter, request *http.Request) {
+		if request.URL.Query().Get("continue") != "" {
+			writer.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		namespace, next := "pay", ""
+		if strings.Contains(request.URL.Path, "/shop/") { // a first page, then a failure
+			namespace, next = "shop", "next"
+		}
+		_, _ = fmt.Fprintf(writer, `{"metadata":{"continue":%q},"items":[{"metadata":{"namespace":%q,"name":"one"},`+
+			`"containers":[{"name":"app","usage":{"memory":"1","cpu":"1"}}]}]}`, next, namespace)
+	})
+	usage, err := client.ReadUsage(t.Context(), client.namespaces)
+	if err != nil || len(usage.Usage) != 1 || !usage.Answered["pay"] || usage.Answered["shop"] || usage.Unavailable != 1 {
+		t.Errorf("usage %+v, %v", usage, err)
+	}
+	resources, err := client.ReadResources(t.Context(), []string{"jobs"})
+	if err != nil || len(resources.Jobs) != 1 || resources.Jobs[0].Namespace != "pay" {
+		t.Errorf("resources %+v, %v", resources, err)
+	}
+}
+
+func TestSecurityOversizedTypedItemIsSkipped(t *testing.T) {
+	expanding := `{"metadata":{"name":"expanding","namespace":"shop"},"containers":[` +
+		strings.Repeat(`{"name":"a"},`, maxItemEntries) + `{"name":"a"}]}`
+	client, _ := newTestClient(t, 10, func(writer http.ResponseWriter, _ *http.Request) {
+		_, _ = writer.Write([]byte(`{"items":[` + expanding + `,{"metadata":{"name":"small","namespace":"shop"},` +
+			`"containers":[{"name":"app","usage":{"memory":"1","cpu":"1"}}]}]}`))
+	})
+	usage, err := client.ReadUsage(t.Context(), []string{"shop"})
+	if err != nil || len(usage.Usage) != 1 || usage.Skipped != 1 || !usage.Answered["shop"] {
+		t.Errorf("usage %+v, %v", usage, err)
+	}
+}
+
+func TestWithinItemBoundsCountsStructureOnly(t *testing.T) {
+	text := strings.Repeat(`,{[\"`, maxItemEntries) // separators inside a string are text
+	cases := map[string]bool{
+		`{"a":"` + text + `"}`:                              true,
+		`[` + strings.Repeat("1,", maxItemEntries-1) + `1]`: true,
+		`[` + strings.Repeat("1,", maxItemEntries) + `1]`:   false,
+		`{"a":"` + strings.Repeat("x", maxItemBytes) + `"}`: false,
+	}
+	for raw, within := range cases {
+		if withinItemBounds([]byte(raw)) != within {
+			t.Errorf("%d bytes: want %v", len(raw), within)
+		}
+	}
+}

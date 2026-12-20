@@ -38,6 +38,7 @@ var (
 	queueChecksumTable = crc32.MakeTable(crc32.Castagnoli)
 	errCorrupt         = errors.New("corrupt record")
 	errStorage         = errors.New("storage failure") // temporary: the disk may recover
+	errDirectorySync   = errors.New("directory sync failure")
 	recordName         = regexp.MustCompile(`^record-[0-9]{20}$`)
 	legacyQueueName    = regexp.MustCompile(`^(logs|traces|metrics)-[0-9]$`)
 )
@@ -126,6 +127,13 @@ func openDestinationQueues(root, identity string, manifest []byte, shards int, s
 	}
 	backlog := false
 	for _, entry := range entries {
+		if entry.Name() == ".pending-manifest" {
+			// A manifest write that a crash interrupted; writeAtomically needs the name free.
+			if !entry.Type().IsRegular() || os.Remove(filepath.Join(directory, entry.Name())) != nil {
+				return nil, nil, 0, errors.New(setting + " cannot remove an unfinished manifest")
+			}
+			continue
+		}
 		number, isShard := strings.CutPrefix(entry.Name(), "shard-")
 		if !isShard {
 			continue
@@ -342,15 +350,16 @@ func (queue *diskQueue) read(item *fragment) ([]byte, error) {
 	return raw[recordHeaderBytes:end], nil
 }
 
-// remove acknowledges a record. A missing file is already acknowledged.
+// remove acknowledges a record. A missing file is already acknowledged. errStorage means that the
+// file is still there; errDirectorySync that it is gone but its removal may not survive a crash.
 func (queue *diskQueue) remove(item *fragment) error {
 	queue.mu.Lock()
 	defer queue.mu.Unlock()
 	if err := os.Remove(queue.path(item.sequence)); err != nil && !os.IsNotExist(err) {
 		return errStorage
 	}
-	if queue.syncDirectory {
-		return syncDirectory(queue.directory)
+	if queue.syncDirectory && syncDirectory(queue.directory) != nil {
+		return errDirectorySync
 	}
 	return nil
 }

@@ -109,6 +109,26 @@ func MaskExpressions(text string, expressions []*regexp.Regexp) (string, int) {
 	return text, replaced
 }
 
+// ReplaceLiteral replaces every match of expression with value, under the same bound as
+// MaskSecrets. A replacement that would grow the text beyond the bound stops writing and returns
+// Redacted, so that a short text with many matches never builds a large string.
+func ReplaceLiteral(text string, expression *regexp.Regexp, value string) string {
+	text = cut(text, maxMaskInput)
+	length, exceeded := len(text), false
+	replaced := expression.ReplaceAllStringFunc(text, func(match string) string {
+		length += len(value) - len(match)
+		if exceeded || length > maxMaskInput {
+			exceeded = true
+			return ""
+		}
+		return value
+	})
+	if exceeded {
+		return Redacted
+	}
+	return replaced
+}
+
 // providerLiterals are the fixed starts of the provider tokens: a text without any of them cannot
 // match the provider expression.
 var providerLiterals = []string{"AKIA", "ASIA", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_",

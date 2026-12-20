@@ -3,6 +3,7 @@ package logprocess
 import (
 	"encoding/json"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -114,6 +115,49 @@ func TestJSONMalformedKeptOrDropped(t *testing.T) {
 	}
 	if counts := processor.Counts(); counts.Dropped[reasonMalformed] != 1 || counts.ParseFailures[formatJSON] != 1 {
 		t.Fatalf("%+v", counts)
+	}
+}
+
+func TestSecurityNestedCredentialPathIsRedacted(t *testing.T) {
+	settings := defaults()
+	settings.JSON.Fields = []config.FieldMapping{{Name: "message", Source: "credentials.value"}, {Name: "nested", Source: "auth.password.current"}}
+	settings.OutputSource = "message"
+	settings.Attributes = []config.FieldMapping{{Name: "inner", Source: "nested"}}
+	output := New(settings).Process([]otlp.LogRecord{record(`{"credentials":{"value":"super-secret-value"},"auth":{"password":{"current":"other-secret-value"}}}`)}, shopResource)
+	if len(output) != 1 || output[0].Body.StringValue != "[REDACTED]" {
+		t.Fatalf("%q", bodies(output))
+	}
+	for _, attribute := range output[0].Attributes {
+		if strings.Contains(attribute.Value.StringValue, "secret-value") {
+			t.Fatalf("attribute %q kept a credential", attribute.Key)
+		}
+	}
+}
+
+func TestSecurityReplacementCannotGrowBeyondTheMaskingBound(t *testing.T) {
+	settings := defaults()
+	settings.Replace = &config.Replacement{Expression: regexp.MustCompile(`.`), Value: strings.Repeat("y", 128)}
+	processor := New(settings)
+	body := strings.Repeat("x", 8*1024)
+	processor.Process([]otlp.LogRecord{record(body)}, shopResource) // warm up
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	output := processor.Process([]otlp.LogRecord{record(body)}, shopResource)
+	runtime.ReadMemStats(&after)
+	if len(output) != 1 {
+		t.Fatalf("%d records", len(output))
+	}
+	if output[0].Body.StringValue != "[REDACTED]" {
+		t.Fatalf("body of %d bytes", len(output[0].Body.StringValue))
+	}
+	if allocated := after.TotalAlloc - before.TotalAlloc; allocated > 256*1024 {
+		t.Fatalf("one 8 KiB record allocated %d bytes", allocated)
+	}
+	// A replacement that stays within the bound is applied.
+	settings.Replace = &config.Replacement{Expression: regexp.MustCompile(`\s{2,}`), Value: " "}
+	if output := New(settings).Process([]otlp.LogRecord{record("a    b")}, shopResource); output[0].Body.StringValue != "a b" {
+		t.Fatalf("%q", output[0].Body.StringValue)
 	}
 }
 

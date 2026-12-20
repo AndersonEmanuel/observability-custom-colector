@@ -181,13 +181,20 @@ Isolation and bounds:
   and may use what the others leave free. Objects past the cap, or past
   `COLLECTOR_KUBERNETES_DISCOVERY_MAX_CACHE_SIZE` (the projection kept, not the object sent), are
   skipped and counted (`kubernetes_objects_skipped_total{reason="capacity"}`), never read as
-  deletions, and the snapshot is marked incomplete (`collection_complete` is 0).
+  deletions, and the snapshot is marked incomplete (`collection_complete` is 0). Lists that run
+  together reserve the cache bytes they stage, so together they never pass the cache size, and each
+  is checked again against the object cap when it is swapped in.
+- One object of a list or watch larger than 1 MiB, or with more than 32,768 array elements and
+  object fields, is skipped and counted before it is decoded. An object that does not end within
+  2 MiB breaks the page, like a cut response: the source keeps its last state.
 - A watch event longer than `COLLECTOR_KUBERNETES_WATCH_MAX_EVENT_SIZE`, or events being read over
   `COLLECTOR_KUBERNETES_WATCH_MAX_BUFFER_SIZE` across every stream, end the watch. An object with an
   invalid name, another namespace or wrong field types is skipped and counted; its older copy is
   removed.
 - The pods of a namespace identify trace addresses only while fresh: while its watch is open, or
-  for `COLLECTOR_KUBERNETES_INVENTORY_MAX_AGE` after its last list. Past that, the address is not
+  for `COLLECTOR_KUBERNETES_INVENTORY_MAX_AGE` after its last list, event, bookmark or a watch that
+  ended cleanly after at least 30 seconds. A watch that ends at once without an event confirms
+  nothing; after three in a row the source is listed again. Past that age, the address is not
   attributed, and the sampling cycle leaves the namespace out until it is confirmed again.
 - `COLLECTOR_KUBERNETES_LABEL_SELECTOR` and `COLLECTOR_KUBERNETES_FIELD_SELECTOR` are sent with the
   pod lists and watches only: the owners of a pod do not carry its labels.
@@ -196,7 +203,9 @@ Isolation and bounds:
 
 Every `COLLECTOR_METRICS_INTERVAL` the cycle reads the discovery cache, which costs no request,
 and metrics-server, which has no watch. A metrics-server failure in one namespace costs only that
-namespace (`namespaces_metrics_unavailable`). With a central instance, a separate sender drains the
+namespace (`namespaces_metrics_unavailable`). The metrics-server read of one cycle has one
+interval at most, over every namespace: the namespaces answered by then are kept, the others have
+unknown usage for that cycle. With a central instance, a separate sender drains the
 batches: a slow REST or Kafka destination delays neither discovery nor sampling. At most 64
 batches wait for the sender; past that the oldest is dropped and counted.
 
@@ -388,7 +397,8 @@ Alloy has the setting:
 - **Permissions.** A 403 releases the stream; it is tried again after a minute, so a repaired
   RoleBinding needs no restart. A 404 is tried again after 10 seconds while the pod is listed.
 - **Restarts.** When the restart count of a container rises, the end of the previous run (at most
-  256 KiB) is read first, from the position, then the new run. More than one restart between two
+  256 KiB) is read first, from the position, then the new run from its start: the timestamps and
+  an unfinished private key of the previous run do not apply to it. More than one restart between two
   looks is counted in `log_missed_restarts_total`: Kubernetes keeps only the last previous run.
 - **More containers than `COLLECTOR_LOGS_MAX_STREAMS`.** Alloy has no such limit. Here, when
   containers wait for a slot, the oldest streams (open for 30 seconds at least) give their slot,
@@ -409,7 +419,8 @@ Alloy has the setting:
   private key are never sent: the header line becomes `[REDACTED]` and the following lines are
   dropped until the end line, also across records, reconnects and restarts of the collector. A key
   without an end line ends at the first line that cannot be part of a key, or after 256 lines
-  (`log_private_keys_unterminated_total`).
+  (`log_private_keys_unterminated_total`). Terminal escapes and control characters are removed
+  from a line before these checks, so colors cannot hide a key.
 - **Batches and backpressure.** Records wait in a queue bounded by 4,096 items and
   `COLLECTOR_LOGS_BUFFER_MAX_SIZE`. One batcher groups them by container and sends a batch when its
   JSON reaches `COLLECTOR_LOGS_MAX_SIZE` or 5,000 records, or 1 second after its first record (like
@@ -459,7 +470,8 @@ each step is switched on by its settings. With no setting, only the steps marked
    `JSON_MAX_DEPTH`, with more members than `JSON_MAX_FIELDS`, or with trailing text is malformed:
    counted, and kept unless `JSON_DROP_MALFORMED=true`. Logfmt reads at most 256 pairs; the
    fields decoded before a malformed pair are kept. A field whose name or key names a credential
-   (`password`, `token`, `secret`, `api_key`...) holds `[REDACTED]`, never its value.
+   (`password`, `token`, `secret`, `api_key`...) holds `[REDACTED]`, never its value; for a JSON
+   path, any of its keys counts (`credentials.value` is redacted).
    Fields feed severity, time, drop rules, the body and record attributes.
 4. **Severity** (mandatory): the first of `LEVEL_FIELDS` that a parser found, else the level that the
    reader detected. Known words (`trace`, `debug`, `info`, `notice`, `warn`, `error`, `fatal`,
@@ -484,14 +496,14 @@ each step is switched on by its settings. With no setting, only the steps marked
    workload, pod or container, at most `LIMIT_MAX_DISTINCT_LABELS` in all (a hard cap, unlike
    Alloy); a record without that label is not limited. Application fields can never be the key.
 9. **Body**: with `OUTPUT_SOURCE`, a present, non-empty field replaces the body.
-10. **Masking**: `REPLACE_EXPRESSION` (literal value), then `REDACT_<n>_EXPRESSION`, then the Luhn
-    check, then the mandatory masking, which has the last word, also on decoded JSON escapes. It
-    redacts whole values (never a share, a prefix or a hash, unlike Alloy's 80% default): private
-    keys, provider tokens (AWS, GitHub, GitLab, Slack, npm, PyPI, Google, Stripe, SendGrid,
-    DigitalOcean, Vault), webhook URLs, JWTs, `Bearer` and `Basic` values, URL credentials,
-    `key=value` and `"key": value` credentials, and e-mail addresses. A value that opens an object
-    or a list after a credential key is redacted to the end of the text. A record left empty is
-    dropped.
+10. **Masking**: `REPLACE_EXPRESSION` (literal value; a body that the replacement would grow beyond
+    16 KiB becomes `[REDACTED]`), then `REDACT_<n>_EXPRESSION`, then the Luhn check, then the
+    mandatory masking, which has the last word, also on decoded JSON escapes. It redacts whole
+    values (never a share, a prefix or a hash, unlike Alloy's 80% default): private keys, provider
+    tokens (AWS, GitHub, GitLab, Slack, npm, PyPI, Google, Stripe, SendGrid, DigitalOcean, Vault),
+    webhook URLs, JWTs, `Bearer` and `Basic` values, URL credentials, `key=value` and
+    `"key": value` credentials, and e-mail addresses. A value that opens an object or a list after a
+    credential key is redacted to the end of the text. A record left empty is dropped.
 
 11. **Record attributes and correlation**. The collector masks each field independently and removes
     control characters. By default it exports safe extracted fields in parser declaration order.
@@ -633,8 +645,9 @@ the last cycle, and writes the cluster, namespace, workload and pod itself. So:
 
 Kept from a span: name, kind, times, status, up to 32 text attributes of 512 bytes, and the type and
 message of a recorded exception. Dropped: headers, cookies, bodies, query strings, bind values,
-tokens, message contents, arrays, links and other events. In database statements the values become
-`?`; for Redis and Memcached only the command is kept.
+tokens, credentials (any key that names one, such as `api-key`, `private_key` or `pwd`), message
+contents, arrays, links and other events. In database statements the values become `?`; for Redis
+and Memcached only the command is kept, up to the first whitespace character of any kind.
 
 HTTP traces use `/v1/traces` on `COLLECTOR_TRACES_PORT`. When enabled, OTLP/gRPC uses
 `COLLECTOR_TRACES_GRPC_PORT` and the unary `TraceService/Export` method; the HTTP listener does not
@@ -703,7 +716,8 @@ The receiver follows Grafana Alloy's `otelcol.receiver.otlp`, `otelcol.processor
   span, with at most `COLLECTOR_TRACES_BATCH_SEND_BATCH_MAX_SIZE` spans; the rest of a request goes
   to the next batch, and spans keep their own resource. Unlike Alloy, each request waits for the
   admission of the batches that hold its spans, so failures still reach the sender; the wait adds up
-  to the timeout. On shutdown the listeners close first, then the pending batch is sent.
+  to the timeout. On shutdown the listeners close first, then the pending batch is sent for at most 5s:
+  past that the batch being sent is cancelled and the requests still waiting get a retryable answer.
 - **Memory limiter.** With `COLLECTOR_TRACES_MEMORY_LIMITER_LIMIT` (or the percentage of the cgroup
   memory limit), the heap is sampled every check interval. Above the limit minus the spike limit,
   new trace requests get 503 or `UNAVAILABLE` before their body is read, and a garbage collection is
@@ -809,24 +823,32 @@ shards. The defaults of logs follow `loki.write`, those of traces Alloy's `otelc
 | Timeout | `10s` | `30s` | `30s` |
 | Backoff | dskit: 500ms to 5m, random in [d, 2d) | OTel: 5s x 1.5, jitter 0.5, at most 30s | as traces |
 | Attempts | `RETRY_MAX_RETRIES=10` attempts in total, no elapsed limit | until `RETRY_MAX_ELAPSED_TIME=5m` | as traces |
-| Retried statuses | 429 (`RETRY_ON_HTTP_429`), every 5xx, no answer | 429, 502, 503, 504, no answer | as traces |
+| Retried statuses | 260, 429 (`RETRY_ON_HTTP_429`), every 5xx, no answer | 429, 502, 503, 504, no answer | as traces |
 | Senders | `1` | `10` | `4` (round robin, metrics have no stream) |
 | Queue | `10MB`, 4096 batches | `4MB`, 1000 batches | `4MB`, 4096 batches |
 
 `Retry-After` on 429 and 503 can lengthen a wait up to `RETRY_MAX_INTERVAL`, never shorten it, so a
-server that answers `Retry-After: 0` cannot cause a loop faster than the backoff. A 413 is dropped as
-`batch_too_large`. An OTLP `partial_success` counts the refused records as dropped
-(`partial_rejection`) and is not retried; the server's message is never read into logs.
+server that answers `Retry-After: 0` cannot cause a loop faster than the backoff. A Loki request,
+its envelope included, never exceeds `BATCH_SIZE`. A 413 is dropped as `batch_too_large`. Loki
+answers 260 when its ingestion is blocked: for a logs destination this is not a success but a
+retried `ingester_error`, and a disk record is kept. An OTLP `partial_success` counts the refused
+records as dropped (`partial_rejection`) and is not retried; the server's message is never read
+into logs.
 
 **Admission.** `SubmitLogs(ctx, request)` and `SubmitTraces(ctx, request)` return nil only after every
 destination of the signal owns the data: in its memory queue, or written and fsynced to its disk
-queue. They block while a queue is full (`QUEUE_BLOCK_ON_OVERFLOW=true`), return `ctx.Err()` when
+queue. They block while a queue is full (`QUEUE_BLOCK_ON_OVERFLOW=true`; without a central instance a
+traces destination must keep it true, because the trace receiver answers the application on
+admission), return `ctx.Err()` when
 the context ends and `ErrClosed` after `Close`. When the request fits, the space of every
 destination is reserved at once, so a cancelled call leaves no destination with the data and a
 retry duplicates nothing. A request larger than a whole shard is admitted piece by piece; then a
-cancellation can leave the first destinations with it, as in Alloy. A record that cannot fit in a
-request is dropped as `batch_too_large`, and the call still returns nil for the rest. `Offer*` never
-block: a full queue drops the batch and counts `queue_is_full`.
+cancellation can leave the first destinations with it, as in Alloy. Whatever the call returns, no
+space stays reserved for data that no destination took. The admission time of a record, from which
+`BATCH_WAIT` and `WAL_MAX_SEGMENT_AGE` count, is taken when it enters the queue or its disk write
+starts, after any wait for space. A record that cannot fit in a request is dropped as
+`batch_too_large`, and the call still returns nil for the rest. `Offer*` never block: a full
+queue drops the batch and counts `queue_is_full`.
 
 **Disk queue.** With a `QUEUE_DIRECTORY` each destination keeps
 `<directory>/<signal>-<identity>/shard-<n>/record-<sequence>`: one file per admitted batch, written
@@ -840,7 +862,10 @@ previous settings until the queue is empty or remove the subdirectory. A queue d
 earlier collector version is refused the same way. Unlike Alloy, a disk record is not discarded
 when its retries are exhausted: it is retried after `min(RETRY_MAX_INTERVAL, 1m)` until it is
 delivered or older than `WAL_MAX_SEGMENT_AGE`. A damaged record is removed and counted as `corrupt`;
-a read error that may pass keeps it.
+a read error that may pass keeps it. A delivered record whose file cannot be deleted still counts
+toward `QUEUE_MAX_SIZE` and `QUEUE_MAX_ITEMS`; its deletion is retried from 50ms to 30s until it
+succeeds or the collector stops (`_wal_ack_failures_total` counts each failure), and a file left
+then is sent again at the next start. A `.pending-manifest` left by a crash is removed at start.
 
 **Memory.** Each queue keeps its own bound, as in Alloy. The optional
 `COLLECTOR_EXPORT_MEMORY_MAX_SIZE` also bounds what every destination together can hold: the memory
@@ -849,8 +874,8 @@ when the configured queues need more.
 
 **Shutdown.** `Close` stops admission (waiting Submit calls return `ErrClosed`), lets every shard send
 what is queued without waiting for `BATCH_WAIT`, for up to the longest `QUEUE_DRAIN_TIMEOUT`, then
-cancels the running requests. Disk records stay for the next start; what remains in memory is
-counted as `shutdown_timeout`.
+cancels the running requests; with `QUEUE_DRAIN_TIMEOUT=0s` it cancels them at once. Disk records
+stay for the next start; what remains in memory is counted as `shutdown_timeout`.
 
 **Metrics.** `Exporter.WriteMetrics` writes, per signal and endpoint index:
 `log_sentinel_collector_export_sent_entries_total`, `_sent_bytes_total`, `_dropped_entries_total` and
@@ -874,7 +899,7 @@ indexed `ALLOW_EXTERNAL=true` without it fails at startup.
 | `COLLECTOR_EXPORT_NAME` | `export.name` | none | 1 to 128 printable ASCII characters, no spaces | Shared value. Stable queue identity; without it the URL and tenant identify the disk queue. |
 | `COLLECTOR_EXPORT_QUEUE_MAX_ITEMS` | `export.queue-max-items` | 4096 logs, 1000 traces, 4096 metrics | integer 1 to 16384 | Shared value. Queued batches per destination, split evenly between its senders. |
 | `COLLECTOR_EXPORT_QUEUE_DRAIN_TIMEOUT` | `export.queue-drain-timeout` | 15s | duration from 0s to 5m | Shared value. How long Close keeps sending queued data before it cancels. |
-| `COLLECTOR_EXPORT_QUEUE_BLOCK_ON_OVERFLOW` | `export.queue-block-on-overflow` | true | true or false | Shared value. A full queue blocks SubmitLogs/SubmitTraces; false drops and counts queue_is_full. |
+| `COLLECTOR_EXPORT_QUEUE_BLOCK_ON_OVERFLOW` | `export.queue-block-on-overflow` | true | true or false | Shared value. A full queue blocks SubmitLogs/SubmitTraces; false drops and counts queue_is_full. Refused for traces without a central instance. |
 | `COLLECTOR_EXPORT_WAL_ENABLED` | `export.wal-enabled` | QUEUE_DIRECTORY is set | true or false, matching QUEUE_DIRECTORY | Shared value. Alloy name for the disk queue; must agree with QUEUE_DIRECTORY. |
 | `COLLECTOR_EXPORT_WAL_MAX_SEGMENT_AGE` | `export.wal-max-segment-age` | 1h | duration from 1m to 720h | Shared value. Disk records older than this are dropped as expired. |
 | `COLLECTOR_EXPORT_ENABLE_HTTP2` | `export.enable-http2` | true | true or false | Shared value. Negotiate HTTP/2 over TLS. |
@@ -958,7 +983,7 @@ indexed `ALLOW_EXTERNAL=true` without it fails at startup.
 | `COLLECTOR_TRACES_EXPORT_NAME` | `traces.export.name` | none | 1 to 128 printable ASCII characters, no spaces | Stable queue identity; without it the URL and tenant identify the disk queue. |
 | `COLLECTOR_TRACES_EXPORT_QUEUE_MAX_ITEMS` | `traces.export.queue-max-items` | 1000 | integer 1 to 16384 | Queued batches per destination, split evenly between its senders. |
 | `COLLECTOR_TRACES_EXPORT_QUEUE_DRAIN_TIMEOUT` | `traces.export.queue-drain-timeout` | 15s | duration from 0s to 5m | How long Close keeps sending queued data before it cancels. |
-| `COLLECTOR_TRACES_EXPORT_QUEUE_BLOCK_ON_OVERFLOW` | `traces.export.queue-block-on-overflow` | true | true or false | A full queue blocks SubmitLogs/SubmitTraces; false drops and counts queue_is_full. |
+| `COLLECTOR_TRACES_EXPORT_QUEUE_BLOCK_ON_OVERFLOW` | `traces.export.queue-block-on-overflow` | true | true or false | A full queue blocks SubmitLogs/SubmitTraces; false drops and counts queue_is_full. Must be true without a central instance. |
 | `COLLECTOR_TRACES_EXPORT_WAL_ENABLED` | `traces.export.wal-enabled` | QUEUE_DIRECTORY is set | true or false, matching QUEUE_DIRECTORY | Alloy name for the disk queue; must agree with QUEUE_DIRECTORY. |
 | `COLLECTOR_TRACES_EXPORT_WAL_MAX_SEGMENT_AGE` | `traces.export.wal-max-segment-age` | 1h | duration from 1m to 720h | Disk records older than this are dropped as expired. |
 | `COLLECTOR_TRACES_EXPORT_ENABLE_HTTP2` | `traces.export.enable-http2` | true | true or false | Negotiate HTTP/2 over TLS. |
@@ -967,7 +992,7 @@ indexed `ALLOW_EXTERNAL=true` without it fails at startup.
 | `COLLECTOR_TRACES_EXPORT_0_NAME` | `traces.export[0].name` | signal/shared value | 1 to 128 printable ASCII characters, no spaces | First traces destination: stable queue identity; without it the URL and tenant identify the disk queue. |
 | `COLLECTOR_TRACES_EXPORT_0_QUEUE_MAX_ITEMS` | `traces.export[0].queue-max-items` | signal/shared value | integer 1 to 16384 | First traces destination: queued batches per destination, split evenly between its senders. |
 | `COLLECTOR_TRACES_EXPORT_0_QUEUE_DRAIN_TIMEOUT` | `traces.export[0].queue-drain-timeout` | signal/shared value | duration from 0s to 5m | First traces destination: how long Close keeps sending queued data before it cancels. |
-| `COLLECTOR_TRACES_EXPORT_0_QUEUE_BLOCK_ON_OVERFLOW` | `traces.export[0].queue-block-on-overflow` | signal/shared value | true or false | First traces destination: a full queue blocks SubmitLogs/SubmitTraces; false drops and counts queue_is_full. |
+| `COLLECTOR_TRACES_EXPORT_0_QUEUE_BLOCK_ON_OVERFLOW` | `traces.export[0].queue-block-on-overflow` | signal/shared value | true or false | First traces destination: a full queue blocks SubmitLogs/SubmitTraces; false drops and counts queue_is_full. Must be true without a central instance. |
 | `COLLECTOR_TRACES_EXPORT_0_WAL_ENABLED` | `traces.export[0].wal-enabled` | signal/shared value | true or false, matching QUEUE_DIRECTORY | First traces destination: alloy name for the disk queue; must agree with QUEUE_DIRECTORY. |
 | `COLLECTOR_TRACES_EXPORT_0_WAL_MAX_SEGMENT_AGE` | `traces.export[0].wal-max-segment-age` | signal/shared value | duration from 1m to 720h | First traces destination: disk records older than this are dropped as expired. |
 | `COLLECTOR_TRACES_EXPORT_0_ENABLE_HTTP2` | `traces.export[0].enable-http2` | signal/shared value | true or false | First traces destination: negotiate HTTP/2 over TLS. |
@@ -976,7 +1001,7 @@ indexed `ALLOW_EXTERNAL=true` without it fails at startup.
 | `COLLECTOR_TRACES_EXPORT_1_NAME` | `traces.export[1].name` | signal/shared value | 1 to 128 printable ASCII characters, no spaces | Second traces destination: stable queue identity; without it the URL and tenant identify the disk queue. |
 | `COLLECTOR_TRACES_EXPORT_1_QUEUE_MAX_ITEMS` | `traces.export[1].queue-max-items` | signal/shared value | integer 1 to 16384 | Second traces destination: queued batches per destination, split evenly between its senders. |
 | `COLLECTOR_TRACES_EXPORT_1_QUEUE_DRAIN_TIMEOUT` | `traces.export[1].queue-drain-timeout` | signal/shared value | duration from 0s to 5m | Second traces destination: how long Close keeps sending queued data before it cancels. |
-| `COLLECTOR_TRACES_EXPORT_1_QUEUE_BLOCK_ON_OVERFLOW` | `traces.export[1].queue-block-on-overflow` | signal/shared value | true or false | Second traces destination: a full queue blocks SubmitLogs/SubmitTraces; false drops and counts queue_is_full. |
+| `COLLECTOR_TRACES_EXPORT_1_QUEUE_BLOCK_ON_OVERFLOW` | `traces.export[1].queue-block-on-overflow` | signal/shared value | true or false | Second traces destination: a full queue blocks SubmitLogs/SubmitTraces; false drops and counts queue_is_full. Must be true without a central instance. |
 | `COLLECTOR_TRACES_EXPORT_1_WAL_ENABLED` | `traces.export[1].wal-enabled` | signal/shared value | true or false, matching QUEUE_DIRECTORY | Second traces destination: alloy name for the disk queue; must agree with QUEUE_DIRECTORY. |
 | `COLLECTOR_TRACES_EXPORT_1_WAL_MAX_SEGMENT_AGE` | `traces.export[1].wal-max-segment-age` | signal/shared value | duration from 1m to 720h | Second traces destination: disk records older than this are dropped as expired. |
 | `COLLECTOR_TRACES_EXPORT_1_ENABLE_HTTP2` | `traces.export[1].enable-http2` | signal/shared value | true or false | Second traces destination: negotiate HTTP/2 over TLS. |
@@ -985,7 +1010,7 @@ indexed `ALLOW_EXTERNAL=true` without it fails at startup.
 | `COLLECTOR_TRACES_EXPORT_2_NAME` | `traces.export[2].name` | signal/shared value | 1 to 128 printable ASCII characters, no spaces | Third traces destination: stable queue identity; without it the URL and tenant identify the disk queue. |
 | `COLLECTOR_TRACES_EXPORT_2_QUEUE_MAX_ITEMS` | `traces.export[2].queue-max-items` | signal/shared value | integer 1 to 16384 | Third traces destination: queued batches per destination, split evenly between its senders. |
 | `COLLECTOR_TRACES_EXPORT_2_QUEUE_DRAIN_TIMEOUT` | `traces.export[2].queue-drain-timeout` | signal/shared value | duration from 0s to 5m | Third traces destination: how long Close keeps sending queued data before it cancels. |
-| `COLLECTOR_TRACES_EXPORT_2_QUEUE_BLOCK_ON_OVERFLOW` | `traces.export[2].queue-block-on-overflow` | signal/shared value | true or false | Third traces destination: a full queue blocks SubmitLogs/SubmitTraces; false drops and counts queue_is_full. |
+| `COLLECTOR_TRACES_EXPORT_2_QUEUE_BLOCK_ON_OVERFLOW` | `traces.export[2].queue-block-on-overflow` | signal/shared value | true or false | Third traces destination: a full queue blocks SubmitLogs/SubmitTraces; false drops and counts queue_is_full. Must be true without a central instance. |
 | `COLLECTOR_TRACES_EXPORT_2_WAL_ENABLED` | `traces.export[2].wal-enabled` | signal/shared value | true or false, matching QUEUE_DIRECTORY | Third traces destination: alloy name for the disk queue; must agree with QUEUE_DIRECTORY. |
 | `COLLECTOR_TRACES_EXPORT_2_WAL_MAX_SEGMENT_AGE` | `traces.export[2].wal-max-segment-age` | signal/shared value | duration from 1m to 720h | Third traces destination: disk records older than this are dropped as expired. |
 | `COLLECTOR_TRACES_EXPORT_2_ENABLE_HTTP2` | `traces.export[2].enable-http2` | signal/shared value | true or false | Third traces destination: negotiate HTTP/2 over TLS. |
@@ -994,7 +1019,7 @@ indexed `ALLOW_EXTERNAL=true` without it fails at startup.
 | `COLLECTOR_TRACES_EXPORT_3_NAME` | `traces.export[3].name` | signal/shared value | 1 to 128 printable ASCII characters, no spaces | Fourth traces destination: stable queue identity; without it the URL and tenant identify the disk queue. |
 | `COLLECTOR_TRACES_EXPORT_3_QUEUE_MAX_ITEMS` | `traces.export[3].queue-max-items` | signal/shared value | integer 1 to 16384 | Fourth traces destination: queued batches per destination, split evenly between its senders. |
 | `COLLECTOR_TRACES_EXPORT_3_QUEUE_DRAIN_TIMEOUT` | `traces.export[3].queue-drain-timeout` | signal/shared value | duration from 0s to 5m | Fourth traces destination: how long Close keeps sending queued data before it cancels. |
-| `COLLECTOR_TRACES_EXPORT_3_QUEUE_BLOCK_ON_OVERFLOW` | `traces.export[3].queue-block-on-overflow` | signal/shared value | true or false | Fourth traces destination: a full queue blocks SubmitLogs/SubmitTraces; false drops and counts queue_is_full. |
+| `COLLECTOR_TRACES_EXPORT_3_QUEUE_BLOCK_ON_OVERFLOW` | `traces.export[3].queue-block-on-overflow` | signal/shared value | true or false | Fourth traces destination: a full queue blocks SubmitLogs/SubmitTraces; false drops and counts queue_is_full. Must be true without a central instance. |
 | `COLLECTOR_TRACES_EXPORT_3_WAL_ENABLED` | `traces.export[3].wal-enabled` | signal/shared value | true or false, matching QUEUE_DIRECTORY | Fourth traces destination: alloy name for the disk queue; must agree with QUEUE_DIRECTORY. |
 | `COLLECTOR_TRACES_EXPORT_3_WAL_MAX_SEGMENT_AGE` | `traces.export[3].wal-max-segment-age` | signal/shared value | duration from 1m to 720h | Fourth traces destination: disk records older than this are dropped as expired. |
 | `COLLECTOR_TRACES_EXPORT_3_ENABLE_HTTP2` | `traces.export[3].enable-http2` | signal/shared value | true or false | Fourth traces destination: negotiate HTTP/2 over TLS. |
@@ -1649,11 +1674,12 @@ collector crashes; non-Linux lock files are a development-only fallback.
 | --- | --- |
 | 2xx, or the Kafka acknowledgement | Delivered. |
 | 408, 425, 429, 500, 502, 503, 504 or no answer | Up to 4 attempts, honoring `Retry-After` up to 60 seconds; then it waits for the next cycle. |
-| 401, 403 and any other status | It waits for the next cycle: a credential is fixed outside the collector. |
+| 101, 401, 403 and any other status | It waits for the next cycle: a credential is fixed outside the collector. |
 | 400, 404, 409, 413, 415, 422, or a Kafka message too large | Dropped, so it does not block the ones behind it. |
 
-Waiting batches are compressed in memory. The oldest are dropped when they have waited longer than
-`COLLECTOR_DELIVERY_MAX_AGE` or when the buffer passes 16 MiB. A batch sent twice keeps its
+A 101 connection is closed without reading from it. Waiting batches are compressed in memory. The
+oldest are dropped when they have waited longer than `COLLECTOR_DELIVERY_MAX_AGE` or when the buffer
+passes 16 MiB. A batch sent twice keeps its
 `batch_id`, and the central instance stores it once.
 
 ## Security

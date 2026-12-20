@@ -106,3 +106,26 @@ func TestExportMemoryNeedsAnExportURL(t *testing.T) {
 		t.Fatalf("error %v", err)
 	}
 }
+
+func TestStandaloneTracesRequireBlockingAdmission(t *testing.T) {
+	for _, name := range []string{"COLLECTOR_EXPORT_QUEUE_BLOCK_ON_OVERFLOW", "COLLECTOR_TRACES_EXPORT_QUEUE_BLOCK_ON_OVERFLOW", "COLLECTOR_TRACES_EXPORT_0_QUEUE_BLOCK_ON_OVERFLOW"} {
+		environment := standaloneEnvironment()
+		environment["COLLECTOR_TRACES_ENABLED"] = "true"
+		environment["COLLECTOR_TRACES_EXPORT_0_URL"] = "https://tempo.example/v1/traces"
+		environment[name] = "false"
+		if _, err := loadMap(environment); err == nil || !strings.Contains(err.Error(), name) || strings.Contains(err.Error(), "false") {
+			t.Errorf("%s: %v", name, err)
+		}
+		environment["COLLECTOR_TRACES_EXPORT_0_QUEUE_BLOCK_ON_OVERFLOW"] = "true"
+		if _, err := loadMap(environment); err != nil {
+			t.Fatal(err)
+		}
+	}
+	environment := standaloneEnvironment()
+	environment["COLLECTOR_TRACES_ENABLED"] = "true"
+	environment["COLLECTOR_TRACES_EXPORT_URL"] = "https://tempo.example/v1/traces"
+	environment["COLLECTOR_METRICS_EXPORT_QUEUE_BLOCK_ON_OVERFLOW"] = "false"
+	if _, err := loadMap(environment); err != nil {
+		t.Fatal(err)
+	}
+}

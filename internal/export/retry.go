@@ -26,6 +26,10 @@ const (
 	outcomeInterrupted                    // the collector stopped first
 )
 
+// statusLokiIngestionBlocked is the status that Loki answers, at its push and OTLP endpoints,
+// when ingestion is blocked. It is not a success for log destinations.
+const statusLokiIngestionBlocked = 260
+
 // The fixed drop reasons. The Alloy vocabulary comes first.
 const (
 	reasonBatchTooLarge        = "batch_too_large"
@@ -215,6 +219,11 @@ func (target *destination) attempt(hard context.Context, body []byte, contentEnc
 	}
 	defer func() { _ = response.Body.Close() }()
 	status := response.StatusCode
+	if status == statusLokiIngestionBlocked && target.signal == signalLogs {
+		// Loki answers 260 when ingestion is blocked: the logs were not stored, so they are kept.
+		_, _ = io.CopyN(io.Discard, response.Body, 4<<10)
+		return outcome{kind: outcomeTemporary, reason: reasonIngesterError, status: status, retry: true}
+	}
 	if status >= 200 && status < 300 {
 		result := outcome{kind: outcomeDelivered, status: status}
 		if !target.loki {
