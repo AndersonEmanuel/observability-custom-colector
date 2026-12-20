@@ -308,6 +308,9 @@ func (worker *worker) consume(streamContext context.Context, stop context.Cancel
 			return false
 		case <-timer.C:
 			now := time.Now()
+			if watch && worker.pipeline.rotation.unaffected.Load() {
+				watch = false
+			}
 			if worker.flushDue(now) {
 				worker.flushPending()
 			}

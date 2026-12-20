@@ -38,6 +38,8 @@ const (
 	healthyWatch = 30 * time.Second
 	// A capacity drop alone must not cause an immediate loop of list requests.
 	capacityRelistInterval = 30 * time.Second
+	// Urgent requests share a snapshot when they arrive within this gap after a publication.
+	urgentPublicationInterval = 250 * time.Millisecond
 )
 
 type cachedObject struct {
@@ -111,11 +113,10 @@ type Discovery struct {
 	stateKinds map[string]bool
 	cacheBytes int
 	// pendingBytes is what the lists in progress add to cacheBytes once they are committed.
-	pendingBytes  int
-	streams       int
-	dirty         bool
-	lastPublished time.Time
-	skipped       int
+	pendingBytes int
+	streams      int
+	dirty        bool
+	skipped      int
 }
 
 // NewDiscovery prepares the sources: pods, their owners (ReplicaSets and Jobs), events when
@@ -295,11 +296,8 @@ func (discovery *Discovery) list(parent context.Context, input *source) error {
 	now := discovery.now()
 	input.version, input.listedAt, input.authoritativeAt = version, now, now
 	if !input.synced && (input.kind == "pods" || input.kind == "replicasets" || input.kind == "jobs") {
-		// The first pods or owners of a namespace: publish now, not at the next tick.
-		select {
-		case discovery.urgent <- struct{}{}:
-		default:
-		}
+		// The first pods or owners of a namespace request an urgent publication.
+		discovery.requestPublication()
 	}
 	input.synced, input.denied, input.failed, input.truncated = true, false, false, capped > 0
 	input.retryAt = time.Time{}
@@ -366,7 +364,8 @@ func (discovery *Discovery) replace(input *source, objects map[string]cachedObje
 }
 
 // failure records why a source could not be listed or watched. A refused permission clears the
-// cache of the source at once and publishes; other failures keep the last state until it expires.
+// cache of the source at once and requests urgent publication. Other failures keep the last state
+// until it expires.
 func (discovery *Discovery) failure(input *source, err error) {
 	failure, ok := errors.AsType[*Error](err)
 	if !ok {
@@ -380,10 +379,7 @@ func (discovery *Discovery) failure(input *source, err error) {
 		discovery.replace(input, map[string]cachedObject{}, 0)
 		input.version, input.synced, input.denied, input.authoritativeAt = "", false, true, time.Time{}
 		discovery.dirty = true
-		select {
-		case discovery.urgent <- struct{}{}:
-		default:
-		}
+		discovery.requestPublication()
 	case "http_404":
 		discovery.replace(input, map[string]cachedObject{}, 0)
 		input.version, input.synced, input.denied, input.authoritativeAt = "", false, false, time.Time{}
@@ -508,10 +504,18 @@ func (discovery *Discovery) poll(parent context.Context, sources []*source) {
 	}
 }
 
-// Run keeps the sources until parent is done, and calls publish with the pods and owners when they
-// changed, at most once every update interval like discovery.kubernetes, at once when a permission
-// was revoked, and at least every half inventory age so that freshness never lapses while the
-// cache is right. It returns after every worker it started has stopped.
+// requestPublication queues an urgent snapshot. The caller holds the discovery mutex so the
+// publisher can consume the request with the cache changes it covers.
+func (discovery *Discovery) requestPublication() {
+	select {
+	case discovery.urgent <- struct{}{}:
+	default:
+	}
+}
+
+// Run publishes on the update interval. Initial sync, permission revocation and new log streams
+// also request a publication, with a minimum gap after the previous one. It refreshes idle
+// inventories at half their maximum age and waits for every worker to stop before returning.
 func (discovery *Discovery) Run(parent context.Context, publish func(Snapshot)) {
 	var workers sync.WaitGroup
 	defer workers.Wait()
@@ -537,18 +541,37 @@ func (discovery *Discovery) Run(parent context.Context, publish func(Snapshot)) 
 	}
 	ticker := time.NewTicker(discovery.options.UpdateInterval)
 	defer ticker.Stop()
+	urgentTimer := time.NewTimer(urgentPublicationInterval)
+	urgentTimer.Stop()
+	defer urgentTimer.Stop()
+	var lastPublished time.Time
 	for {
 		select {
 		case <-parent.Done():
 			return
 		case <-ticker.C:
 		case <-discovery.urgent:
+			if remaining := lastPublished.Add(urgentPublicationInterval).Sub(discovery.now()); remaining > 0 {
+				urgentTimer.Reset(remaining)
+				select {
+				case <-parent.Done():
+					return
+				case <-ticker.C:
+					urgentTimer.Stop()
+				case <-urgentTimer.C:
+				}
+			}
+		}
+		if parent.Err() != nil {
+			return
 		}
 		discovery.mutex.Lock()
-		due := discovery.dirty || discovery.now().Sub(discovery.lastPublished) >= discovery.options.MaxAge/2
+		due := discovery.dirty || discovery.now().Sub(lastPublished) >= discovery.options.MaxAge/2
 		discovery.mutex.Unlock()
 		if due && publish != nil {
-			publish(discovery.snapshot(false))
+			state := discovery.snapshot(false)
+			lastPublished = discovery.now()
+			publish(state)
 		}
 	}
 }
@@ -629,8 +652,13 @@ func (discovery *Discovery) snapshot(full bool) Snapshot {
 	discovery.mutex.Lock()
 	defer discovery.mutex.Unlock()
 	now := discovery.now()
-	if !full { // only a publication consumes a pending change; the sampler does not publish
-		discovery.dirty, discovery.lastPublished = false, now
+	if !full {
+		// The snapshot covers every urgent request queued with the changes it copies.
+		discovery.dirty = false
+		select {
+		case <-discovery.urgent:
+		default:
+		}
 	}
 	state := Snapshot{SkipPodState: !discovery.stateKinds["pods"], Owners: Controllers{}, Complete: true}
 	if full { // the sampler reports what was skipped since its last read

@@ -159,11 +159,15 @@ event. Like Alloy, there is no periodic relist unless
 `COLLECTOR_KUBERNETES_DISCOVERY_RESYNC_INTERVAL` is set. A list without a resource version (some
 proxies) cannot be watched: that source is listed every metrics interval instead.
 
-Changes reach logs and traces (`internal/inventory`) at most every
-`COLLECTOR_KUBERNETES_DISCOVERY_UPDATE_INTERVAL` (5s, Alloy's publication interval), at once when
-the first pods of a namespace arrive or a permission is revoked, and at least every half
-`COLLECTOR_KUBERNETES_INVENTORY_MAX_AGE`. `Inventory.Changed` wakes readers on each publication,
-and each container carries its restart count as the generation of its log stream.
+In a log namespace, a watch event that makes a new container run readable requests urgent
+publication to logs and traces (`internal/inventory`). This includes a waiting container that
+starts, a replacement pod with a new UID, and a job first seen after it finished. Initial lists
+and permission revocations also request urgent publication. An urgent request publishes
+immediately if at least 250 ms have passed since the previous publication. Requests inside that
+gap share one snapshot at the end of the gap or on the next periodic tick, whichever comes first.
+Other changes normally reach readers on the next
+`COLLECTOR_KUBERNETES_DISCOVERY_UPDATE_INTERVAL` tick (5s). Idle inventories refresh at half
+`COLLECTOR_KUBERNETES_INVENTORY_MAX_AGE`. `Inventory.Changed` wakes readers on each publication.
 
 Pods are watched first, then ReplicaSets and Jobs, then events and the state resources, up to
 `COLLECTOR_KUBERNETES_WATCH_MAX_STREAMS`; the sources past it, and every source with
@@ -175,9 +179,10 @@ Isolation and bounds:
 
 - A failed list leaves the source as it was: pages are staged and swapped in only when the last
   one arrives. One namespace or resource that fails costs only itself.
-- 401 or 403 clears the source at once and publishes; the namespace is reported as forbidden. A
-  namespace whose ReplicaSets or Jobs are refused, or not yet listed, serves no pods: they would be
-  misnamed. After a 404, standard resources retry on their normal watch backoff or poll interval.
+- 401 or 403 clears the source at once and reports the namespace as forbidden in an urgent
+  publication within 250 ms. A namespace serves pods once discovery can use its ReplicaSets and
+  Jobs to resolve workload names. After a 404, standard resources retry on their normal watch
+  backoff or poll interval.
   The optional OpenShift DeploymentConfig API is probed again after five minutes, with watch
   jitter or at the next poll.
 - `COLLECTOR_METRICS_MAX_OBJECTS` is shared fairly: each namespace has its share of each resource
@@ -407,8 +412,9 @@ Alloy has the setting:
   after `COLLECTOR_LOGS_STREAM_MAX_AGE` (1 hour), so an API server that stops sending without
   closing cannot stall it. Before Kubernetes 1.29 a stream could stop at a log rotation; with
   `COLLECTOR_LOGS_ROTATION_DETECTION=auto` the collector asks the version once (`GET /version`,
-  5-second timeout). Streams opened while the lookup is pending or after it fails use the same
-  check as older versions. The reader reopens a stream silent for 3 times its usual gap between
+  5-second timeout) in the background while reading the first follow stream. Readers check for
+  stalls until the lookup confirms Kubernetes 1.29 or newer. If it fails, the check stays on.
+  The reader reopens a stream silent for 3 times its usual gap between
   lines (after 100 lines, at least 2 seconds). Request starts are limited to `COLLECTOR_LOGS_REQUEST_QPS` per second
   with bursts of `COLLECTOR_LOGS_REQUEST_BURST` (client-go's 5 and 10).
 - **Permissions.** A 403 releases the stream; it is tried again after a minute, so a repaired
@@ -443,8 +449,10 @@ Alloy has the setting:
   from a line before these checks, so colors cannot hide a key.
 - **Batches and backpressure.** Records wait in a queue bounded by 4,096 items and
   `COLLECTOR_LOGS_BUFFER_MAX_SIZE`. One batcher groups them by container and sends a batch when its
-  JSON reaches `COLLECTOR_LOGS_MAX_SIZE` or 5,000 records, or 1 second after its first record (like
-  `loki.write`). When the central receiver postpones a batch, the same batch is sent again; the
+  JSON reaches `COLLECTOR_LOGS_MAX_SIZE` or it has 5,000 records. Smaller batches wait up to
+  200 ms from the first item for standalone export, or 1 second with a central log receiver.
+  Each export destination then batches from admission for its own `BATCH_WAIT` (1s by default).
+  When the central receiver postpones a batch, the same batch is sent again. The
   queue fills and the readers stop reading. Unread lines can be lost if the kubelet rotates the file.
   Size or validation failures (HTTP 400, 413, 422 or a transport size limit) split a batch in halves
   to isolate refused records. Other permanent refusals, including HTTP 404 and 415, drop the whole

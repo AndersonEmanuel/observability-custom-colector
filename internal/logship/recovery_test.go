@@ -182,7 +182,7 @@ func (source blockedVersion) ServerVersion(requestContext context.Context) (int,
 	}
 }
 
-func TestVersionLookupDoesNotBlockOtherWorkers(t *testing.T) {
+func TestVersionLookupDoesNotBlockAnyWorker(t *testing.T) {
 	source := blockedVersion{make(chan struct{}), make(chan struct{})}
 	check := &rotationCheck{mode: "auto", source: source}
 	first, second := make(chan bool, 1), make(chan bool, 1)
@@ -201,14 +201,18 @@ func TestVersionLookupDoesNotBlockOtherWorkers(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Error("another worker waited for the version")
 	}
-	close(source.release)
 	select {
 	case enabled := <-first:
-		if enabled || check.enabled(t.Context()) {
-			t.Error("version result not cached")
+		if !enabled {
+			t.Error("first worker skipped the conservative check")
 		}
 	case <-time.After(time.Second):
-		t.Fatal("lookup did not finish")
+		t.Error("first worker waited for the version")
+	}
+	close(source.release)
+	check.lookup.Wait()
+	if check.enabled(t.Context()) {
+		t.Error("version result not cached")
 	}
 }
 

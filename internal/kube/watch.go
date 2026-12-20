@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -240,4 +241,35 @@ func (discovery *Discovery) store(input *source, name string, object cachedObjec
 	input.bytes += object.size - old.size
 	discovery.cacheBytes += object.size - old.size
 	discovery.dirty = true
+	if pod, ok := object.value.(*Pod); ok && slices.Contains(discovery.client.logNamespaces, input.namespace) {
+		previous, _ := old.value.(*Pod)
+		if newLogStream(previous, pod) {
+			discovery.requestPublication()
+		}
+	}
+}
+
+// An ADDED pod often has no readable containers yet. Wake on the first usable
+// status of each run, including a job already terminated when the watch caught up.
+func newLogStream(previous, current *Pod) bool {
+	if previous == nil || previous.Metadata.UID != current.Metadata.UID {
+		previous = &Pod{}
+	}
+	return newRun(previous.Status.ContainerStatuses, current.Status.ContainerStatuses) ||
+		newRun(previous.Status.InitContainerStatuses, current.Status.InitContainerStatuses) ||
+		newRun(previous.Status.EphemeralContainerStatuses, current.Status.EphemeralContainerStatuses)
+}
+
+// Compare in one pass. Reordered statuses can cause an extra publication.
+func newRun(previous, current []ContainerStatus) bool {
+	for index, status := range current {
+		if status.State.Waiting != nil {
+			continue
+		}
+		if index >= len(previous) || previous[index].Name != status.Name ||
+			previous[index].State.Waiting != nil || previous[index].RestartCount != status.RestartCount {
+			return true
+		}
+	}
+	return false
 }

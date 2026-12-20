@@ -43,7 +43,7 @@ func newBatch() batch {
 }
 
 // batcher sends a batch when it reaches COLLECTOR_LOGS_MAX_SIZE of encoded JSON or 5,000 records,
-// or 1 second after its first item (loki.write's batch_size and batch_wait). It commits a
+// or when the wait from its first item expires. It commits a
 // container's position only when the destinations have the batch.
 type batcher struct {
 	pipeline      *pipeline

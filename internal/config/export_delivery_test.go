@@ -147,9 +147,9 @@ func TestQueueItemsCoverEverySender(t *testing.T) {
 }
 
 func TestExportMemoryAndQueueSizeLimits(t *testing.T) {
-	environment := standaloneEnvironment()
 	const memory = "COLLECTOR_EXPORT_MEMORY_MAX_SIZE"
 	for raw, size := range map[string]int{"2GB": 2 << 30, "4096MB": 4 << 30} {
+		environment := standaloneEnvironment()
 		environment[memory] = raw
 		settings, err := loadMap(environment)
 		if err != nil || settings.Export.MemoryMaxSize != size {
@@ -157,6 +157,7 @@ func TestExportMemoryAndQueueSizeLimits(t *testing.T) {
 		}
 	}
 	for name, raw := range map[string]string{memory: "4097MB", "COLLECTOR_METRICS_EXPORT_QUEUE_MAX_SIZE": "2GB"} {
+		environment := standaloneEnvironment()
 		environment[memory] = "4GB"
 		environment[name] = raw
 		if _, err := loadMap(environment); err == nil || !strings.Contains(err.Error(), name) {

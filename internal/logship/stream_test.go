@@ -480,10 +480,11 @@ func TestRotationCheckFollowsTheKubernetesVersion(t *testing.T) {
 	} {
 		source := &versions{kubelet: newKubelet(), major: test.major, minor: test.minor, err: test.err}
 		check := &rotationCheck{mode: test.mode, source: source}
+		check.enabled(t.Context())
+		check.lookup.Wait()
 		if got := check.enabled(t.Context()); got != test.want {
 			t.Errorf("%+v: got %v", test, got)
 		}
-		check.enabled(t.Context())
 		if test.mode == "auto" && source.asked != 1 {
 			t.Errorf("%+v: asked %d times", test, source.asked)
 		}

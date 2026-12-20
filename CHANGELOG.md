@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Container log startup
+
+- A new readable container run in a log namespace requests urgent discovery publication. Urgent
+  requests, including initial lists and permission revocations, publish immediately after an idle
+  gap of 250 ms and share one snapshot during that gap. The periodic ticker keeps its schedule.
+  The first follow stream reads while the bounded Kubernetes version check runs.
+- Standalone log export waits up to 200 ms instead of 1 second to group records before queue
+  admission. The central log batch timer and each destination's `BATCH_WAIT` are unchanged.
+
 ### Senior review: medium and low fixes
 
 - Logs: the minimum level applies to the level the processor resolves (fields, numeric formats);

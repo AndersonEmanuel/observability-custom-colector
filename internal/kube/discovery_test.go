@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"andersonemanuel/log-sentinel-collector/internal/config"
@@ -318,14 +319,14 @@ func TestARevokedPermissionClearsTheNamespaceAtOnce(t *testing.T) {
 		t.Fatalf("got %q", names)
 	}
 	discovery.failure(discovery.sources[0], &Error{"pods", forbidden})
-	state := discovery.snapshot(false)
-	if len(state.Pods) != 0 || len(state.Forbidden) != 1 || len(state.FreshUntil) != 0 {
-		t.Errorf("revoked namespace still served: %+v", state)
-	}
 	select {
 	case <-discovery.urgent:
 	default:
-		t.Error("a revoked permission was not published at once")
+		t.Error("a revoked permission did not request urgent publication")
+	}
+	state := discovery.snapshot(false)
+	if len(state.Pods) != 0 || len(state.Forbidden) != 1 || len(state.FreshUntil) != 0 {
+		t.Errorf("revoked namespace still served: %+v", state)
 	}
 	if healthy, reason := discovery.Health(); healthy || reason != "stale" {
 		t.Errorf("health %v %s", healthy, reason)
@@ -506,6 +507,124 @@ func TestActiveCountReadsBothShapes(t *testing.T) {
 }
 
 func jsonUnmarshal(raw string, target any) error { return json.Unmarshal([]byte(raw), target) }
+
+func TestWatchRequestsUrgentPublicationForNewLogRuns(t *testing.T) {
+	for _, field := range []string{"containerStatuses", "initContainerStatuses", "ephemeralContainerStatuses"} {
+		t.Run(field, func(t *testing.T) {
+			client := &Client{namespaces: []string{"shop"}, maxItems: 10}
+			client.AllowLogs(client.namespaces)
+			discovery := NewDiscovery(client, testOptions(), nil, false, time.Minute, nil)
+			input := discovery.sources[0]
+			apply := func(eventType, identifier, state string, restarts int, urgent bool) {
+				t.Helper()
+				event := fmt.Sprintf(`{"type":%q,"object":{"metadata":{"name":"job","namespace":"shop","uid":%q,"resourceVersion":"2"},`+
+					`"status":{%q:[{"name":"app","restartCount":%d,"state":{%q:{}}}]}}}`, eventType, identifier, field, restarts, state)
+				if err := discovery.apply(input, []byte(event)); err != nil {
+					t.Fatal(err)
+				}
+				select {
+				case <-discovery.urgent:
+					if !urgent {
+						t.Error("unexpected urgent publication request")
+					}
+				default:
+					if urgent {
+						t.Error("new log run left for the next tick")
+					}
+				}
+			}
+			apply("ADDED", "first", "waiting", 0, false)
+			apply("MODIFIED", "first", "running", 0, true)
+			apply("MODIFIED", "first", "running", 0, false)
+			apply("MODIFIED", "first", "running", 1, true)
+			apply("ADDED", "replacement", "terminated", 1, true)
+			client.AllowLogs(nil)
+			apply("ADDED", "outside", "running", 0, false)
+		})
+	}
+}
+
+func TestUrgentDiscoveryPublicationsCoalesce(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		options := testOptions()
+		options.UpdateInterval = 3*urgentPublicationInterval + urgentPublicationInterval/2
+		discovery := NewDiscovery(&Client{}, options, nil, false, time.Minute, nil)
+		parent, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		published := make(chan time.Time, 1)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			discovery.Run(parent, func(Snapshot) {
+				select {
+				case published <- time.Now():
+				case <-parent.Done():
+				}
+			})
+		}()
+		synctest.Wait()
+		started := time.Now()
+		request := func() {
+			discovery.mutex.Lock()
+			defer discovery.mutex.Unlock()
+			discovery.dirty = true
+			discovery.requestPublication()
+		}
+		expectPublication := func(expected time.Time) {
+			t.Helper()
+			synctest.Wait()
+			select {
+			case actual := <-published:
+				if !actual.Equal(expected) {
+					t.Fatalf("published at %v, want %v since start", actual.Sub(started), expected.Sub(started))
+				}
+			default:
+				t.Fatal("expected a publication")
+			}
+		}
+		expectNoPublication := func() {
+			t.Helper()
+			synctest.Wait()
+			select {
+			case publishedAt := <-published:
+				t.Fatalf("unexpected publication at %v since start", publishedAt.Sub(started))
+			default:
+			}
+		}
+
+		request()
+		expectPublication(started)
+		for range 10 {
+			for range 100 {
+				request()
+			}
+			expectNoPublication()
+			time.Sleep(urgentPublicationInterval / 10)
+		}
+		expectPublication(started.Add(urgentPublicationInterval))
+		time.Sleep(2 * urgentPublicationInterval)
+		expectNoPublication()
+		request()
+		expectPublication(time.Now())
+
+		// A periodic tick can publish even while an urgent request is waiting.
+		request()
+		expectNoPublication()
+		time.Sleep(urgentPublicationInterval / 2)
+		expectPublication(started.Add(options.UpdateInterval))
+
+		request()
+		expectNoPublication()
+		cancel()
+		synctest.Wait()
+		select {
+		case <-done:
+		default:
+			t.Fatal("discovery did not stop during the urgent wait")
+		}
+		expectNoPublication()
+	})
+}
 
 func TestSamplingKeepsPendingPublication(t *testing.T) {
 	discovery := NewDiscovery(&Client{namespaces: []string{"shop"}, maxItems: 10}, testOptions(), nil, false, time.Minute, nil)

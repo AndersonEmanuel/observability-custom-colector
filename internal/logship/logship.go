@@ -1,9 +1,8 @@
 // Package logship streams the container logs of the chosen namespaces and sends them as OTLP.
 //
 // Like Grafana Alloy's loki.source.kubernetes, running containers have long-lived follow requests.
-// Terminated runs drain to EOF. Their lines go through a bounded queue to one batcher, which sends a
-// batch at COLLECTOR_LOGS_MAX_SIZE or after 1 second, as loki.write does. A full queue stops the
-// readers instead of dropping lines: the kubelet's log files are the buffer. The position of a
+// Terminated runs drain to EOF. A single batcher flushes on size or timeout. When its bounded
+// queue fills, readers pause and the kubelet's log files buffer the lines. The position of a
 // container is committed only when the destinations have its lines, and can be kept in a file.
 package logship
 
@@ -137,6 +136,7 @@ type rotationCheck struct {
 	source     versionSource
 	started    atomic.Bool
 	unaffected atomic.Bool
+	lookup     sync.WaitGroup
 }
 
 func (check *rotationCheck) enabled(requestContext context.Context) bool {
@@ -149,13 +149,15 @@ func (check *rotationCheck) enabled(requestContext context.Context) bool {
 	if check.source == nil {
 		return false
 	}
-	// While the single bounded lookup is in flight (or if it fails), other
-	// workers use the conservative check without waiting on the network.
+	// Even the first worker can read immediately. Keep checking for stalls
+	// until the single bounded lookup confirms that the server is unaffected.
 	if check.started.CompareAndSwap(false, true) {
-		lookup, cancel := context.WithTimeout(requestContext, 5*time.Second)
-		defer cancel()
-		major, minor, err := check.source.ServerVersion(lookup)
-		check.unaffected.Store(err == nil && (major > 1 || major == 1 && minor >= 29))
+		check.lookup.Go(func() {
+			lookup, cancel := context.WithTimeout(requestContext, 5*time.Second)
+			defer cancel()
+			major, minor, err := check.source.ServerVersion(lookup)
+			check.unaffected.Store(err == nil && (major > 1 || major == 1 && minor >= 29))
+		})
 	}
 	return !check.unaffected.Load()
 }
@@ -331,6 +333,11 @@ func (shipper *Shipper) Run(runContext context.Context, interval time.Duration) 
 	if interval > 0 {
 		pipeline.timing.refresh = min(pipeline.timing.refresh, interval)
 	}
+	if delivery.IsStandalone(shipper.transport) && shipper.submitter != nil {
+		// The exporter already waits for its own batch to fill. Group records
+		// briefly here to amortize encoding and queue admission.
+		pipeline.timing.batchWait = min(pipeline.timing.batchWait, 200*time.Millisecond)
+	}
 	sender := &batcher{
 		pipeline: pipeline, transport: shipper.transport, submitter: shipper.submitter, exporter: shipper.exporter,
 		store: shipper.store, maxBytes: shipper.maxBatchBytes,
@@ -352,6 +359,7 @@ func (shipper *Shipper) Run(runContext context.Context, interval time.Duration) 
 	}()
 	manager.run(runContext)
 	close(pipeline.queue)
+	pipeline.rotation.lookup.Wait()
 	background.Wait()
 	close(stopped)
 	if shipper.store.save() != nil {

@@ -212,11 +212,16 @@ func freePort(t *testing.T) string {
 func TestRunEndToEnd(t *testing.T) {
 	requestContext, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
+	logRequested := make(chan struct{}, 1)
 	kubernetes := httptest.NewTLSServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		if request.Method != http.MethodGet || !strings.Contains(request.URL.Path, "/namespaces/shop/") && request.URL.Path != "/version" {
 			t.Errorf("unexpected request %s %s", request.Method, request.URL.Path)
 		}
 		if strings.HasSuffix(request.URL.Path, "/pods/pay-1/log") {
+			select {
+			case logRequested <- struct{}{}:
+			default:
+			}
 			_, _ = writer.Write([]byte(time.Now().UTC().Format(time.RFC3339Nano) + " ERROR payment refused\n"))
 			return
 		}
@@ -272,6 +277,12 @@ func TestRunEndToEnd(t *testing.T) {
 		}
 	case <-requestContext.Done():
 		t.Fatal("no batch was sent")
+	}
+	// The log request confirms that discovery published the pod to the shared inventory.
+	select {
+	case <-logRequested:
+	case <-requestContext.Done():
+		t.Fatal("no log request for the discovered pod")
 	}
 	const span = `{"resourceSpans":[{"scopeSpans":[{"spans":[{"traceId":"0af7651916cd43dd8448eb211c80319c",
 		"spanId":"b7ad6b7169203331","startTimeUnixNano":"1","endTimeUnixNano":"2"}]}]}]}`
