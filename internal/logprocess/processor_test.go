@@ -151,7 +151,7 @@ func TestSecurityReplacementCannotGrowBeyondTheMaskingBound(t *testing.T) {
 	if output[0].Body.StringValue != "[REDACTED]" {
 		t.Fatalf("body of %d bytes", len(output[0].Body.StringValue))
 	}
-	if allocated := after.TotalAlloc - before.TotalAlloc; allocated > 256*1024 {
+	if allocated := after.TotalAlloc - before.TotalAlloc; !raceEnabled && allocated > 256*1024 {
 		t.Fatalf("one 8 KiB record allocated %d bytes", allocated)
 	}
 	// A replacement that stays within the bound is applied.
