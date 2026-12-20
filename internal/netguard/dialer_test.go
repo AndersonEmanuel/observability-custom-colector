@@ -4,6 +4,9 @@ import "testing"
 
 func TestDialerAddressPolicy(t *testing.T) {
 	dialer := Dialer(false)
+	if dialer.Timeout <= 0 {
+		t.Error("dial has no independent timeout")
+	}
 	for _, address := range []string{"127.0.0.1:443", "10.0.0.1:443", "100.64.0.1:443"} {
 		if err := dialer.Control("tcp", address, nil); err != nil {
 			t.Errorf("accepted private address %s: %v", address, err)

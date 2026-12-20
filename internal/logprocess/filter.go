@@ -76,8 +76,6 @@ type occurrences struct {
 	count uint64
 }
 
-func newOccurrences() *occurrences { return &occurrences{} }
-
 func (counter *occurrences) next(at otlp.Nanos) uint64 {
 	if at != counter.last {
 		counter.last, counter.count = at, 0
@@ -87,10 +85,10 @@ func (counter *occurrences) next(at otlp.Nanos) uint64 {
 }
 
 // sampled keeps a record with the configured probability, like Alloy's stage.sampling, but with a
-// decision derived from the container's identity, the record's time and its ordinal at that time
+// decision derived from the container's identity, the source time and its ordinal at that time
 // instead of a random number: the same record read twice gets the same decision. Records at or
 // above the minimum level are always kept.
-func (processor *Processor) sampled(record otlp.LogRecord, identity identity, counter *occurrences) bool {
+func (processor *Processor) sampled(record otlp.LogRecord, identity identity, sourceTime otlp.Nanos, ordinal uint64) bool {
 	sampling := processor.sampling
 	if sampling == nil || sampling.Rate >= 1 {
 		return true
@@ -104,8 +102,9 @@ func (processor *Processor) sampled(record otlp.LogRecord, identity identity, co
 	hash := fnv.New64a()
 	_, _ = hash.Write([]byte(identity.key))
 	var buffer [16]byte
-	binary.BigEndian.PutUint64(buffer[:8], uint64(record.TimeUnixNano))
-	binary.BigEndian.PutUint64(buffer[8:], counter.next(record.TimeUnixNano))
+	// Put the changing low bytes first so FNV mixes even adjacent ordinals.
+	binary.LittleEndian.PutUint64(buffer[:8], ordinal)
+	binary.LittleEndian.PutUint64(buffer[8:], uint64(sourceTime))
 	_, _ = hash.Write(buffer[:])
 	return float64(hash.Sum64()>>11)/float64(uint64(1)<<53) < sampling.Rate
 }
@@ -116,11 +115,19 @@ type identity struct {
 	attributes map[string]string
 }
 
-func newIdentity(resource otlp.Resource) identity {
-	result := identity{attributes: make(map[string]string, len(resource.Attributes))}
+func newIdentity(resource otlp.Resource, needLabels, needKey bool) identity {
+	var result identity
+	if needLabels {
+		result.attributes = make(map[string]string, len(resource.Attributes))
+	}
 	var key strings.Builder
 	for _, attribute := range resource.Attributes {
-		result.attributes[attribute.Key] = attribute.Value.StringValue
+		if needLabels {
+			result.attributes[attribute.Key] = attribute.Value.StringValue
+		}
+		if !needKey {
+			continue
+		}
 		key.WriteString(attribute.Key)
 		key.WriteByte(0)
 		key.WriteString(attribute.Value.StringValue)

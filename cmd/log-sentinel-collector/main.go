@@ -318,17 +318,7 @@ func newSignals(
 		}
 		processor := logprocess.New(settings.Logs.Processing)
 		shipper.SetProcessor(processor)
-		work = append(work, func(cycleContext context.Context) error {
-			defer processor.Close()
-			published := make(chan struct{})
-			go func() {
-				defer close(published)
-				publishLogProcessing(cycleContext, processor, selfMetrics, settings.SamplingInterval)
-			}()
-			shipper.Run(cycleContext, settings.SamplingInterval)
-			<-published
-			return nil
-		})
+		work = append(work, logWorker(shipper.Run, processor, selfMetrics, settings.SamplingInterval))
 	}
 	if settings.Traces != nil {
 		// One attempt: the application that sent the spans is waiting, and retries by itself.
@@ -362,6 +352,27 @@ func newSignals(
 		})
 	}
 	return work, nil
+}
+
+// logWorker releases rate-limit waits as soon as shutdown starts, before
+// the shipper waits for its workers to drain.
+func logWorker(
+	run func(context.Context, time.Duration), processor *logprocess.Processor,
+	selfMetrics *selfmetrics.Registry, interval time.Duration,
+) func(context.Context) error {
+	return func(cycleContext context.Context) error {
+		defer processor.Close()
+		stopClose := context.AfterFunc(cycleContext, processor.Close)
+		defer stopClose()
+		published := make(chan struct{})
+		go func() {
+			defer close(published)
+			publishLogProcessing(cycleContext, processor, selfMetrics, interval)
+		}()
+		run(cycleContext, interval)
+		<-published
+		return nil
+	}
 }
 
 func signalTransport(settings *config.OTLP, path string, attempts int) (delivery.Transport, error) {

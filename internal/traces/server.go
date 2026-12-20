@@ -156,8 +156,26 @@ func (server *Server) Address() string { return server.listener.Addr().String() 
 // starts has ended when it returns: the listeners are closed, then the pending batch is flushed.
 func (server *Server) Run(shutdownContext context.Context) error {
 	settings := server.settings
+	// Shutdown stops accepting connections. Close interrupts reads, but neither
+	// waits for handlers still decoding or delivering after the grace period.
+	handlers, cancelHandlers := context.WithCancel(context.WithoutCancel(shutdownContext))
+	defer cancelHandlers()
+	baseContext := func(net.Listener) context.Context { return handlers }
+	var active sync.RWMutex
+	track := func(handler http.Handler) http.Handler {
+		return http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+			active.RLock()
+			defer active.RUnlock()
+			if handlers.Err() != nil {
+				unavailable(writer)
+				return
+			}
+			handler.ServeHTTP(writer, request)
+		})
+	}
 	httpServer := &http.Server{
-		Handler:           server,
+		Handler:           track(server),
+		BaseContext:       baseContext,
 		ReadHeaderTimeout: settings.HTTPReadHeaderTimeout,
 		ReadTimeout:       settings.HTTPReadTimeout,
 		WriteTimeout:      settings.HTTPWriteTimeout,
@@ -168,7 +186,8 @@ func (server *Server) Run(shutdownContext context.Context) error {
 		TLSConfig:         server.httpTLS,
 	}
 	grpcServer := &http.Server{
-		Handler:           http.HandlerFunc(server.ServeGRPC),
+		Handler:           track(http.HandlerFunc(server.ServeGRPC)),
+		BaseContext:       baseContext,
 		ReadHeaderTimeout: settings.HTTPReadHeaderTimeout,
 		ReadTimeout:       settings.HTTPReadTimeout,  // per stream over HTTP/2
 		WriteTimeout:      settings.HTTPWriteTimeout, // per stream over HTTP/2
@@ -200,7 +219,7 @@ func (server *Server) Run(shutdownContext context.Context) error {
 	}
 	var pendingBatch *batcher
 	if settings.Batch.Enabled {
-		pendingBatch = newBatcher(settings.Batch, server.deliver)
+		pendingBatch = newBatcher(settings.Batch, server.deliverBatch)
 		pendingBatch.observe = server.countBatch
 		server.batch.Store(pendingBatch)
 		background.Go(pendingBatch.run)
@@ -211,8 +230,20 @@ func (server *Server) Run(shutdownContext context.Context) error {
 		<-stopping.Done()
 		closing, cancel := context.WithTimeout(context.WithoutCancel(shutdownContext), shutdownTimeout)
 		defer cancel()
-		_ = httpServer.Shutdown(closing)
-		_ = grpcServer.Shutdown(closing)
+		var listeners sync.WaitGroup
+		for _, listener := range []*http.Server{httpServer, grpcServer} {
+			listeners.Go(func() {
+				if listener.Shutdown(closing) != nil {
+					cancelHandlers()
+					_ = listener.Close()
+				}
+			})
+		}
+		listeners.Wait()
+		cancelHandlers()
+		// Late handlers see cancellation and cannot start new work.
+		active.Lock()
+		active.Unlock()
 	}()
 
 	serveErrors := make(chan error, 2)

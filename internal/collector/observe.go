@@ -10,6 +10,48 @@ import (
 	"andersonemanuel/log-sentinel-collector/internal/telemetry"
 )
 
+// A metrics-server window may still refer to a previous pod with the same name.
+func matchingUsage(measurements map[kube.ContainerKey]kube.Usage, key kube.ContainerKey, uid string) (kube.Usage, bool) {
+	used, present := measurements[key]
+	if uid != "" && used.PodUID != "" && uid != used.PodUID {
+		return kube.Usage{}, false
+	}
+	return used, present
+}
+
+type containerStatuses struct {
+	values []kube.ContainerStatus
+	byName map[string]int
+}
+
+// Small pods need only a short scan. Larger pods share one index for state and CPU history.
+func indexStatuses(values []kube.ContainerStatus) containerStatuses {
+	statuses := containerStatuses{values: values}
+	if len(values) > 8 {
+		statuses.byName = make(map[string]int, len(values))
+		// Keep the first match, just like the scan below.
+		for i := len(values) - 1; i >= 0; i-- {
+			statuses.byName[values[i].Name] = i
+		}
+	}
+	return statuses
+}
+
+func (statuses containerStatuses) lookup(name string) (kube.ContainerStatus, bool) {
+	if statuses.byName != nil {
+		if index, ok := statuses.byName[name]; ok {
+			return statuses.values[index], true
+		}
+	} else {
+		for i := range statuses.values {
+			if statuses.values[i].Name == name {
+				return statuses.values[i], true
+			}
+		}
+	}
+	return kube.ContainerStatus{}, false
+}
+
 // observe turns pods into statuses and container samples. A pod or container the envelope would
 // refuse is left out and counted, so one hostile or odd object never costs the whole cycle.
 //
@@ -17,8 +59,16 @@ import (
 // reports metrics_unavailable. With it, a container that has no usage yet is sent with 0, because
 // its restarts and last termination reason still matter: a crash-looping container has no usage.
 func observe(
-	cluster string, state kube.Snapshot, now time.Time,
-) (samples []telemetry.MetricSample, statuses []telemetry.PodStatus, skipped int) {
+	cluster string, state kube.Snapshot, now time.Time, keepMeasured bool,
+) (samples, measured []telemetry.MetricSample, statuses []telemetry.PodStatus, skipped int) {
+	// Size both sample slices for the common app-plus-sidecar case. Unrelated
+	// metrics-server entries must not cause large reservations for a small inventory.
+	if capacity := min(len(state.Usage), 2*len(state.Pods)); capacity > 0 {
+		samples = make([]telemetry.MetricSample, 0, capacity)
+		if keepMeasured {
+			measured = make([]telemetry.MetricSample, 0, capacity)
+		}
+	}
 	for _, pod := range state.Pods {
 		identity := identityOf(cluster, pod, state.Owners)
 		if !identity.Valid() {
@@ -32,10 +82,7 @@ func observe(
 		if !state.MetricsIn[identity.Namespace] {
 			continue
 		}
-		history := make(map[string]kube.ContainerStatus, len(pod.Status.ContainerStatuses))
-		for _, status := range pod.Status.ContainerStatuses {
-			history[status.Name] = status
-		}
+		history := indexStatuses(pod.Status.ContainerStatuses)
 		for _, container := range pod.Spec.Containers {
 			if !telemetry.ValidName(container.Name) {
 				skipped++
@@ -44,9 +91,10 @@ func observe(
 			key := kube.ContainerKey{
 				Namespace: identity.Namespace, Pod: identity.Pod, Container: container.Name,
 			}
-			used, status := state.Usage[key], history[container.Name]
+			used, present := matchingUsage(state.Usage, key, pod.Metadata.UID)
+			status, _ := history.lookup(container.Name)
 			limits := container.Resources.Limits
-			samples = append(samples, telemetry.MetricSample{
+			sample := telemetry.MetricSample{
 				Timestamp:             now,
 				Identity:              identity,
 				WorkloadKind:          kind,
@@ -62,10 +110,15 @@ func observe(
 				LastTerminationReason: terminationReason(status.LastState.Terminated.Reason),
 				Node:                  pod.Spec.NodeName,
 				Image:                 status.Image,
-			})
+			}
+			samples = append(samples, sample)
+			// Legacy exports need only measured samples. Decide while the pod UID is available.
+			if keepMeasured && present {
+				measured = append(measured, sample)
+			}
 		}
 	}
-	return samples, statuses, skipped
+	return samples, measured, statuses, skipped
 }
 
 // inventoryOf keeps finished containers for logs. Finished pods and host network pods

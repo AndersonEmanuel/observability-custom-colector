@@ -170,7 +170,7 @@ func (walk *jsonWalk) value(path string, addressable bool, depth int) error {
 				return err
 			}
 			key, _ := keyToken.(string)
-			if addressable && (path == "" || walk.parser.prefixes[path]) {
+			if addressable && key != "" && !strings.Contains(key, ".") && (path == "" || walk.parser.prefixes[path]) {
 				childPath = key
 				if path != "" {
 					childPath = path + "." + key

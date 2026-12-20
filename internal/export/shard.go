@@ -129,8 +129,10 @@ func (current *shard) take(exporter *Exporter) []*fragment {
 			timer.Stop()
 			continue
 		}
+		// Test drain while the empty queue is still protected against a final push.
+		draining := exporter.draining()
 		current.mu.Unlock()
-		if exporter.draining() {
+		if draining {
 			return nil
 		}
 		select {

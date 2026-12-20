@@ -60,7 +60,7 @@ type ScopeLogs struct {
 // LogRecord is one log message.
 type LogRecord struct {
 	TimeUnixNano   Nanos       `json:"timeUnixNano"`
-	SeverityNumber int32       `json:"-"`
+	SeverityNumber int32       `json:"severityNumber,omitempty"`
 	SeverityText   string      `json:"severityText,omitempty"`
 	Body           Value       `json:"body"`
 	Attributes     []Attribute `json:"attributes,omitempty"`

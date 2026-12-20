@@ -40,7 +40,7 @@ const (
 // ErrClosed is returned by SubmitLogs and SubmitTraces once Close has started.
 var ErrClosed = errors.New("collector export is closed")
 
-// Sink is the optional, non-blocking fan-out accepted by the collector signal packages.
+// Sink is the optional, best-effort fan-out accepted by the collector signal packages.
 type Sink interface {
 	OfferLogs(otlp.LogsRequest)
 	OfferTraces(otlp.TracesRequest)
@@ -84,8 +84,8 @@ type Exporter struct {
 	log          *slog.Logger
 	registry     atomic.Pointer[selfmetrics.Registry]
 	destinations [3][]*destination
-	admission    sync.RWMutex // admissions hold it shared; Close takes it to stop them
-	closed       bool
+	admission    sync.RWMutex  // admissions hold it shared; Close takes it to stop them
+	done         chan struct{} // closed after the last worker and queue lock are gone
 	stop         chan struct{} // closed when Close starts: waiting admissions give up
 	drain        chan struct{} // closed when admission has stopped: workers send without waiting
 	hard         context.Context
@@ -98,7 +98,6 @@ type Exporter struct {
 	cpuMu        sync.Mutex
 	cpu          cpuCounter
 	locks        []*queueLock
-	roundRobin   atomic.Uint64
 }
 
 // New validates the settings, opens every queue and starts the workers.
@@ -113,7 +112,7 @@ func NewWithSelfMetrics(settings config.Export, log *slog.Logger, registry *self
 		log = slog.Default()
 	}
 	hard, cancelHard := context.WithCancel(context.Background())
-	exporter := &Exporter{log: log, stop: make(chan struct{}), drain: make(chan struct{}), hard: hard,
+	exporter := &Exporter{log: log, stop: make(chan struct{}), done: make(chan struct{}), drain: make(chan struct{}), hard: hard,
 		cancelHard: cancelHard, capacity: make(chan struct{})}
 	exporter.registry.Store(registry)
 	if err := exporter.build(settings); err != nil {
@@ -276,6 +275,10 @@ func (target *destination) memoryNeed() int {
 		request += lokiEnvelopeSize
 	}
 	perWorker := request
+	// Disk log workers can hold loaded fragments alongside the assembled request.
+	if target.persistent() && target.batchLimit > 0 {
+		perWorker += target.batchLimit
+	}
 	if target.configuration.Compression == "gzip" {
 		perWorker += request
 	}
@@ -301,33 +304,40 @@ func (exporter *Exporter) SetSelfMetrics(registry *selfmetrics.Registry) {
 // disk for the next start; what remains in memory is counted as dropped.
 func (exporter *Exporter) Close() {
 	exporter.closeOnce.Do(func() {
-		close(exporter.stop)
-		exporter.admission.Lock()
-		exporter.closed = true
-		exporter.admission.Unlock()
-		close(exporter.drain)
-		done := make(chan struct{})
-		go func() { exporter.workers.Wait(); close(done) }()
 		timer := time.NewTimer(exporter.drainTimeout)
+		defer timer.Stop()
+		close(exporter.stop)
+		if exporter.drainTimeout == 0 {
+			exporter.cancelHard()
+		}
+		go exporter.finishClose()
 		select {
-		case <-done:
+		case <-exporter.done:
 		case <-timer.C:
 			exporter.cancelHard()
-			<-done
 		}
-		timer.Stop()
-		exporter.cancelHard()
-		for _, targets := range exporter.destinations {
-			for _, target := range targets {
-				for _, current := range target.shards {
-					current.abandon(exporter)
-				}
-				exporter.setQueueMetric(target)
-				target.http.CloseIdleConnections()
-			}
-		}
-		exporter.releaseLocks()
 	})
+}
+
+// finishClose is the sole cleanup goroutine. Filesystem calls may outlive the deadline.
+// Keep ownership of the queues until all admissions and workers have actually stopped.
+func (exporter *Exporter) finishClose() {
+	defer close(exporter.done)
+	exporter.admission.Lock()
+	close(exporter.drain)
+	exporter.admission.Unlock()
+	exporter.workers.Wait()
+	exporter.cancelHard()
+	for _, targets := range exporter.destinations {
+		for _, target := range targets {
+			for _, current := range target.shards {
+				current.abandon(exporter)
+			}
+			exporter.setQueueMetric(target)
+			target.http.CloseIdleConnections()
+		}
+	}
+	exporter.releaseLocks()
 }
 
 func (exporter *Exporter) releaseLocks() {
@@ -343,28 +353,34 @@ func (exporter *Exporter) releaseLocks() {
 // counts it), returns ctx.Err() when the context ends first and ErrClosed after Close. Records
 // too large for any request are dropped and counted, not returned as an error.
 func (exporter *Exporter) SubmitLogs(ctx context.Context, value otlp.LogsRequest) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if len(exporter.destinations[signalLogs]) == 0 {
 		return nil
 	}
 	groups := groupLogs(value)
-	return exporter.admit(ctx, signalLogs, true, func(target *destination) ([]planned, int) { return target.logFragments(groups) })
+	return exporter.admit(ctx, exporter.destinations[signalLogs], true, func(target *destination) ([]planned, int) { return target.logFragments(groups) })
 }
 
 // SubmitTraces is SubmitLogs for traces.
 func (exporter *Exporter) SubmitTraces(ctx context.Context, value otlp.TracesRequest) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	return exporter.admitTraces(ctx, value, true)
 }
 
-// OfferLogs queues logs without blocking: a full queue drops them and counts it.
+// OfferLogs queues logs without waiting for space: a full queue drops them and counts it.
 func (exporter *Exporter) OfferLogs(value otlp.LogsRequest) {
 	if len(exporter.destinations[signalLogs]) == 0 {
 		return
 	}
 	groups := groupLogs(value)
-	_ = exporter.admit(context.Background(), signalLogs, false, func(target *destination) ([]planned, int) { return target.logFragments(groups) })
+	_ = exporter.admit(context.Background(), exporter.destinations[signalLogs], false, func(target *destination) ([]planned, int) { return target.logFragments(groups) })
 }
 
-// OfferTraces queues traces without blocking: a full queue drops them and counts it.
+// OfferTraces queues traces without waiting for space: a full queue drops them and counts it.
 func (exporter *Exporter) OfferTraces(value otlp.TracesRequest) {
 	_ = exporter.admitTraces(context.Background(), value, false)
 }
@@ -374,7 +390,7 @@ func (exporter *Exporter) admitTraces(ctx context.Context, value otlp.TracesRequ
 	if len(targets) == 0 {
 		return nil
 	}
-	return exporter.admit(ctx, signalTraces, blocking, func(target *destination) ([]planned, int) {
+	return exporter.admit(ctx, targets, blocking, func(target *destination) ([]planned, int) {
 		fragments, tooLarge, repaired := target.traceFragments(value)
 		if registry := exporter.registry.Load(); registry != nil && target == targets[0] && repaired > 0 {
 			registry.Add("trace_spans_repaired_total", uint64(repaired), selfmetrics.Label{Name: "reason", Value: "invalid_parent"})
@@ -383,12 +399,12 @@ func (exporter *Exporter) admitTraces(ctx context.Context, value otlp.TracesRequ
 	})
 }
 
-// OfferMetrics queues metrics without blocking and without returning an error.
+// OfferMetrics queues metrics without waiting for space.
 func (exporter *Exporter) OfferMetrics(value []telemetry.MetricSample) {
 	exporter.OfferMetricsAndWorkloads(value, nil)
 }
 
-// OfferMetricsAndWorkloads queues all metric families in one bounded OTLP request.
+// OfferMetricsAndWorkloads keeps the series of a pod or workload together.
 func (exporter *Exporter) OfferMetricsAndWorkloads(samples []telemetry.MetricSample, workloads []telemetry.WorkloadMetric) {
 	if len(exporter.destinations[signalMetrics]) == 0 {
 		return
@@ -397,62 +413,63 @@ func (exporter *Exporter) OfferMetricsAndWorkloads(samples []telemetry.MetricSam
 	exporter.cpuMu.Lock()
 	cpu := exporter.cpu.update(samples)
 	exporter.cpuMu.Unlock()
-	body := encodeMetrics(samples, cpu)
-	if len(workloads) > 0 {
-		body = append(body, encodeWorkloads(workloads)...)
-	}
-	// The self metrics are not added here: the self-metrics worker sends them through
-	// OfferSelfMetrics on their own schedule, and they must arrive once.
-	exporter.offerMetricBody(body, len(samples)+len(workloads)*4)
+	exporter.offerResources(samples, cpu, workloads)
 }
 
 // OfferWorkloads queues workload replica metrics for the metrics destination.
 func (exporter *Exporter) OfferWorkloads(value []telemetry.WorkloadMetric) {
-	if len(value) == 0 || len(exporter.destinations[signalMetrics]) == 0 {
-		return
+	if len(value) > 0 {
+		exporter.offerResources(nil, nil, value)
 	}
-	exporter.offerMetricBody(encodeWorkloads(value), len(value)*4)
 }
 
-// OfferSelfMetrics queues the local registry snapshot as OTLP metrics.
-func (exporter *Exporter) OfferSelfMetrics(value []selfmetrics.Sample) {
-	if len(value) == 0 || len(exporter.destinations[signalMetrics]) == 0 {
-		return
+// metricTargets groups destinations that can share the same encoded requests.
+func (exporter *Exporter) metricTargets() map[int][]*destination {
+	groups := make(map[int][]*destination)
+	for _, target := range exporter.destinations[signalMetrics] {
+		count := len(target.shards)
+		groups[count] = append(groups[count], target)
 	}
-	exporter.offerMetricBody(encodeSelfMetrics(value), len(value))
+	return groups
 }
 
-// offerMetricBody queues one encoded metrics request on the shards in turn.
-func (exporter *Exporter) offerMetricBody(body []byte, count int) {
+// offerMetricBody queues one request on the same sender at each compatible destination.
+func (exporter *Exporter) offerMetricBody(targets []*destination, shardIndex int, body []byte, count int) {
 	if len(body) == 0 {
 		return
 	}
-	turn := exporter.roundRobin.Add(1)
-	_ = exporter.admit(context.Background(), signalMetrics, false, func(target *destination) ([]planned, int) {
+	_ = exporter.admit(context.Background(), targets, false, func(target *destination) ([]planned, int) {
 		if len(body) > target.fragmentLimit {
 			return nil, count
 		}
-		shardIndex := int(turn % uint64(len(target.shards))) // #nosec G115 -- small
 		return []planned{{shardIndex, &fragment{body: body, size: len(body), count: count, streams: 1}}}, 0
 	})
 }
 
 // admit hands the fragments of one request to every destination of the signal.
-func (exporter *Exporter) admit(ctx context.Context, signal int, blocking bool, build func(*destination) ([]planned, int)) error {
-	exporter.admission.RLock()
-	defer exporter.admission.RUnlock()
-	targets := exporter.destinations[signal]
+func (exporter *Exporter) admit(ctx context.Context, targets []*destination, blocking bool, build func(*destination) ([]planned, int)) error {
+	// Only shutdown takes the exclusive lock. A late call must not wait behind
+	// an outstanding disk operation once Close has returned.
+	closed := !exporter.admission.TryRLock()
+	if !closed {
+		defer exporter.admission.RUnlock()
+	}
+	select {
+	case <-exporter.stop:
+		closed = true
+	default:
+	}
 	plans := make([][]planned, len(targets))
 	for index, target := range targets {
 		var tooLarge int
 		plans[index], tooLarge = build(target)
-		if exporter.closed {
+		if closed {
 			exporter.drop(target, reasonClosed, countOf(plans[index])+tooLarge, sizeOf(plans[index]), 0)
 			continue
 		}
 		exporter.drop(target, reasonBatchTooLarge, tooLarge, 0, 0)
 	}
-	if exporter.closed {
+	if closed {
 		if blocking {
 			return ErrClosed
 		}
@@ -469,9 +486,8 @@ func (exporter *Exporter) admit(ctx context.Context, signal int, blocking bool, 
 			}
 		}
 	}
-	// Reserve the blocking destinations all at once, so that a cancellation never leaves one
-	// destination with the data and another without it. A request larger than a whole shard is
-	// admitted fragment by fragment instead.
+	// Capacity reservation is atomic for fitting blocking destinations. Commits are
+	// sequential, so cancellation or a storage error can still leave partial delivery.
 	reserved := make([]bool, len(targets))
 	if blocking {
 		started := time.Now()
@@ -482,8 +498,11 @@ func (exporter *Exporter) admit(ctx context.Context, signal int, blocking bool, 
 			}
 		}
 		for len(waiting) > 0 {
-			wait := exporter.capacityChanged()
-			if exporter.reserveAll(targets, plans, waiting) {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			wait := exporter.reserveAll(targets, plans, waiting)
+			if wait == nil {
 				for _, index := range waiting {
 					reserved[index] = true
 				}
@@ -574,25 +593,34 @@ func fits(target *destination, plans []planned) bool {
 	return true
 }
 
-func (exporter *Exporter) reserveAll(targets []*destination, plans [][]planned, waiting []int) bool {
-	type taken struct {
-		current *shard
-		item    *fragment
-	}
-	var done []taken
+// reserveAll returns nil on success or the notification to wait for on failure.
+func (exporter *Exporter) reserveAll(targets []*destination, plans [][]planned, waiting []int) <-chan struct{} {
+	// No other reservation may observe temporary charges that roll back silently.
+	// Workers release the shard mutex before notifying capacity waiters.
+	exporter.capacityMu.Lock()
+	defer exporter.capacityMu.Unlock()
 	for _, index := range waiting {
-		for _, item := range plans[index] {
-			current := targets[index].shards[item.shard]
-			if !current.reserve(item.fragment) {
-				for _, previous := range done {
-					previous.current.unreserve(nil, previous.item)
-				}
-				return false
+		for position, item := range plans[index] {
+			if targets[index].shards[item.shard].reserve(item.fragment) {
+				continue
 			}
-			done = append(done, taken{current, item.fragment})
+			// Roll back the visited prefix without allocating a second list of fragments.
+			for _, previous := range waiting {
+				prefix := plans[previous]
+				if previous == index {
+					prefix = prefix[:position]
+				}
+				for _, reserved := range prefix {
+					targets[previous].shards[reserved.shard].unreserve(nil, reserved.fragment)
+				}
+				if previous == index {
+					break
+				}
+			}
+			return exporter.capacity
 		}
 	}
-	return true
+	return nil
 }
 
 func (exporter *Exporter) reserveOne(ctx context.Context, current *shard, item *fragment, wait bool) error {
@@ -603,8 +631,11 @@ func (exporter *Exporter) reserveOne(ctx context.Context, current *shard, item *
 		}
 	}()
 	for {
-		changed := exporter.capacityChanged()
-		if current.reserve(item) {
+		exporter.capacityMu.Lock()
+		changed := exporter.capacity
+		reserved := current.reserve(item)
+		exporter.capacityMu.Unlock()
+		if reserved {
 			return nil
 		}
 		if !wait || item.physical > current.capacity {
@@ -629,10 +660,14 @@ func (exporter *Exporter) recordBlocked(targets []*destination, waiting []int, s
 }
 
 // commit stores a reserved fragment in its shard. A disk write that fails is retried with
-// Alloy's WAL backoff (50ms to 30s) while a blocking caller waits; a non-blocking offer drops it.
+// Alloy's WAL backoff (50ms to 30s) while a blocking caller waits; an offer drops it after one attempt.
 // The admission time is taken here, after any wait for space or for the disk, so that the time a
 // caller was blocked never counts toward WAL_MAX_SEGMENT_AGE or BATCH_WAIT.
 func (exporter *Exporter) commit(ctx context.Context, current *shard, item *fragment, blocking bool) error {
+	if err := ctx.Err(); err != nil {
+		current.unreserve(exporter, item)
+		return err
+	}
 	target := current.owner
 	item.admitted = time.Now()
 	if current.disk != nil {
@@ -669,12 +704,6 @@ func (exporter *Exporter) commit(ctx context.Context, current *shard, item *frag
 	current.push(item)
 	exporter.setQueueMetric(target)
 	return nil
-}
-
-func (exporter *Exporter) capacityChanged() <-chan struct{} {
-	exporter.capacityMu.Lock()
-	defer exporter.capacityMu.Unlock()
-	return exporter.capacity
 }
 
 func (exporter *Exporter) capacityReleased() {

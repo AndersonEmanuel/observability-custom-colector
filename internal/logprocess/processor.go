@@ -85,7 +85,7 @@ func New(settings config.LogsProcessing) *Processor {
 		processor.samplingMin = severityNumber(settings.Sampling.KeepMinimumLevel)
 	}
 	processor.needsIdentity = len(settings.Profiles) > 0 || processor.timestamp != nil ||
-		processor.limiter != nil || processor.sampling != nil
+		settings.Limit != nil && settings.Limit.ByLabelName != "" || processor.sampling != nil
 	return processor
 }
 
@@ -106,22 +106,58 @@ func (processor *Processor) Process(records []otlp.LogRecord, resource otlp.Reso
 	if len(records) == 0 {
 		return records
 	}
-	var identity identity // only built when a setting reads it: it costs a map per call
+	stream := processor.prepare(resource, 0)
+	return stream.process(records, 0)
+}
+
+// Prepare binds one worker's immutable resource, profile and scratch space. The worker
+// calls the returned function serially, with the first physical line's ordinal at its
+// Kubernetes timestamp. A zero ordinal requests local numbering for a standalone batch.
+func (processor *Processor) Prepare(resource otlp.Resource, minimum int32) func([]otlp.LogRecord, uint64) []otlp.LogRecord {
+	stream := processor.prepare(resource, minimum)
+	return stream.process
+}
+
+type streamProcessor struct {
+	processor  *Processor
+	resource   otlp.Resource
+	identity   identity
+	profile    *config.LogsProfile
+	output     int
+	limitLabel string
+	minimum    int32
+	values     *fieldValues
+}
+
+func (processor *Processor) prepare(resource otlp.Resource, minimum int32) streamProcessor {
+	var identity identity
+	var limitLabel string
 	if processor.needsIdentity {
-		identity = newIdentity(resource)
+		byLabel := processor.limiter != nil && processor.limiter.settings.ByLabelName != ""
+		identity = newIdentity(resource, len(processor.settings.Profiles) > 0 || byLabel, processor.timestamp != nil || processor.sampling != nil)
+		if byLabel {
+			limitLabel = identity.label(processor.limiter.settings.ByLabelName)
+		}
 	}
 	profile := processor.profile(identity)
+	output := processor.output
+	if profile != nil && profile.OutputSource != "" {
+		output = processor.fields.index[profile.OutputSource]
+	}
+	return streamProcessor{
+		processor: processor, resource: resource, identity: identity, profile: profile, output: output,
+		limitLabel: limitLabel, minimum: minimum, values: processor.fields.newValues(),
+	}
+}
+
+func (stream *streamProcessor) process(records []otlp.LogRecord, ordinal uint64) []otlp.LogRecord {
+	processor, profile, values := stream.processor, stream.profile, stream.values
 	processor.counters.received.Add(uint64(len(records)))
 	if profile != nil && profile.Action == "drop" {
 		processor.counters.drop(reasonProfile, len(records))
 		return records[:0]
 	}
-	output := processor.output
-	if profile != nil && profile.OutputSource != "" {
-		output = processor.fields.index[profile.OutputSource]
-	}
-	values := processor.fields.newValues()
-	occurrences := newOccurrences()
+	var occurrences occurrences
 	kept := records[:0]
 	for _, record := range records {
 		record.Body.StringValue = telemetry.CleanLog(record.Body.StringValue)
@@ -130,34 +166,41 @@ func (processor *Processor) Process(records []otlp.LogRecord, resource otlp.Reso
 			processor.counters.drop(reasonMalformed, 1)
 			continue
 		}
-		if !processor.severity(&record, values) {
+		if !processor.severity(&record, values) || record.SeverityNumber != 0 && record.SeverityNumber < stream.minimum {
 			processor.counters.drop(reasonLevel, 1)
 			continue
 		}
+		sourceTime := record.TimeUnixNano
 		if processor.timestamp != nil {
-			processor.applyTimestamp(&record, values, identity)
+			processor.applyTimestamp(&record, values, stream.identity)
 		}
 		if processor.dropped(record, values) {
 			processor.counters.drop(reasonDropRule, 1)
 			continue
 		}
-		if !processor.sampled(record, identity, occurrences) {
-			processor.counters.drop(reasonSampling, 1)
-			continue
+		if processor.sampling != nil {
+			number := ordinal
+			if number == 0 {
+				number = occurrences.next(sourceTime)
+			}
+			if !processor.sampled(record, stream.identity, sourceTime, number) {
+				processor.counters.drop(reasonSampling, 1)
+				continue
+			}
 		}
-		if processor.limiter != nil && !processor.admit(identity) {
+		if processor.limiter != nil && !processor.admit(stream.limitLabel) {
 			processor.counters.drop(reasonLimit, 1)
 			continue
 		}
-		if output >= 0 && values.present[output] && values.values[output] != "" {
-			record.Body.StringValue = values.values[output] // cleaned and masked below
+		if stream.output >= 0 && values.present[stream.output] && values.values[stream.output] != "" {
+			record.Body.StringValue = values.values[stream.output] // cleaned and masked below
 		}
 		record.Body.StringValue = processor.mask(record.Body.StringValue)
 		if strings.TrimSpace(record.Body.StringValue) == "" {
 			processor.counters.drop(reasonEmpty, 1)
 			continue
 		}
-		processor.attachAttributes(&record, values, resource)
+		processor.attachAttributes(&record, values, stream.resource)
 		kept = append(kept, record)
 	}
 	processor.counters.kept.Add(uint64(len(kept)))

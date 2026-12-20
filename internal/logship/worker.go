@@ -31,11 +31,12 @@ const (
 type outcome int
 
 const (
-	outcomeRetry     outcome = iota // the stream ended or failed: open it again
-	outcomeFinished                 // clean EOF of a terminated container
-	outcomeStopped                  // the context ended
-	outcomeForbidden                // HTTP 403: no permission on pods/log
-	outcomeGone                     // HTTP 404: the pod no longer exists
+	outcomeRetry       outcome = iota // the stream ended or failed: open it again
+	outcomeFinished                   // clean EOF of a terminated container
+	outcomeStopped                    // the context ended
+	outcomeUnavailable                // repeated open failures while another container waits
+	outcomeForbidden                  // HTTP 403: no permission on pods/log
+	outcomeGone                       // HTTP 404: the pod no longer exists
 )
 
 // replay skips the lines that the API sends again after a reconnect. It is fixed when the request
@@ -44,10 +45,12 @@ const (
 type replay struct {
 	since     time.Time
 	remaining uint64
+	lateLines uint64 // out-of-order lines below the advancing cursor in this response
 }
 
 // record is the record being assembled from one or more physical lines.
 type record struct {
+	ordinal uint64
 	text    []byte
 	at      time.Time
 	level   string
@@ -83,6 +86,7 @@ func (gaps *arrivals) silenceLimit(fallback, minimumGap time.Duration) time.Dura
 
 // worker reads one container. Only its own goroutine touches its fields, except the atomics.
 type worker struct {
+	process      func([]otlp.LogRecord, uint64) []otlp.LogRecord
 	pipeline     *pipeline
 	target       *target
 	known        bool     // the position came from an earlier read
@@ -93,6 +97,7 @@ type worker struct {
 	lastActivity time.Time
 	removed      atomic.Bool
 	failures     atomic.Int32
+	firstOpen    atomic.Pointer[time.Time]
 	open         atomic.Bool
 	lagSeconds   atomic.Int64
 }
@@ -106,6 +111,9 @@ func (worker *worker) metric(name string, amount uint64, labels ...selfmetrics.L
 func (worker *worker) run(runContext context.Context) outcome {
 	defer worker.flush()
 	pipeline := worker.pipeline
+	if processor, ok := pipeline.processor.(streamProcessor); ok {
+		worker.process = processor.Prepare(worker.target.resource, pipeline.minLevel)
+	}
 	restarts := worker.target.container.Restarts
 	if worker.cursor.finished && restarts != worker.cursor.restarts {
 		// A completed generation cannot contribute timestamps or private-key state to the next.
@@ -117,7 +125,9 @@ func (worker *worker) run(runContext context.Context) outcome {
 		}
 		if !worker.cursor.finished || restarts > worker.cursor.restarts+1 {
 			worker.cursor.finished = false
-			worker.readPrevious(runContext)
+			if worker.readPrevious(runContext) == outcomeStopped {
+				return outcomeStopped
+			}
 		}
 		// The new run is read from its start: the timestamps and the private-key state of the
 		// previous run, now handed over, do not apply to it.
@@ -138,11 +148,15 @@ func (worker *worker) run(runContext context.Context) outcome {
 		if runContext.Err() != nil || worker.removed.Load() {
 			break
 		}
-		if time.Since(opened) >= pipeline.timing.backoffMaximum {
+		if worker.firstOpen.Load() != nil && time.Since(opened) >= pipeline.timing.backoffMaximum {
 			retry.reset()
 			worker.failures.Store(0)
 		} else {
-			worker.failures.Add(1)
+			// A failing endpoint must not monopolize a slot indefinitely. A worker
+			// waiting for its first request token has no failures and keeps its turn.
+			if worker.failures.Add(1) >= 3 && worker.firstOpen.Load() == nil && pipeline.waiting.Load() {
+				return outcomeUnavailable
+			}
 		}
 		worker.metric("log_stream_reconnects_total", 1)
 		if !retry.wait(runContext) {
@@ -153,15 +167,37 @@ func (worker *worker) run(runContext context.Context) outcome {
 }
 
 // readPrevious reads the end of the run before a restart, which usually says why it stopped.
-func (worker *worker) readPrevious(runContext context.Context) {
-	pipeline := worker.pipeline
-	if !pipeline.limiter.wait(runContext) {
-		return
+// A transient failure gets one retry from the last complete line. Cancellation
+// preserves the old generation for the next worker, even during backoff.
+func (worker *worker) readPrevious(runContext context.Context) outcome {
+	for attempt := 0; attempt < 2; attempt++ {
+		if !worker.pipeline.limiter.wait(runContext) {
+			return outcomeStopped
+		}
+		result := worker.previousAttempt(runContext)
+		if runContext.Err() != nil {
+			return outcomeStopped
+		}
+		if result != outcomeRetry {
+			return result
+		}
+		if attempt == 0 && !sleep(runContext, worker.pipeline.timing.backoffMinimum) {
+			return outcomeStopped
+		}
 	}
+	return outcomeRetry
+}
+
+func (worker *worker) previousAttempt(runContext context.Context) outcome {
+	pipeline := worker.pipeline
 	body, err := pipeline.source.Logs(runContext, worker.request(true))
 	if err != nil {
 		worker.metric("log_previous_reads_total", 1, selfmetrics.Label{Name: "result", Value: "failure"})
-		return
+		switch reasonOf(err) {
+		case "http_400", "http_403", "http_404":
+			return outcomeGone
+		}
+		return outcomeRetry
 	}
 	defer func() { _ = body.Close() }()
 	counting := &countingReader{reader: io.LimitReader(body, previousMaxBytes)}
@@ -180,6 +216,10 @@ func (worker *worker) readPrevious(runContext context.Context) {
 		result = "partial"
 	}
 	worker.metric("log_previous_reads_total", 1, selfmetrics.Label{Name: "result", Value: result})
+	if end != readEndOfFile {
+		return outcomeRetry
+	}
+	return outcomeFinished
 }
 
 func (worker *worker) request(previous bool) kube.LogRequest {
@@ -210,6 +250,10 @@ func (worker *worker) follow(runContext context.Context) outcome {
 			return outcomeGone
 		}
 		return outcomeRetry
+	}
+	if worker.firstOpen.Load() == nil {
+		opened := time.Now()
+		worker.firstOpen.Store(&opened)
 	}
 	pipeline.opens.Add(1)
 	watch := !worker.target.container.Terminated && pipeline.rotation.enabled(streamContext)
@@ -303,7 +347,7 @@ func (worker *worker) accept(line physicalLine, resume *replay, now time.Time) {
 	if line.stamp.IsZero() {
 		// Like Alloy, a line without a timestamp is kept with the time it was read; it does not
 		// move the position, so a reconnect may send it again.
-		worker.metric("log_lines_total", 1, selfmetrics.Label{Name: "result", Value: "invalid"})
+		worker.pipeline.invalid.Add(1)
 	} else {
 		if !resume.since.IsZero() {
 			if line.stamp.Before(resume.since) {
@@ -316,13 +360,20 @@ func (worker *worker) accept(line physicalLine, resume *replay, now time.Time) {
 		}
 		worker.lagSeconds.Store(int64(max(0, now.Sub(line.stamp)) / time.Second))
 	}
-	worker.metric("log_lines_total", 1, selfmetrics.Label{Name: "result", Value: "received"})
+	worker.pipeline.received.Add(1)
 	if line.truncated {
-		worker.metric("log_lines_total", 1, selfmetrics.Label{Name: "result", Value: "truncated"})
+		worker.pipeline.truncated.Add(1)
 	}
 	before := worker.cursor
+	ordinal := uint64(1)
 	if !line.stamp.IsZero() {
-		worker.cursor.advance(line.stamp)
+		ordinal = worker.cursor.advance(line.stamp)
+		if ordinal == 0 {
+			// Older lines do not advance the saved timestamp. Give them distinct
+			// ordinals within this response without keeping a map of timestamps.
+			resume.lateLines++
+			ordinal = resume.lateLines
+		}
 	}
 	content := line.content
 	if removableCharacters(content) {
@@ -341,7 +392,7 @@ func (worker *worker) accept(line physicalLine, resume *replay, now time.Time) {
 		}
 		// Not part of a key: the key had no end line. Read on, as the line is not secret.
 		worker.cursor.inKey, worker.keyLines = false, 0
-		worker.metric("log_private_keys_unterminated_total", 1)
+		worker.pipeline.unterminated.Add(1)
 	}
 	if beginsKey(content) {
 		worker.cursor.inKey, worker.keyLines = true, 0
@@ -358,7 +409,7 @@ func (worker *worker) accept(line physicalLine, resume *replay, now time.Time) {
 		if at.IsZero() {
 			at = now
 		}
-		worker.pending = record{text: append(worker.pending.text[:0], content...), at: at,
+		worker.pending = record{ordinal: ordinal, text: append(worker.pending.text[:0], content...), at: at,
 			level: levelOf(content), lines: 1, updated: now}
 	}
 	if worker.pipeline.multiline == multilineOff {
@@ -409,17 +460,20 @@ func (worker *worker) flushAt(at position) {
 	body = strings.TrimRight(body, " \t\r\n")
 	var records []otlp.LogRecord
 	if body != "" {
-		severity := severityNumber(pending.level)
-		if severity != 0 && severity < worker.pipeline.minLevel {
-			worker.metric("log_lines_total", 1, selfmetrics.Label{Name: "result", Value: "filtered"})
+		item := otlp.LogRecord{
+			TimeUnixNano: otlp.Nanos(pending.at.UnixNano()), // #nosec G115 -- after 1970
+			SeverityText: pending.level, Body: otlp.Value{StringValue: body},
+		}
+		if worker.process != nil {
+			records = worker.process([]otlp.LogRecord{item}, pending.ordinal)
 		} else {
-			records = worker.pipeline.processor.Process([]otlp.LogRecord{{
-				TimeUnixNano:   otlp.Nanos(pending.at.UnixNano()), // #nosec G115 -- after 1970
-				SeverityNumber: severity, SeverityText: pending.level, Body: otlp.Value{StringValue: body},
-			}}, worker.target.resource)
-			if len(records) == 0 {
-				worker.metric("log_lines_total", 1, selfmetrics.Label{Name: "result", Value: "filtered"})
+			item.SeverityNumber = severityNumber(pending.level)
+			if item.SeverityNumber == 0 || item.SeverityNumber >= worker.pipeline.minLevel {
+				records = worker.pipeline.processor.Process([]otlp.LogRecord{item}, worker.target.resource)
 			}
+		}
+		if len(records) == 0 {
+			worker.pipeline.filtered.Add(1)
 		}
 	}
 	worker.handoff(records, at)

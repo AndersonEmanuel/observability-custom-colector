@@ -1,6 +1,7 @@
 package traces
 
 import (
+	"bufio"
 	"compress/gzip"
 	"compress/zlib"
 	"errors"
@@ -96,10 +97,19 @@ func (server *Server) decodeHTTP(writer http.ResponseWriter, request *http.Reque
 		return nil, http.StatusUnsupportedMediaType
 	}
 	limit := server.settings.HTTPMaxRequestBodySize
+	if request.ContentLength > int64(limit) {
+		return nil, http.StatusRequestEntityTooLarge
+	}
 	var body io.Reader = http.MaxBytesReader(writer, request.Body, int64(limit))
 	encoding := request.Header.Get("Content-Encoding")
 	if encoding != "" && !slices.Contains(server.settings.HTTPCompressionAlgorithms, encoding) {
 		return nil, http.StatusUnsupportedMediaType
+	}
+	// Give decompressors a ByteReader so their read-ahead stays visible here.
+	var wire *bufio.Reader
+	if encoding != "" && encoding != "identity" {
+		wire = bufio.NewReader(body)
+		body = wire
 	}
 	switch encoding {
 	case "", "identity":
@@ -122,6 +132,14 @@ func (server *Server) decodeHTTP(writer http.ResponseWriter, request *http.Reque
 	}
 	if err != nil {
 		return nil, http.StatusBadRequest
+	}
+	if wire != nil {
+		if _, err := wire.ReadByte(); err != io.EOF {
+			if _, large := errors.AsType[*http.MaxBytesError](err); large {
+				return nil, http.StatusRequestEntityTooLarge
+			}
+			return nil, http.StatusBadRequest
+		}
 	}
 	result := newCollected(server.settings.MaxSpansPerRequest, server.settings.MaxResourceGroups)
 	switch err := read(data, result); {

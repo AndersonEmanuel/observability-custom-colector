@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -58,8 +59,8 @@ type Loop struct {
 	cycleCompleted   func(succeeded bool)
 	selfMetrics      *selfmetrics.Registry
 	publishedByWatch atomic.Bool
-	// pending is nil until RunDelivery runs: then Cycle queues here and never waits for delivery.
-	pending chan []byte
+	// Separate delivery keeps compression and network waits off the sampling worker.
+	pending *pendingQueue
 }
 
 // SetExporter adds the optional destination after samples have been cleaned.
@@ -179,12 +180,14 @@ func (loop *Loop) Cycle(cycleContext context.Context) (Report, error) {
 	if !loop.publishedByWatch.Load() {
 		loop.pods.SetFresh(inventoryOf(loop.cluster, state), state.FreshUntil)
 	}
-	samples, statuses, skipped := observe(loop.cluster, state, now)
+	_, takesPoints := loop.exporter.(pointSink)
+	keepMeasured := loop.exporter != nil && loop.metricsEnabled && !takesPoints
+	samples, measured, statuses, skipped := observe(loop.cluster, state, now, keepMeasured)
 	if !loop.metricsEnabled {
 		samples = nil
 	}
 	if loop.exporter != nil && loop.metricsEnabled {
-		loop.offerMetrics(state, samples, now)
+		loop.offerMetrics(state, measured, len(samples)-len(measured), now)
 	}
 	report := Report{
 		Pods: len(state.Pods), Skipped: skipped + state.Skipped, Forbidden: len(state.Forbidden),
@@ -207,7 +210,7 @@ func (loop *Loop) Cycle(cycleContext context.Context) (Report, error) {
 		for _, batch := range batches {
 			loop.enqueue(batch)
 		}
-		report.Buffered = len(loop.pending)
+		report.Buffered = loop.pending.length()
 		return report, nil
 	}
 	for _, batch := range batches {
@@ -223,31 +226,17 @@ func (loop *Loop) Cycle(cycleContext context.Context) (Report, error) {
 
 // offerMetrics gives the export the points when it takes them, and otherwise the samples that have
 // a measurement and the workloads. A container without usage is never sent as 0 bytes and 0 CPU.
-func (loop *Loop) offerMetrics(state kube.Snapshot, samples []telemetry.MetricSample, now time.Time) {
+func (loop *Loop) offerMetrics(state kube.Snapshot, measured []telemetry.MetricSample, missing int, now time.Time) {
+	if !loop.stateEnabled {
+		state.States = nil
+		state.SkipPodState = true
+	}
 	if sink, ok := loop.exporter.(pointSink); ok {
-		if !loop.stateEnabled {
-			state.States = nil
-		}
 		result, dropped, missing := statePoints(loop.cluster, state, now, loop.cpu)
-		if !loop.stateEnabled {
-			result = slices.DeleteFunc(result, func(point metricpoint.Point) bool {
-				return !strings.HasPrefix(point.Name, "container_") && !strings.HasPrefix(point.Name, "log_sentinel_")
-			})
-		}
 		loop.count("usage_missing_total", missing, selfmetrics.Label{Name: "reason", Value: "absent"})
 		loop.count("metric_points_dropped_total", dropped, selfmetrics.Label{Name: "reason", Value: "capacity"})
 		sink.OfferPoints(result)
 		return
-	}
-	measured := make([]telemetry.MetricSample, 0, len(samples))
-	missing := 0
-	for _, sample := range samples {
-		key := kube.ContainerKey{Namespace: sample.Identity.Namespace, Pod: sample.Identity.Pod, Container: sample.Container}
-		if _, present := state.Usage[key]; present {
-			measured = append(measured, sample)
-		} else {
-			missing++
-		}
 	}
 	loop.count("usage_missing_total", missing, selfmetrics.Label{Name: "reason", Value: "absent"})
 	workloads := make([]telemetry.WorkloadMetric, 0, len(state.States))
@@ -309,26 +298,73 @@ func (loop *Loop) reportForbidden(forbidden []string) {
 		"count", len(forbidden), "namespaces", strings.Join(shown, ","))
 }
 
-// enqueue hands a batch to the central sender without waiting. When the sender is far behind, the
-// oldest pending batch is dropped and counted, as the buffer itself would.
-func (loop *Loop) enqueue(batch []byte) {
-	for {
+type pendingBatch struct {
+	body  []byte
+	since time.Time
+}
+
+// pendingQueue makes eviction and admission atomic with respect to the sender.
+// Only the sender compresses batches, always outside the lock.
+type pendingQueue struct {
+	mutex       sync.Mutex
+	batches     [maxPendingBatches]pendingBatch
+	head, count int
+	ready       chan struct{}
+}
+
+func (queue *pendingQueue) length() int {
+	queue.mutex.Lock()
+	defer queue.mutex.Unlock()
+	return queue.count
+}
+
+func (loop *Loop) enqueue(body []byte) {
+	queue := loop.pending
+	queue.mutex.Lock()
+	full := queue.count == len(queue.batches)
+	tail := (queue.head + queue.count) % len(queue.batches)
+	queue.batches[tail] = pendingBatch{body: body, since: time.Now()}
+	if full {
+		queue.head = (queue.head + 1) % len(queue.batches)
+	} else {
+		queue.count++
+	}
+	// A bounded drain may finish with more batches waiting.
+	select {
+	case queue.ready <- struct{}{}:
+	default:
+	}
+	queue.mutex.Unlock()
+	if full {
+		loop.dropped(1)
+	}
+}
+
+func (queue *pendingQueue) pop() (pendingBatch, bool) {
+	queue.mutex.Lock()
+	defer queue.mutex.Unlock()
+	if queue.count == 0 {
+		return pendingBatch{}, false
+	}
+	batch := queue.batches[queue.head]
+	queue.batches[queue.head] = pendingBatch{}
+	queue.head = (queue.head + 1) % len(queue.batches)
+	queue.count--
+	if queue.count == 0 {
+		// Consume any notification that arrived while the sender was draining.
 		select {
-		case loop.pending <- batch:
-			return
-		default:
-		}
-		select {
-		case <-loop.pending:
-			loop.dropped(1)
+		case <-queue.ready:
 		default:
 		}
 	}
+	return batch, true
 }
 
 // EnableSeparateDelivery makes Cycle queue its batches for RunDelivery instead of sending them.
 // Call it before the first Cycle and run RunDelivery.
-func (loop *Loop) EnableSeparateDelivery() { loop.pending = make(chan []byte, maxPendingBatches) }
+func (loop *Loop) EnableSeparateDelivery() {
+	loop.pending = &pendingQueue{ready: make(chan struct{}, 1)}
+}
 
 // RunDelivery is the central sender: it takes the queued batches into the buffer and sends them,
 // at once when there are new ones and every retryInterval while some wait. It owns the buffer.
@@ -339,17 +375,15 @@ func (loop *Loop) RunDelivery(deliveryContext context.Context, retryInterval tim
 		select {
 		case <-deliveryContext.Done():
 			return
-		case batch := <-loop.pending:
-			loop.take(batch)
+		case <-loop.pending.ready:
 		case <-ticker.C:
 		}
-		for drained := false; !drained; { // the rest of the queue, without waiting
-			select {
-			case batch := <-loop.pending:
-				loop.take(batch)
-			default:
-				drained = true
+		for range maxPendingBatches {
+			batch, ok := loop.pending.pop()
+			if !ok {
+				break
 			}
+			loop.take(batch)
 		}
 		if _, err := loop.flush(deliveryContext); err != nil && deliveryContext.Err() == nil {
 			loop.log.Warn("telemetry batch unreadable", "error", err.Error())
@@ -358,8 +392,8 @@ func (loop *Loop) RunDelivery(deliveryContext context.Context, retryInterval tim
 	}
 }
 
-func (loop *Loop) take(batch []byte) {
-	if err := loop.buffer.Append(batch); err != nil {
+func (loop *Loop) take(batch pendingBatch) {
+	if err := loop.buffer.AppendAt(batch.body, batch.since); err != nil {
 		loop.log.Warn("telemetry batch not buffered", "error", err.Error())
 		loop.dropped(1)
 	}
@@ -386,8 +420,11 @@ func (loop *Loop) reportBuffer() {
 
 func (loop *Loop) flush(cycleContext context.Context) (int, error) {
 	delivered := 0
-	loop.buffer.Expire()
-	for loop.buffer.Len() > 0 {
+	for {
+		loop.buffer.Expire()
+		if loop.buffer.Len() == 0 {
+			break
+		}
 		body, err := loop.buffer.Front()
 		if err != nil {
 			loop.buffer.Pop() // unreadable: never let it block the ones behind

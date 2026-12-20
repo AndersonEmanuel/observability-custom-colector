@@ -218,3 +218,21 @@ func TestSecurityLogAttributeSettings(t *testing.T) {
 		}
 	}
 }
+
+func TestThreeParserCycle(t *testing.T) {
+	environment := logsEnvironment(map[string]string{
+		"COLLECTOR_LOGS_JSON_FIELDS":      "message",
+		"COLLECTOR_LOGS_LOGFMT_FIELDS":    "payload",
+		"COLLECTOR_LOGS_REGEX_EXPRESSION": "(?P<detail>.+)",
+		"COLLECTOR_LOGS_JSON_SOURCE":      "detail",
+		"COLLECTOR_LOGS_REGEX_SOURCE":     "payload",
+		"COLLECTOR_LOGS_LOGFMT_SOURCE":    "message",
+	})
+	if _, err := loadMap(environment); err == nil || !strings.Contains(err.Error(), "COLLECTOR_LOGS_JSON_SOURCE") || strings.Contains(err.Error(), "detail") {
+		t.Errorf("cycle: %v", err)
+	}
+	delete(environment, "COLLECTOR_LOGS_LOGFMT_SOURCE")
+	if _, err := loadMap(environment); err != nil {
+		t.Fatal(err)
+	}
+}

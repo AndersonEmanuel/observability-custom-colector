@@ -222,6 +222,9 @@ func (discovery *Discovery) store(input *source, name string, object cachedObjec
 	fits := discovery.cacheBytes+discovery.pendingBytes-old.size+object.size <= discovery.options.CacheBytes
 	if !known && !budget.allows(count, budget.count-count, othersReserved, discovery.client.maxItems) || !fits {
 		discovery.skipped++
+		if !input.truncated || object.size < input.smallestSkipped {
+			input.smallestSkipped = object.size
+		}
 		input.truncated = true
 		discovery.add("kubernetes_objects_skipped_total", 1, selfmetrics.Label{Name: "reason", Value: "capacity"})
 		if known { // keep the accounting right: the old copy is out of date

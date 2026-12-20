@@ -5,7 +5,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"slices"
-	"strconv"
 	"time"
 
 	"andersonemanuel/log-sentinel-collector/internal/inventory"
@@ -25,7 +24,6 @@ type target struct {
 	id          string
 	pod         inventory.Pod // without addresses and containers
 	container   inventory.Container
-	revision    string // changes when the worker has to start again
 	resource    otlp.Resource
 	encodedSize int
 }
@@ -54,7 +52,6 @@ func validUID(value string) bool {
 type running struct {
 	worker    *worker
 	cancel    context.CancelFunc
-	started   time.Time
 	stopping  bool
 	removedAt time.Time
 }
@@ -170,7 +167,13 @@ func (manager *manager) discover() {
 				overflow++
 				continue
 			}
-			targets[id] = manager.newTarget(id, pod, container)
+			item := manager.targets[id]
+			// A shared pointer identifies an unchanged worker revision.
+			if item == nil || item.container != container || item.pod.Name != pod.Name ||
+				item.pod.Workload != pod.Workload || item.pod.WorkloadKind != pod.WorkloadKind {
+				item = manager.newTarget(id, pod, container)
+			}
+			targets[id] = item
 			order = append(order, id)
 		}
 	}
@@ -192,7 +195,6 @@ func (manager *manager) newTarget(id string, pod inventory.Pod, container invent
 	resource := otlp.Resource{Attributes: attributes}
 	return &target{
 		id: id, pod: pod, container: container, resource: resource, encodedSize: resourceSize(resource),
-		revision: pod.Name + "\x00" + pod.Workload + "\x00" + pod.WorkloadKind + "\x00" + strconv.FormatInt(container.Restarts, 10) + "\x00" + strconv.FormatBool(container.Terminated),
 	}
 }
 
@@ -229,7 +231,7 @@ func (manager *manager) reconcile(runContext context.Context) {
 				continue
 			}
 		}
-		if found == nil || found.revision != current.worker.target.revision {
+		if found != current.worker.target {
 			manager.stop(current)
 		} else {
 			current.removedAt = time.Time{}
@@ -256,11 +258,25 @@ func (manager *manager) finished(identifier string) bool {
 	return saved.finished && saved.restarts == manager.targets[identifier].container.Restarts
 }
 
+func (manager *manager) ready(identifier string, now time.Time) bool {
+	return manager.active[identifier] == nil && !manager.finished(identifier) && !now.Before(manager.cooldown[identifier])
+}
+
+func (manager *manager) waitingCount(now time.Time) int {
+	count := 0
+	for _, identifier := range manager.order {
+		if manager.ready(identifier, now) {
+			count++
+		}
+	}
+	return count
+}
+
 // waiting lists the containers without a worker, never read or least recently read first.
 func (manager *manager) waiting(now time.Time) []string {
 	var result []string
 	for _, id := range manager.order {
-		if manager.active[id] == nil && !manager.finished(id) && !now.Before(manager.cooldown[id]) {
+		if manager.ready(id, now) {
 			result = append(result, id)
 		}
 	}
@@ -274,17 +290,21 @@ func (manager *manager) waiting(now time.Time) []string {
 // oldest streams give their slot after a minimum time, so every container is read in turn.
 func (manager *manager) rotate(now time.Time) {
 	limit := manager.shipper.settings.MaxStreams
-	waiting := len(manager.waiting(now))
+	waiting := manager.waitingCount(now)
+	manager.pipeline.waiting.Store(waiting > 0 && len(manager.active) >= limit)
 	if waiting == 0 || len(manager.active) < limit {
 		return
 	}
 	var candidates []*running
 	for _, current := range manager.active {
-		if !current.stopping && current.removedAt.IsZero() && now.Sub(current.started) >= manager.pipeline.timing.rotationSlice {
+		opened := current.worker.firstOpen.Load()
+		if opened != nil && !current.stopping && current.removedAt.IsZero() && now.Sub(*opened) >= manager.pipeline.timing.rotationSlice {
 			candidates = append(candidates, current)
 		}
 	}
-	slices.SortFunc(candidates, func(first, second *running) int { return first.started.Compare(second.started) })
+	slices.SortFunc(candidates, func(first, second *running) int {
+		return first.worker.firstOpen.Load().Compare(*second.worker.firstOpen.Load())
+	})
 	for _, current := range candidates[:min(len(candidates), waiting, manager.shipper.settings.RequestBurst)] {
 		manager.stop(current)
 		manager.pipeline.count("log_streams_rotated_total", 1)
@@ -304,6 +324,7 @@ func (manager *manager) admit(runContext context.Context) {
 		return
 	}
 	waiting := manager.waiting(time.Now())
+	manager.pipeline.waiting.Store(len(waiting) > free)
 	for _, id := range waiting[:min(free, len(waiting))] {
 		manager.start(runContext, manager.targets[id])
 	}
@@ -324,7 +345,7 @@ func (manager *manager) start(runContext context.Context, item *target) {
 	}
 	reader := &worker{pipeline: manager.pipeline, target: item, known: known, cursor: at, handed: at}
 	workerContext, cancel := context.WithCancel(runContext)
-	manager.active[item.id] = &running{worker: reader, cancel: cancel, started: time.Now()}
+	manager.active[item.id] = &running{worker: reader, cancel: cancel}
 	go func() {
 		result := reader.run(workerContext)
 		cancel()
@@ -336,8 +357,12 @@ func (manager *manager) retire(done completion) {
 	delete(manager.active, done.id)
 	manager.live[done.id] = done.worker.handed
 	now := time.Now()
-	manager.served[done.id] = now
+	if done.worker.firstOpen.Load() != nil {
+		manager.served[done.id] = now
+	}
 	switch done.outcome {
+	case outcomeUnavailable:
+		manager.cooldown[done.id] = now.Add(manager.pipeline.timing.goneWait)
 	case outcomeForbidden:
 		// Retried after a while, so that a repaired RoleBinding needs no restart.
 		manager.cooldown[done.id] = now.Add(manager.pipeline.timing.forbiddenWait)
@@ -362,7 +387,7 @@ func (manager *manager) report() {
 		}
 	}
 	pipeline := manager.pipeline
-	waiting := len(manager.waiting(time.Now()))
+	waiting := manager.waitingCount(time.Now())
 	if report := manager.shipper.reportHealth; report != nil {
 		reason := "ok"
 		switch {

@@ -484,7 +484,7 @@ func TestRotationCheckFollowsTheKubernetesVersion(t *testing.T) {
 			t.Errorf("%+v: got %v", test, got)
 		}
 		check.enabled(t.Context())
-		if test.mode == "auto" && test.err == nil && source.asked != 1 {
+		if test.mode == "auto" && source.asked != 1 {
 			t.Errorf("%+v: asked %d times", test, source.asked)
 		}
 	}

@@ -121,8 +121,12 @@ func resourceIdentity(attributes []otlp.Attribute) string {
 }
 
 func hashOf(value string) uint64 {
+	return hashBytes([]byte(value))
+}
+
+func hashBytes(value []byte) uint64 {
 	hash := fnv.New64a()
-	_, _ = hash.Write([]byte(value))
+	_, _ = hash.Write(value)
 	return hash.Sum64()
 }
 
@@ -379,9 +383,12 @@ func (target *destination) traceFragments(value otlp.TracesRequest) ([]planned, 
 
 // requestBody joins the fragments of a batch into one request.
 func (target *destination) requestBody(batch []*fragment) []byte {
+	if !target.loki && len(batch) == 1 {
+		return batch[0].body
+	}
 	total := 0
 	for _, item := range batch {
-		total += item.size + 1
+		total += item.size
 	}
 	if !target.loki {
 		body := make([]byte, 0, total)
@@ -390,7 +397,7 @@ func (target *destination) requestBody(batch []*fragment) []byte {
 		}
 		return body
 	}
-	body := make([]byte, 0, total+16)
+	body := make([]byte, 0, total+lokiEnvelopeSize+max(0, len(batch)-1))
 	body = append(body, `{"streams":[`...)
 	for index, item := range batch {
 		if index > 0 {

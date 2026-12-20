@@ -158,14 +158,14 @@ func TestStandaloneAnswersOnlyAfterAdmission(t *testing.T) {
 	if answer.Code != http.StatusServiceUnavailable || answer.Header().Get("Retry-After") != retryAfter {
 		t.Fatalf("refused admission answered %d", answer.Code)
 	}
-	if code, _ := server.exportGRPC(grpcRequest(t, protobufRequest(t), "")); code != grpcUnavailable {
+	if code, _ := server.exportGRPC(httptest.NewRecorder(), grpcRequest(t, protobufRequest(t), "")); code != grpcUnavailable {
 		t.Fatalf("gRPC refused admission answered %s", code)
 	}
 	server.submitter = nil
 	if answer := send(server, call{body: []byte(jsonRequest)}); answer.Code != http.StatusInternalServerError {
 		t.Fatalf("no destination answered %d", answer.Code)
 	}
-	if code, _ := server.exportGRPC(grpcRequest(t, protobufRequest(t), "")); code != grpcInternal {
+	if code, _ := server.exportGRPC(httptest.NewRecorder(), grpcRequest(t, protobufRequest(t), "")); code != grpcInternal {
 		t.Fatalf("gRPC without destination answered %s", code)
 	}
 }
@@ -236,7 +236,7 @@ func TestSecurityResourceGroupsNeverMixServices(t *testing.T) {
 		!strings.Contains(answer.Body.String(), `"rejectedSpans":"2"`) {
 		t.Fatalf("json partial success: %d %s", answer.Code, answer.Body)
 	}
-	if code, response := server.exportGRPC(grpcRequest(t, body, "")); code != grpcOK || !bytes.Equal(response, protobufResponse(2)) {
+	if code, response := server.exportGRPC(httptest.NewRecorder(), grpcRequest(t, body, "")); code != grpcOK || !bytes.Equal(response, protobufResponse(2)) {
 		t.Fatalf("gRPC partial success: %s %x", code, response)
 	}
 }
@@ -257,7 +257,7 @@ func TestLargeRequestsAreAcceptedWithinTheConfiguredLimits(t *testing.T) {
 	if answer := send(server, call{media: "application/x-protobuf", body: spansOf(t, 11, "big")}); answer.Code != http.StatusRequestEntityTooLarge {
 		t.Fatalf("over the span limit: %d", answer.Code)
 	}
-	if code, _ := server.exportGRPC(grpcRequest(t, spansOf(t, 11, "big"), "")); code != grpcResourceExhausted {
+	if code, _ := server.exportGRPC(httptest.NewRecorder(), grpcRequest(t, spansOf(t, 11, "big"), "")); code != grpcResourceExhausted {
 		t.Fatalf("gRPC over the span limit: %s", code)
 	}
 	jsonBody := `{"resourceSpans":[{"scopeSpans":[{"spans":[` + strings.TrimSuffix(strings.Repeat(`{},`, 11), ",") + `]}]}]}`
@@ -313,11 +313,11 @@ func TestSecurityGRPCGzipAndDecompressionBombs(t *testing.T) {
 	settings := config.DefaultTracesReceiver()
 	settings.GRPCMaxReceiveMessageSize = 64 << 10
 	server, submitter := standaloneServer(t, settings)
-	if code, _ := server.exportGRPC(grpcRequest(t, protobufRequest(t), "gzip")); code != grpcOK || len(submitter.received()) != 1 {
+	if code, _ := server.exportGRPC(httptest.NewRecorder(), grpcRequest(t, protobufRequest(t), "gzip")); code != grpcOK || len(submitter.received()) != 1 {
 		t.Fatalf("gzip: %s", code)
 	}
 	bomb := grpcRequest(t, make([]byte, 32<<20), "gzip")
-	if code, _ := server.exportGRPC(bomb); code != grpcResourceExhausted {
+	if code, _ := server.exportGRPC(httptest.NewRecorder(), bomb); code != grpcResourceExhausted {
 		t.Fatalf("bomb: %s", code)
 	}
 	for name, testCase := range map[string]struct {
@@ -337,7 +337,7 @@ func TestSecurityGRPCGzipAndDecompressionBombs(t *testing.T) {
 		if testCase.encoding != "" {
 			request.Header.Set("grpc-encoding", testCase.encoding)
 		}
-		if code, _ := server.exportGRPC(request); code != testCase.want {
+		if code, _ := server.exportGRPC(httptest.NewRecorder(), request); code != testCase.want {
 			t.Errorf("%s: got %s, want %s", name, code, testCase.want)
 		}
 	}
@@ -362,7 +362,7 @@ func TestGRPCTimeoutHeader(t *testing.T) {
 	submitter.block = make(chan struct{})
 	request := grpcRequest(t, protobufRequest(t), "")
 	request.Header.Set("grpc-timeout", "20m")
-	if code, _ := server.exportGRPC(request); code != grpcUnavailable {
+	if code, _ := server.exportGRPC(httptest.NewRecorder(), request); code != grpcUnavailable {
 		t.Fatalf("deadline: %s", code)
 	}
 }
@@ -385,7 +385,7 @@ func TestMemoryLimiterRefusesAboveTheSoftLimit(t *testing.T) {
 	if answer := send(server, call{body: []byte(jsonRequest)}); answer.Code != http.StatusServiceUnavailable {
 		t.Fatalf("HTTP while over the limit: %d", answer.Code)
 	}
-	if code, _ := server.exportGRPC(grpcRequest(t, protobufRequest(t), "")); code != grpcUnavailable {
+	if code, _ := server.exportGRPC(httptest.NewRecorder(), grpcRequest(t, protobufRequest(t), "")); code != grpcUnavailable {
 		t.Fatalf("gRPC while over the limit: %s", code)
 	}
 	now = now.Add(5 * time.Second)
@@ -816,5 +816,106 @@ func TestRunStopsEveryGoroutineAfterAnUnexpectedError(t *testing.T) {
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("Run did not return")
+	}
+}
+
+type deadlineRecorder struct {
+	*httptest.ResponseRecorder
+	deadline time.Time
+}
+
+func (answer *deadlineRecorder) SetReadDeadline(deadline time.Time) error {
+	answer.deadline = deadline
+	return nil
+}
+
+type slowFrame struct{ io.ReadCloser }
+
+func (frame slowFrame) Read(buffer []byte) (int, error) {
+	time.Sleep(15 * time.Millisecond)
+	return frame.ReadCloser.Read(buffer)
+}
+
+func TestGRPCDeadlineIncludesFrameRead(t *testing.T) {
+	server, submitter := standaloneServer(t, config.DefaultTracesReceiver())
+	request := grpcRequest(t, protobufRequest(t), "")
+	request.Header.Set("grpc-timeout", "5m")
+	request.Body = slowFrame{request.Body}
+	answer := &deadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
+	server.ServeGRPC(answer, request)
+	if answer.deadline.IsZero() || time.Now().Before(answer.deadline) {
+		t.Fatal("missing or late read deadline")
+	}
+	if answer.Header().Get("grpc-status") != grpcUnavailable || len(submitter.received()) != 0 {
+		t.Fatal("forwarded after the deadline")
+	}
+}
+
+func TestSecurityCompressedTrailingData(t *testing.T) {
+	settings := config.DefaultTracesReceiver()
+	settings.HTTPMaxRequestBodySize = 1024
+	server, _ := standaloneServer(t, settings)
+	var compressed bytes.Buffer
+	writer := zlib.NewWriter(&compressed)
+	_, _ = writer.Write([]byte("{}"))
+	_ = writer.Close()
+	for _, length := range []int{1, 2048} {
+		for _, unknown := range []bool{false, true} {
+			request := httptest.NewRequest(http.MethodPost, otlp.TracesPath, bytes.NewReader(append(compressed.Bytes(), make([]byte, length)...)))
+			request.Header.Set("Content-Encoding", "deflate")
+			if unknown {
+				request.ContentLength = -1
+			}
+			_, status := server.decodeHTTP(httptest.NewRecorder(), request, "application/json")
+			want := http.StatusBadRequest
+			if !unknown && request.ContentLength > int64(settings.HTTPMaxRequestBodySize) {
+				want = http.StatusRequestEntityTooLarge
+			}
+			if status != want {
+				t.Errorf("trailing %d, unknown %v: %d", length, unknown, status)
+			}
+		}
+	}
+}
+
+func TestTraceShutdownCancelsActiveDelivery(t *testing.T) {
+	server, submitter := standaloneServer(t, config.DefaultTracesReceiver())
+	submitter.block = make(chan struct{})
+	defer close(submitter.block)
+	server.pods.Set([]inventory.Pod{{Namespace: "shop", Addresses: []netip.Addr{netip.MustParseAddr("127.0.0.1")}}})
+	shutdown, stop := context.WithCancel(t.Context())
+	defer stop()
+	done := make(chan error, 1)
+	go func() { done <- server.Run(shutdown) }()
+	address := net.JoinHostPort("127.0.0.1", strconv.Itoa(server.listener.Addr().(*net.TCPAddr).Port))
+	client := http.Client{Timeout: 10 * time.Second}
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		response, err := client.Post("http://"+address+otlp.TracesPath, "application/json", strings.NewReader(jsonRequest))
+		if err == nil {
+			_ = response.Body.Close()
+		}
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	for server.pending.Load() == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("delivery did not start")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	stop()
+	select {
+	case err := <-done:
+		if err != nil || server.pending.Load() != 0 {
+			t.Fatalf("returned with pending delivery: %v", err)
+		}
+	case <-time.After(shutdownTimeout + 2*time.Second):
+		t.Fatal("shutdown timed out")
+	}
+	select {
+	case <-finished:
+	case <-time.After(time.Second):
+		t.Fatal("connection still active")
 	}
 }

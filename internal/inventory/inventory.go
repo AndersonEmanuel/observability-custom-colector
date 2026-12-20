@@ -108,9 +108,9 @@ func (inventory *Inventory) Pods() []Pod {
 // ByAddress finds the pod that uses an address, while its namespace is authoritative.
 func (inventory *Inventory) ByAddress(address netip.Addr) (Pod, bool) {
 	inventory.mu.RLock()
-	defer inventory.mu.RUnlock()
 	index, known := inventory.byAddress[address.Unmap()]
 	if !known || index < 0 {
+		inventory.mu.RUnlock()
 		return Pod{}, false
 	}
 	pod := inventory.pods[index]
@@ -120,11 +120,16 @@ func (inventory *Inventory) ByAddress(address netip.Addr) (Pod, bool) {
 			now = inventory.now
 		}
 		if until, fresh := inventory.freshUntil[pod.Namespace]; !fresh || !now().Before(until) {
+			inventory.mu.RUnlock()
 			inventory.stale.Add(1)
 			return Pod{}, false
 		}
 	}
-	return clonePods([]Pod{pod})[0], true
+	inventory.mu.RUnlock()
+	// Published slices are immutable, so the defensive copies can happen after unlocking.
+	pod.Addresses = slices.Clone(pod.Addresses)
+	pod.Containers = slices.Clone(pod.Containers)
+	return pod, true
 }
 
 func clonePods(pods []Pod) []Pod {

@@ -348,6 +348,9 @@ func TestAnOwnerWithoutPermissionHidesThePodsOfItsNamespace(t *testing.T) {
 	if len(state.Pods) != 0 || len(state.Forbidden) != 1 || state.Complete {
 		t.Errorf("got %+v", state)
 	}
+	if healthy, _ := discovery.Health(); healthy {
+		t.Error("ready with no usable owners")
+	}
 	if !discovery.Synced() {
 		t.Error("a refused source keeps discovery from being synced")
 	}
@@ -445,6 +448,9 @@ func TestPollModeListsEveryIntervalAndAbsentAPIsAreQuiet(t *testing.T) {
 		t.Error("poll mode opened a watch")
 	}
 	state, err := discovery.Read(t.Context())
+	if !state.SkipPodState {
+		t.Error("pod state selected for deployments only")
+	}
 	if err != nil || len(state.States) != 1 || state.States[0].Kind != "deployments" || state.States[0].Status.ReadyReplicas != 2 {
 		t.Fatalf("%+v %v", state.States, err)
 	}
@@ -730,5 +736,139 @@ func TestShortEmptyWatchesDoNotRefreshPods(t *testing.T) {
 	input.version = "1"
 	if _, err := discovery.watch(t.Context(), input); err != nil || !input.authoritativeAt.Equal(clock) {
 		t.Errorf("a long quiet stream did not refresh the pods: %v", err)
+	}
+}
+
+func TestSecurityUsageBoundsContainerMeasurements(t *testing.T) {
+	client, _ := newTestClient(t, 1, func(writer http.ResponseWriter, request *http.Request) {
+		if request.URL.Query().Get("continue") != "" {
+			writer.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		var containers []string
+		for i := range 5 {
+			containers = append(containers, fmt.Sprintf(`{"name":"app%d","usage":{"memory":"1","cpu":"1"}}`, i))
+		}
+		namespace, next := "pay", ""
+		if strings.Contains(request.URL.Path, "/shop/") {
+			namespace, next = "shop", "next"
+		}
+		_, _ = fmt.Fprintf(writer, `{"metadata":{"continue":%q},"items":[{"metadata":{"name":"app","namespace":%q},"containers":[%s]}]}`, next, namespace, strings.Join(containers, ","))
+	})
+	result, err := client.ReadUsage(t.Context(), client.namespaces)
+	if err != nil || len(result.Usage) != 4 || result.Skipped != 2 || result.Answered["shop"] || !result.Answered["pay"] {
+		t.Fatalf("kept %d, skipped %d, error %v", len(result.Usage), result.Skipped, err)
+	}
+}
+
+func TestStaleOwnerLimitsPodFreshness(t *testing.T) {
+	discovery := NewDiscovery(&Client{namespaces: []string{"shop"}, maxItems: 10}, testOptions(), nil, false, time.Minute, nil)
+	now := time.Now()
+	discovery.now = func() time.Time { return now }
+	for _, input := range discovery.sources {
+		input.synced = true
+		input.authoritativeAt = now
+	}
+	discovery.sources[1].authoritativeAt = now.Add(-50 * time.Second)
+	if until := discovery.snapshot(false).FreshUntil["shop"]; !until.Equal(now.Add(10 * time.Second)) {
+		t.Error("inventory outlives its owner")
+	}
+	now = now.Add(11 * time.Second)
+	if healthy, _ := discovery.Health(); healthy || len(discovery.snapshot(true).FreshUntil) != 0 {
+		t.Error("stale owners allowed pod attribution")
+	}
+}
+
+func TestSecurityObjectLimitBelowNamespaceCount(t *testing.T) {
+	fake := newCluster()
+	for _, namespace := range []string{"shop", "pay"} {
+		fake.set(namespace+"/pods", `{"items":[`+podItem("a", namespace, "1")+`]}`)
+	}
+	client, _ := newTestClient(t, 1, fake.handler(t))
+	discovery := NewDiscovery(client, testOptions(), nil, false, time.Minute, nil)
+	for _, input := range discovery.sources[:2] {
+		if err := discovery.list(t.Context(), input); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if discovery.budgets["pods"].count != 1 {
+		t.Error("list exceeded the absolute limit")
+	}
+	discovery.store(discovery.sources[1], "late", cachedObject{size: 1})
+	if discovery.budgets["pods"].count != 1 {
+		t.Error("watch exceeded the absolute limit")
+	}
+}
+
+func TestDiscoveryRetriesMissingAPIs(t *testing.T) {
+	parent, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	fake := newCluster()
+	handle := fake.handler(t)
+	client, _ := newTestClient(t, 10, func(writer http.ResponseWriter, request *http.Request) {
+		if len(fake.requests()) == 4 { // The first poll finished.
+			cancel()
+			return
+		}
+		handle(writer, request)
+	})
+	client.namespaces = []string{"shop"}
+	discovery := NewDiscovery(client, testOptions(), []string{"deploymentconfigs"}, false, 10*time.Millisecond, nil)
+	clock := time.Now()
+	discovery.now = func() time.Time { return clock }
+	for _, input := range discovery.sources {
+		discovery.failure(input, &Error{input.kind, "http_404"})
+	}
+	for _, input := range discovery.sources {
+		if input.retryAt.After(clock) != (input.kind == "deploymentconfigs") {
+			t.Errorf("unexpected retry delay for %s", input.kind)
+		}
+	}
+	clock = clock.Add(5 * time.Minute)
+	discovery.poll(parent, discovery.sources)
+	for _, input := range discovery.sources {
+		if !input.synced || !input.retryAt.IsZero() {
+			t.Errorf("source %s failed to recover", input.kind)
+		}
+	}
+	if len(fake.requests()) != 4 {
+		t.Errorf("sources did not recover: %v", fake.requests())
+	}
+}
+
+func TestWatchRelistsWhenCapacityReturns(t *testing.T) {
+	parent, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	fake := newCluster()
+	fake.set("shop/pods", `{"metadata":{"resourceVersion":"4"},"items":[`+podItem("late", "shop", "4")+`]}`)
+	handle := fake.handler(t)
+	client, _ := newTestClient(t, 1, func(writer http.ResponseWriter, request *http.Request) {
+		if request.URL.Query().Get("watch") == "true" {
+			cancel()
+			return
+		}
+		handle(writer, request)
+	})
+	client.namespaces = []string{"shop"}
+	discovery := NewDiscovery(client, testOptions(), nil, false, time.Minute, nil)
+	input := discovery.sources[0]
+	input.version, input.listedAt = "1", time.Now().Add(-time.Hour)
+	discovery.store(input, "first", cachedObject{size: 100})
+	discovery.store(input, "late", cachedObject{size: 100})
+	if discovery.canRecover(input, time.Now()) {
+		t.Error("relisting while the object cap is full")
+	}
+	discovery.remove(input, "first")
+	if discovery.canRecover(input, input.listedAt.Add(time.Second)) {
+		t.Error("relisting too soon")
+	}
+	discovery.pendingBytes = discovery.options.CacheBytes - 99
+	if discovery.canRecover(input, time.Now()) {
+		t.Error("relisting without enough free bytes")
+	}
+	discovery.pendingBytes = 0
+	discovery.maintain(parent, input)
+	if input.truncated || len(input.objects) != 1 || input.objects["late"].value == nil {
+		t.Fatalf("missed object after deletion: %v", fake.requests())
 	}
 }

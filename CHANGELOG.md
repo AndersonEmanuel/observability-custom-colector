@@ -2,6 +2,37 @@
 
 ## Unreleased
 
+### Senior review: medium and low fixes
+
+- Logs: the minimum level applies to the level the processor resolves (fields, numeric formats);
+  sampling keeps its ordinal across calls; a cancelled recovery keeps the previous run; one bounded
+  version lookup no longer serializes stream starts; the positions file limit is checked while
+  decoding; a dotted JSON key cannot stand in for a nested path; tiny rates cannot overflow a wait;
+  a destination answering 404 or 415 drops the batch once instead of retrying every line; identity
+  and limits are prepared once per container; item limits count across all collections; the
+  reconnect guarantee (lines older than the last timestamp are skipped, as in Alloy) is documented.
+- Self metrics: fixed counters are atomic handles, sorting happens outside the lock, duplicate label
+  names are rejected and labels keep one order.
+- Export: reservations no longer miss a wake-up; a cancelled submission fails before encoding;
+  shutdown keeps a final batch and `Close` respects the drain deadline; dialing has the destination
+  timeout (at most 30 s); one metric series always goes through the same sender, like Alloy's
+  `prometheus.remote_write`; central OTLP JSON keeps the numeric severity; protobuf encoding copies
+  less (1,000 records: 56% less time, 39% fewer allocations). Fan-out atomicity and the disk writes
+  of non-blocking offers are documented.
+- Kubernetes: disabled state metrics take no point budget; excluding pods removes pod state
+  families only; usage from a previous pod UID is rejected; container measurements are bounded;
+  readiness uses the same freshness as the inventory; a 404 no longer disables a source for good;
+  truncated watches relist when capacity returns; per-kind object limits hold with many
+  namespaces; the central sender admits and evicts atomically; delivery age includes the pending
+  wait.
+- Traces and health: the receiver waits for its handlers on stop; admission has an 8 s budget; a
+  retryable failure wins over a permanent one in split batches; gRPC deadlines cover reading and
+  decoding; truncated strings release their storage and numeric attributes are validated;
+  oversized or trailing compressed bodies are rejected; the health server caps connections at 32
+  and waits for cleanup; a parser dependency cycle of any length fails at start; log rate-limit
+  waits end as soon as shutdown starts.
+- Settings: a queue item limit below the number of senders fails at start; export memory accepts
+  up to 4 GiB.
 ### Senior review: high-severity fixes
 
 - Logs: a nested JSON source path is masked when any of its parts names a credential; escapes and

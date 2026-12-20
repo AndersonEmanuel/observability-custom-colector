@@ -57,6 +57,13 @@ type MaskingProcessor interface {
 	MasksRecords() bool
 }
 
+// A streamProcessor resolves severity before applying the minimum. Prepare
+// binds a serial worker to its container and accepts the source line ordinal.
+type streamProcessor interface {
+	Processor
+	Prepare(otlp.Resource, int32) func([]otlp.LogRecord, uint64) []otlp.LogRecord
+}
+
 type keepRecords struct{}
 
 func (keepRecords) Process(records []otlp.LogRecord, _ otlp.Resource) []otlp.LogRecord {
@@ -89,6 +96,9 @@ type timing struct {
 
 // pipeline is what the workers, the manager and the batcher share.
 type pipeline struct {
+	received, invalid, truncated, filtered, unterminated selfmetrics.CounterHandle
+
+	waiting   atomic.Bool // another container needs a worker slot
 	opens     atomic.Uint64
 	source    Source
 	queue     chan batchItem
@@ -123,11 +133,10 @@ func (pipeline *pipeline) gauge(name string, value int) {
 // rotationCheck says whether follow streams can stop at a log rotation without ending, which
 // Kubernetes fixed in 1.29 (kubernetes/kubernetes#115702). The version is asked once.
 type rotationCheck struct {
-	mode    string
-	source  versionSource
-	mu      sync.Mutex
-	known   bool
-	affects bool
+	mode       string
+	source     versionSource
+	started    atomic.Bool
+	unaffected atomic.Bool
 }
 
 func (check *rotationCheck) enabled(requestContext context.Context) bool {
@@ -140,16 +149,15 @@ func (check *rotationCheck) enabled(requestContext context.Context) bool {
 	if check.source == nil {
 		return false
 	}
-	check.mu.Lock()
-	defer check.mu.Unlock()
-	if !check.known {
-		major, minor, err := check.source.ServerVersion(requestContext)
-		if err != nil {
-			return true // unknown: check, as a false alarm only reopens a stream
-		}
-		check.known, check.affects = true, major < 1 || major == 1 && minor < 29
+	// While the single bounded lookup is in flight (or if it fails), other
+	// workers use the conservative check without waiting on the network.
+	if check.started.CompareAndSwap(false, true) {
+		lookup, cancel := context.WithTimeout(requestContext, 5*time.Second)
+		defer cancel()
+		major, minor, err := check.source.ServerVersion(lookup)
+		check.unaffected.Store(err == nil && (major > 1 || major == 1 && minor >= 29))
 	}
-	return check.affects
+	return !check.unaffected.Load()
 }
 
 // Shipper sends the logs of a cluster.
@@ -286,6 +294,12 @@ func (shipper *Shipper) newPipeline(drainContext context.Context) (*pipeline, er
 		rotation: &rotationCheck{mode: settings.RotationDetection}, metrics: shipper.selfMetrics, log: shipper.log,
 		timing: shipper.timing,
 	}
+	lineCounter := func(result string) selfmetrics.CounterHandle {
+		return shipper.selfMetrics.ResolveCounter("log_lines_total", selfmetrics.Label{Name: "result", Value: result})
+	}
+	result.received, result.invalid = lineCounter("received"), lineCounter("invalid")
+	result.truncated, result.filtered = lineCounter("truncated"), lineCounter("filtered")
+	result.unterminated = shipper.selfMetrics.ResolveCounter("log_private_keys_unterminated_total")
 	if versions, ok := shipper.source.(versionSource); ok {
 		result.rotation.source = versions
 	}

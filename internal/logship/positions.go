@@ -38,14 +38,17 @@ type position struct {
 }
 
 // advance moves past one line with a valid timestamp. An older line, which stdout and stderr can
-// produce, does not move the position back.
-func (at *position) advance(stamp time.Time) {
+// produce, returns zero without moving the position back. Otherwise return the line ordinal.
+func (at *position) advance(stamp time.Time) uint64 {
 	switch {
 	case stamp.After(at.last):
 		at.last, at.count = stamp, 1
 	case stamp.Equal(at.last):
 		at.count++
+	default:
+		return 0
 	}
+	return at.count
 }
 
 // entry is one saved position. The identifier is a SHA-256 of cluster, namespace, pod UID and
@@ -119,21 +122,59 @@ func (store *positionStore) load(size int64) error {
 		return err
 	}
 	defer func() { _ = file.Close() }()
-	var saved positionsFile
-	decoder := json.NewDecoder(io.LimitReader(file, maxPositionsFileBytes))
+	return store.decodePositions(io.LimitReader(file, maxPositionsFileBytes))
+}
+
+func delimiter(decoder *json.Decoder, want json.Delim) bool {
+	token, err := decoder.Token()
+	return err == nil && token == want
+}
+
+func (store *positionStore) decodePositions(reader io.Reader) error {
+	decoder := json.NewDecoder(reader)
 	decoder.DisallowUnknownFields()
-	if decoder.Decode(&saved) != nil || decoder.Decode(new(any)) != io.EOF ||
-		saved.Version != positionsVersion || len(saved.Positions) > maxPositions {
+	if !delimiter(decoder, '{') {
 		return errPositionsDirectory
 	}
-	now := store.now()
-	for _, item := range saved.Positions {
-		if !validEntry(item, now) || store.entries[item.ID] != nil {
+	var version int
+	seenPositions := false
+	for decoder.More() {
+		field, err := decoder.Token()
+		if err != nil {
 			return errPositionsDirectory
 		}
-		if time.Unix(item.Updated, 0).After(now.Add(-positionLifetime)) {
-			store.put(item)
+		switch field {
+		case "version":
+			if version != 0 || decoder.Decode(&version) != nil || version != positionsVersion {
+				return errPositionsDirectory
+			}
+		case "positions":
+			if seenPositions || !delimiter(decoder, '[') {
+				return errPositionsDirectory
+			}
+			seenPositions = true
+			now := store.now()
+			for count := 0; decoder.More(); count++ {
+				var item entry
+				if count >= maxPositions || decoder.Decode(&item) != nil || !validEntry(item, now) || store.entries[item.ID] != nil {
+					return errPositionsDirectory
+				}
+				if time.Unix(item.Updated, 0).After(now.Add(-positionLifetime)) {
+					store.put(item)
+				}
+			}
+			if !delimiter(decoder, ']') {
+				return errPositionsDirectory
+			}
+		default:
+			return errPositionsDirectory
 		}
+	}
+	if !delimiter(decoder, '}') || version != positionsVersion || !seenPositions {
+		return errPositionsDirectory
+	}
+	if _, err := decoder.Token(); err != io.EOF {
+		return errPositionsDirectory
 	}
 	return nil
 }

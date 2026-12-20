@@ -187,3 +187,35 @@ func TestRuntimeSamplesAreReadable(t *testing.T) {
 		t.Errorf("histogram sum %v", total)
 	}
 }
+
+func TestSecurityCanonicalLabelsRejectDuplicateNames(t *testing.T) {
+	registry := New("test")
+	signal, destination := Label{"signal", "logs"}, Label{"destination", "export"}
+	labels := []Label{destination, signal}
+	registry.Add("items_sent_total", 1, labels...)
+	registry.Add("items_sent_total", 2, signal, destination)
+	registry.Add("items_sent_total", 4, signal, Label{"signal", "metrics"})
+	samples := registry.copySeries()
+	if labels[0] != destination || len(samples) != 2 || samples[0].Value != 3 || samples[0].Labels[0] != signal || samples[1].Name != "self_metrics_rejected_total" || samples[1].Value != 1 {
+		t.Fatalf("%+v", samples)
+	}
+}
+
+func TestCounterHandleSharesSeriesWithoutRegistryLock(t *testing.T) {
+	registry := New("test")
+	label := Label{"result", "received"}
+	handle := registry.ResolveCounter("log_lines_total", label)
+	registry.Add("log_lines_total", 2, label)
+	registry.mu.Lock()
+	done := make(chan struct{})
+	go func() { handle.Add(3); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Error("counter blocked behind registry")
+	}
+	registry.mu.Unlock()
+	if samples := registry.copySeries(); len(samples) != 1 || samples[0].Value != 5 {
+		t.Fatalf("%+v", samples)
+	}
+}

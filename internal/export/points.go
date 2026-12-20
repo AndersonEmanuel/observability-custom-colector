@@ -20,7 +20,7 @@ const (
 	pointRequestOverhead = 4 << 10
 )
 
-// OfferPoints queues the state and usage points of one cycle without blocking. Each point is a gauge
+// OfferPoints queues the state and usage points of one cycle without waiting for queue space. Each point is a gauge
 // or a cumulative monotonic sum after its Kind, with Start as the start time of a counter. Points
 // are split into requests that fit every metrics destination; a point that is not a number is not
 // written.
@@ -28,24 +28,48 @@ func (exporter *Exporter) OfferPoints(value []metricpoint.Point) {
 	if len(value) == 0 || len(exporter.destinations[signalMetrics]) == 0 {
 		return
 	}
-	limit := maxPointRequestBytes
-	for _, target := range exporter.destinations[signalMetrics] {
-		limit = min(limit, target.fragmentLimit)
+	// Encode each point once. Only destinations with different sender counts
+	// need separate request assembly.
+	type partition struct {
+		targets  []*destination
+		encoders []*pointEncoder
+		limit    int
 	}
-	limit = max(limit-pointRequestOverhead, 1)
-	encoder := newPointEncoder(time.Now())
+	now := time.Now()
+	var partitions []partition
+	for senders, targets := range exporter.metricTargets() {
+		limit := maxPointRequestBytes
+		for _, target := range targets {
+			limit = min(limit, target.fragmentLimit)
+		}
+		partitions = append(partitions, partition{targets, make([]*pointEncoder, senders), max(limit-pointRequestOverhead, 1)})
+	}
 	for _, point := range value {
 		if math.IsNaN(point.Value) || math.IsInf(point.Value, 0) || point.Name == "" {
 			continue
 		}
-		encoded := encoder.point(point)
-		if encoder.size > 0 && encoder.size+len(encoded) > limit {
-			exporter.offerMetricBody(encoder.request(), encoder.count)
-			encoder.reset()
+		encoded, series := encodePoint(point, now)
+		for _, group := range partitions {
+			index := int(series % uint64(len(group.encoders))) // #nosec G115 -- bounded by sender count
+			encoder := group.encoders[index]
+			if encoder == nil {
+				encoder = newPointEncoder()
+				group.encoders[index] = encoder
+			}
+			if encoder.size > 0 && encoder.size+len(encoded) > group.limit {
+				exporter.offerMetricBody(group.targets, index, encoder.request(), encoder.count)
+				encoder.reset()
+			}
+			encoder.add(point, encoded)
 		}
-		encoder.add(point, encoded)
 	}
-	exporter.offerMetricBody(encoder.request(), encoder.count)
+	for _, group := range partitions {
+		for index, encoder := range group.encoders {
+			if encoder != nil {
+				exporter.offerMetricBody(group.targets, index, encoder.request(), encoder.count)
+			}
+		}
+	}
 }
 
 // pointFamily is the encoded points of one name and kind, in the order they came.
@@ -57,7 +81,6 @@ type pointFamily struct {
 
 // pointEncoder groups the points of one request by family.
 type pointEncoder struct {
-	now      time.Time
 	families []*pointFamily
 	index    map[pointFamilyKey]*pointFamily
 	size     int
@@ -69,8 +92,8 @@ type pointFamilyKey struct {
 	counter bool
 }
 
-func newPointEncoder(now time.Time) *pointEncoder {
-	return &pointEncoder{now: now, index: map[pointFamilyKey]*pointFamily{}}
+func newPointEncoder() *pointEncoder {
+	return &pointEncoder{index: map[pointFamilyKey]*pointFamily{}}
 }
 
 func (encoder *pointEncoder) reset() {
@@ -78,21 +101,25 @@ func (encoder *pointEncoder) reset() {
 	clear(encoder.index)
 }
 
-// point returns the NumberDataPoint message of one point.
-func (encoder *pointEncoder) point(point metricpoint.Point) []byte {
+// Hash the emitted label pairs independently so order, discarded bytes, timestamps
+// and sample values cannot move a series to a different worker.
+func encodePoint(point metricpoint.Point, now time.Time) ([]byte, uint64) {
+	series := hashOf(point.Name)
 	var attributes []byte
 	for index, pointLabel := range point.Labels {
 		if index >= maxPointLabels || pointLabel.Name == "" {
 			break
 		}
-		attributes = append(attributes, label(pointLabel.Name, telemetry.SanitizeLabel(pointLabel.Value, maxPointLabelValue))...)
+		pair := label(pointLabel.Name, telemetry.SanitizeLabel(pointLabel.Value, maxPointLabelValue))
+		series ^= hashBytes(pair)
+		attributes = append(attributes, pair...)
 	}
 	at := point.Time
 	if at.IsZero() {
-		at = encoder.now
+		at = now
 	}
 	if point.Kind != metricpoint.Counter {
-		return message(1, attributes, nanos(3, at), double(point.Value))
+		return message(1, attributes, nanos(3, at), double(point.Value)), series
 	}
 	start := point.Start
 	if start.IsZero() || start.After(at) {
@@ -101,7 +128,7 @@ func (encoder *pointEncoder) point(point metricpoint.Point) []byte {
 			start = at
 		}
 	}
-	return message(1, attributes, nanos(2, start), nanos(3, at), double(point.Value))
+	return message(1, attributes, nanos(2, start), nanos(3, at), double(point.Value)), series
 }
 
 func (encoder *pointEncoder) add(point metricpoint.Point, encoded []byte) {

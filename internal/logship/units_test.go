@@ -48,6 +48,7 @@ func TestSecurityAnInvalidPositionsFileIsSetAside(t *testing.T) {
 	for _, content := range []string{
 		"not json",
 		`{"version":2,"positions":[]}`,
+		`{"version":1,"positions":[{}],"positions":[]}`,
 		`{"version":1,"positions":[],"extra":1}`,
 		`{"version":1,"positions":[{"id":"zz","timestamp":1,"count":1,"restarts":0,"updated":1}]}`,
 		`{"version":1,"positions":[{"id":"` + strings.Repeat("a", 64) + `","timestamp":` + strconv.FormatInt(future, 10) + `,"count":1,"restarts":0,"updated":1}]}`,
@@ -279,5 +280,19 @@ func TestArrivalsEstimateTheUsualGap(t *testing.T) {
 	gaps.add(moment)
 	if limit := gaps.silenceLimit(time.Hour, time.Second); limit != 30*time.Second {
 		t.Errorf("limit %v", limit)
+	}
+}
+
+func TestSecurityPositionsStopBeforeExcessEntries(t *testing.T) {
+	// Expired entries count against the file limit even though the store discards them.
+	item := "{\"id\":\"" + strings.Repeat("a", 64) + "\"}"
+	prefix := "{\"positions\":[" + strings.Repeat(item+",", maxPositions-1) + item
+	store := newPositionStore()
+	if err := store.decodePositions(strings.NewReader(prefix + "],\"version\":1}")); err != nil {
+		t.Fatal(err)
+	}
+	tail := strings.NewReader(strings.Repeat(","+item, 1000) + "],\"version\":1}")
+	if err := store.decodePositions(io.MultiReader(strings.NewReader(prefix), tail)); err == nil || tail.Len() == 0 {
+		t.Fatal("decoded excess entries")
 	}
 }

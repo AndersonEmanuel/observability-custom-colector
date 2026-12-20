@@ -53,6 +53,11 @@ func (server *Server) admit(requestContext context.Context, pod inventory.Pod, s
 	if spans.spans == 0 {
 		return nil
 	}
+	requestContext, cancel := context.WithTimeout(requestContext, forwardTimeout)
+	defer cancel()
+	if requestContext.Err() != nil {
+		return errRetry
+	}
 	cost := int64(spans.spans)
 	if server.pending.Add(cost) > int64(server.settings.MaxPendingSpans) {
 		server.pending.Add(-cost)
@@ -136,12 +141,20 @@ func (server *Server) request(pod inventory.Pod, spans *collected) otlp.TracesRe
 	return request
 }
 
+// deliverBatch has its own deadline because it can combine several requests.
+func (server *Server) deliverBatch(batchContext context.Context, request otlp.TracesRequest) error {
+	deliveryContext, cancel := context.WithTimeout(batchContext, forwardTimeout)
+	defer cancel()
+	return server.deliver(deliveryContext, request)
+}
+
 // deliver sends one request to the central instance or, without one, to the export destinations.
 // With a central instance the export destinations get the request only after it accepted it, so an
 // application that sends again after a refusal does not make them receive it twice.
 func (server *Server) deliver(requestContext context.Context, request otlp.TracesRequest) error {
-	requestContext, cancel := context.WithTimeout(requestContext, forwardTimeout)
-	defer cancel()
+	if requestContext.Err() != nil {
+		return errRetry
+	}
 	if delivery.IsStandalone(server.transport) {
 		// Only a destination that confirms admission may answer: an unconfirmed offer could drop
 		// spans that the sender was told were accepted.

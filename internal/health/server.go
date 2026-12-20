@@ -23,6 +23,7 @@ const (
 	readHeaderTimeout = 5 * time.Second
 	// maxRequests bounds the requests served at once; /metrics renders the whole registry.
 	maxRequests    = 8
+	maxConnections = 32
 	logOutageLimit = 2 * time.Minute
 )
 
@@ -163,6 +164,7 @@ type Server struct {
 	interval      time.Duration
 	tracesEnabled bool
 	slots         chan struct{}
+	open          atomic.Int64
 }
 
 // Listen opens the health port on every address.
@@ -187,16 +189,38 @@ func (server *Server) Address() string { return server.listener.Addr().String() 
 func (server *Server) Run(shutdownContext context.Context) error {
 	httpServer := &http.Server{Handler: server, ReadHeaderTimeout: readHeaderTimeout, ReadTimeout: 15 * time.Second,
 		WriteTimeout: 15 * time.Second, IdleTimeout: time.Minute, MaxHeaderBytes: maxHeaderBytes}
-	go func() {
-		<-shutdownContext.Done()
-		closing, cancel := context.WithTimeout(context.WithoutCancel(shutdownContext), 5*time.Second)
-		defer cancel()
-		_ = httpServer.Shutdown(closing)
-	}()
-	if err := httpServer.Serve(server.listener); !errors.Is(err, http.ErrServerClosed) {
+	httpServer.ConnState = server.limitConnections
+	served := make(chan error, 1)
+	go func() { served <- httpServer.Serve(server.listener) }()
+	var err error
+	select {
+	case err = <-served:
+	case <-shutdownContext.Done():
+	}
+	closing, cancel := context.WithTimeout(context.WithoutCancel(shutdownContext), 5*time.Second)
+	defer cancel()
+	if httpServer.Shutdown(closing) != nil {
+		_ = httpServer.Close()
+	}
+	if err == nil {
+		err = <-served
+	}
+	if !errors.Is(err, http.ErrServerClosed) {
 		return errors.New("health server stopped")
 	}
 	return nil
+}
+
+// limitConnections includes slow headers and idle clients, before the request limit applies.
+func (server *Server) limitConnections(connection net.Conn, state http.ConnState) {
+	switch state {
+	case http.StateNew:
+		if server.open.Add(1) > maxConnections {
+			_ = connection.Close()
+		}
+	case http.StateClosed, http.StateHijacked:
+		server.open.Add(-1)
+	}
 }
 
 // ServeHTTP implements the fixed health responses and never reads request bodies.

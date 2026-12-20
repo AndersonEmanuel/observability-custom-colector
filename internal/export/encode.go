@@ -12,20 +12,39 @@ func tag(number int, wire byte) []byte {
 	bytesWritten := binary.PutUvarint(buffer[:], uint64(number<<3)|uint64(wire)) // #nosec G115 -- never negative
 	return buffer[:bytesWritten]
 }
+
+// messageBuffer reserves the complete field, including both varints, in one allocation.
+func messageBuffer(number, size int) []byte {
+	var header [2 * binary.MaxVarintLen64]byte
+	length := binary.PutUvarint(header[:], uint64(number<<3)|2) // #nosec G115 -- protobuf field number
+	length += binary.PutUvarint(header[length:], uint64(size))
+	buffer := make([]byte, length, length+size)
+	copy(buffer, header[:length])
+	return buffer
+}
+
 func fieldBytes(number int, value []byte) []byte {
-	buffer := tag(number, 2)
-	var length [10]byte
-	bytesWritten := binary.PutUvarint(length[:], uint64(len(value)))
-	return append(append(buffer, length[:bytesWritten]...), value...)
+	return append(messageBuffer(number, len(value)), value...)
 }
+
 func message(number int, fields ...[]byte) []byte {
-	var value []byte
-	for _, field := range fields {
-		value = append(value, field...)
+	if len(fields) == 1 {
+		return fieldBytes(number, fields[0])
 	}
-	return fieldBytes(number, value)
+	size := 0
+	for _, field := range fields {
+		size += len(field)
+	}
+	buffer := messageBuffer(number, size)
+	for _, field := range fields {
+		buffer = append(buffer, field...)
+	}
+	return buffer
 }
-func stringField(number int, value string) []byte { return fieldBytes(number, []byte(value)) }
+
+func stringField(number int, value string) []byte {
+	return append(messageBuffer(number, len(value)), value...)
+}
 func fixed64(number int, value uint64) []byte {
 	buffer := append(tag(number, 1), make([]byte, 8)...)
 	binary.LittleEndian.PutUint64(buffer[len(buffer)-8:], value)
@@ -47,22 +66,6 @@ func resource(value otlp.Resource) []byte {
 		fields = append(fields, fieldBytes(1, attribute(resourceAttribute))...)
 	}
 	return fields
-}
-
-func encodeLogs(value otlp.LogsRequest) []byte {
-	var result []byte
-	for _, resourceLogs := range value.ResourceLogs {
-		var scopes []byte
-		for _, scope := range resourceLogs.ScopeLogs {
-			var records []byte
-			for _, record := range scope.LogRecords {
-				records = append(records, message(2, encodeLogRecord(record))...)
-			}
-			scopes = append(scopes, message(2, records)...)
-		}
-		result = append(result, message(1, message(1, resource(resourceLogs.Resource)), scopes)...)
-	}
-	return result
 }
 
 func hexBytes(value string) ([]byte, error) {
@@ -98,42 +101,6 @@ func nonzero(value []byte) bool {
 		}
 	}
 	return false
-}
-func encodeTraces(value otlp.TracesRequest) []byte {
-	var result []byte
-	for _, resourceSpans := range value.ResourceSpans {
-		var scopes []byte
-		for _, scope := range resourceSpans.ScopeSpans {
-			var spans []byte
-			for _, span := range scope.Spans {
-				if fields, _ := encodeSpan(span); fields != nil {
-					spans = append(spans, message(2, fields)...)
-				}
-			}
-			scopes = append(scopes, message(2, spans)...)
-		}
-		result = append(result, message(1, message(1, resource(resourceSpans.Resource)), scopes)...)
-	}
-	return result
-}
-
-func countLogs(value otlp.LogsRequest) int {
-	count := 0
-	for _, resource := range value.ResourceLogs {
-		for _, scope := range resource.ScopeLogs {
-			count += len(scope.LogRecords)
-		}
-	}
-	return count
-}
-func countTraces(value otlp.TracesRequest) int {
-	count := 0
-	for _, resource := range value.ResourceSpans {
-		for _, scope := range resource.ScopeSpans {
-			count += len(scope.Spans)
-		}
-	}
-	return count
 }
 
 // encodeLogRecord returns the fields of one LogRecord message.

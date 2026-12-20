@@ -134,7 +134,7 @@ func TestSubmitLogsBlocksWhileFullAndReturnsTheContextError(t *testing.T) {
 	}
 }
 
-func TestSubmitAdmitsToEveryDestinationOrToNone(t *testing.T) {
+func TestSubmitWaitsForCapacityAtEveryBlockingDestination(t *testing.T) {
 	var healthyBodies atomic.Int32
 	healthy := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
 		healthyBodies.Add(1)
@@ -645,7 +645,7 @@ func TestCloseCountsWhatMemoryQueuesCouldNotSend(t *testing.T) {
 	for range 3 {
 		_ = exporter.SubmitLogs(t.Context(), podLogs("api", "x"))
 	}
-	exporter.Close()
+	closeAndWait(t, exporter)
 	if dropped(exporter.destinations[0][0], reasonShutdownTimeout) != 3 {
 		t.Fatal("records left in memory at shutdown were not counted")
 	}

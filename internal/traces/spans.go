@@ -190,7 +190,12 @@ func limitOr(value, fallback int) int {
 func boundedText(value []byte, limit int) string { return string(value[:min(len(value), limit)]) }
 
 // boundedString cuts a decoded string to at most limit bytes.
-func boundedString(value string, limit int) string { return value[:min(len(value), limit)] }
+func boundedString(value string, limit int) string {
+	if len(value) > limit {
+		return strings.Clone(value[:limit])
+	}
+	return value
+}
 
 // validID accepts size bytes in hexadecimal, not all zero.
 func validID(value string, size int) bool {

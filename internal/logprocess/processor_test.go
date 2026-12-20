@@ -413,7 +413,7 @@ func TestRateLimitByLabel(t *testing.T) {
 		t.Fatal("records without the label are not limited")
 	}
 	for _, name := range []string{"namespace", "workload", "container"} {
-		if (identity{attributes: map[string]string{}}).label(name) != "" || newIdentity(shopResource).label(name) == "" {
+		if (identity{attributes: map[string]string{}}).label(name) != "" || newIdentity(shopResource, true, false).label(name) == "" {
 			t.Errorf("label %s", name)
 		}
 	}
@@ -634,5 +634,50 @@ func TestSecurityLogAttributeBounds(t *testing.T) {
 		if total > 2048 || len(output.Attributes) > 16 || len(output.Attributes) == 0 || value == "a" && len(output.Attributes) != 16 {
 			t.Fatal("attribute bounds")
 		}
+	}
+}
+
+func TestSecurityJSONDottedKeysCannotSubstituteNestedFields(t *testing.T) {
+	settings := defaults()
+	settings.JSON.Fields = []config.FieldMapping{{Name: "message", Source: "request.id"}}
+	settings.OutputSource = "message"
+	input := record(`{"request":{"id":"expected"},"request.id":"forged","":{"request":{"id":"forged"}}}`)
+	output := New(settings).Process([]otlp.LogRecord{input}, shopResource)
+	if len(output) != 1 || output[0].Body.StringValue != "expected" {
+		t.Fatal("nested field replaced")
+	}
+}
+
+func TestTinyRateDropsInsteadOfOverflowingWait(t *testing.T) {
+	limiter := newLimiter(config.RateLimit{Rate: 1e-12, Burst: 1})
+	now := time.Now()
+	limiter.reserve("", now)
+	if wait, ok := limiter.reserve("", now); ok || wait != 0 {
+		t.Fatalf("wait %v accepted %t", wait, ok)
+	}
+}
+
+func TestGlobalLimitNeedsNoIdentity(t *testing.T) {
+	settings := defaults()
+	settings.Limit = &config.RateLimit{Rate: 1, Burst: 1}
+	if New(settings).needsIdentity {
+		t.Fatal("global limit reads resource")
+	}
+}
+
+func TestPreparedSamplingWithRepeatedApplicationTime(t *testing.T) {
+	settings := defaults()
+	settings.JSON.Fields = []config.FieldMapping{{Name: "time", Source: "time"}}
+	settings.Timestamp = config.TimestampSettings{Source: "time", Formats: []string{"RFC3339Nano"}, ActionOnDuplicate: "keep"}
+	settings.Sampling = &config.Sampling{Rate: 0.5}
+	process := New(settings).Prepare(shopResource, 0)
+	kept := 0
+	for i := range 256 {
+		item := record(`{"time":"2026-12-02T08:00:00Z"}`)
+		item.TimeUnixNano += otlp.Nanos(i)
+		kept += len(process([]otlp.LogRecord{item}, 1))
+	}
+	if kept < 80 || kept > 176 {
+		t.Fatalf("kept %d of 256", kept)
 	}
 }

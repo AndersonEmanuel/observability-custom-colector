@@ -129,3 +129,38 @@ func TestStandaloneTracesRequireBlockingAdmission(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestQueueItemsCoverEverySender(t *testing.T) {
+	for _, name := range []string{"COLLECTOR_EXPORT_QUEUE_MAX_ITEMS", "COLLECTOR_TRACES_EXPORT_QUEUE_MAX_ITEMS", "COLLECTOR_TRACES_EXPORT_0_QUEUE_MAX_ITEMS"} {
+		environment := standaloneEnvironment()
+		environment["COLLECTOR_TRACES_ENABLED"] = "true"
+		environment["COLLECTOR_TRACES_EXPORT_0_URL"] = "https://tempo.example/v1/traces"
+		environment[name] = "9"
+		if _, err := loadMap(environment); err == nil || !strings.Contains(err.Error(), name) || strings.Contains(err.Error(), "9") {
+			t.Errorf("%s: %v", name, err)
+		}
+		environment[name] = "10"
+		if _, err := loadMap(environment); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestExportMemoryAndQueueSizeLimits(t *testing.T) {
+	environment := standaloneEnvironment()
+	const memory = "COLLECTOR_EXPORT_MEMORY_MAX_SIZE"
+	for raw, size := range map[string]int{"2GB": 2 << 30, "4096MB": 4 << 30} {
+		environment[memory] = raw
+		settings, err := loadMap(environment)
+		if err != nil || settings.Export.MemoryMaxSize != size {
+			t.Errorf("%s: %v", raw, err)
+		}
+	}
+	for name, raw := range map[string]string{memory: "4097MB", "COLLECTOR_METRICS_EXPORT_QUEUE_MAX_SIZE": "2GB"} {
+		environment[memory] = "4GB"
+		environment[name] = raw
+		if _, err := loadMap(environment); err == nil || !strings.Contains(err.Error(), name) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}

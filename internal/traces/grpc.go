@@ -9,6 +9,7 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"os"
 	"slices"
 	"strconv"
 	"time"
@@ -45,7 +46,7 @@ func (server *Server) ServeGRPC(writer http.ResponseWriter, request *http.Reques
 	header.Set("Content-Type", "application/grpc")
 	header.Set("grpc-accept-encoding", "gzip")
 	header.Set("Trailer", "grpc-status, grpc-message")
-	code, response := server.exportGRPC(request)
+	code, response := server.exportGRPC(writer, request)
 	writer.WriteHeader(http.StatusOK)
 	if code == grpcOK {
 		frame := binary.BigEndian.AppendUint32([]byte{0}, uint32(len(response))) // #nosec G115 -- a short response
@@ -56,7 +57,16 @@ func (server *Server) ServeGRPC(writer http.ResponseWriter, request *http.Reques
 }
 
 // exportGRPC handles one Export call and returns its status and, on success, its response message.
-func (server *Server) exportGRPC(request *http.Request) (string, []byte) {
+func (server *Server) exportGRPC(writer http.ResponseWriter, request *http.Request) (string, []byte) {
+	requestContext := request.Context()
+	if timeout, ok := grpcTimeout(request.Header.Get("grpc-timeout")); ok {
+		var cancel context.CancelFunc
+		requestContext, cancel = context.WithTimeout(requestContext, timeout)
+		defer cancel()
+	}
+	if deadline, ok := requestContext.Deadline(); ok && time.Until(deadline) < server.settings.HTTPReadTimeout {
+		_ = http.NewResponseController(writer).SetReadDeadline(deadline)
+	}
 	if request.Method != http.MethodPost {
 		return grpcUnimplemented, nil
 	}
@@ -89,19 +99,17 @@ func (server *Server) exportGRPC(request *http.Request) (string, []byte) {
 		server.refuse(&server.postponed, "busy")
 		return grpcUnavailable, nil
 	}
-	spans, code := server.decodeGRPC(request.Body, encoding)
+	spans, code := server.decodeGRPC(requestContext, request.Body, encoding)
 	server.releaseSlot()
+	if requestContext.Err() != nil || code == grpcUnavailable {
+		server.refuse(&server.postponed, "not_admitted")
+		return grpcUnavailable, nil
+	}
 	if code != grpcOK {
 		server.refuse(&server.malformed, "malformed")
 		return code, nil
 	}
 	spans = server.count(spans)
-	requestContext := request.Context()
-	if timeout, ok := grpcTimeout(request.Header.Get("grpc-timeout")); ok {
-		var cancel context.CancelFunc
-		requestContext, cancel = context.WithTimeout(requestContext, timeout)
-		defer cancel()
-	}
 	switch err := server.admit(requestContext, pod, spans); {
 	case err == nil:
 		return grpcOK, protobufResponse(spans.invalid + spans.rejected)
@@ -116,9 +124,15 @@ func (server *Server) exportGRPC(request *http.Request) (string, []byte) {
 
 // decodeGRPC reads one length-prefixed message within COLLECTOR_TRACES_GRPC_MAX_RECV_MSG_SIZE, which
 // bounds both the message received and the message after decompression.
-func (server *Server) decodeGRPC(body io.Reader, encoding string) (*collected, string) {
+func (server *Server) decodeGRPC(requestContext context.Context, body io.Reader, encoding string) (*collected, string) {
+	if requestContext.Err() != nil {
+		return nil, grpcUnavailable
+	}
 	limit := server.settings.GRPCMaxReceiveMessageSize
 	data, err := io.ReadAll(io.LimitReader(body, int64(limit)+6))
+	if requestContext.Err() != nil || errors.Is(err, os.ErrDeadlineExceeded) {
+		return nil, grpcUnavailable
+	}
 	if err != nil {
 		return nil, grpcInvalidArgument
 	}
@@ -133,6 +147,9 @@ func (server *Server) decodeGRPC(body io.Reader, encoding string) (*collected, s
 		if message, code = gunzipBounded(message, limit); code != grpcOK {
 			return nil, code
 		}
+	}
+	if requestContext.Err() != nil {
+		return nil, grpcUnavailable
 	}
 	result := newCollected(server.settings.MaxSpansPerRequest, server.settings.MaxResourceGroups)
 	switch err := decodeProtobuf(message, result); {

@@ -120,7 +120,8 @@ Every `COLLECTOR_METRICS_INTERVAL` the collector:
    metrics are off, no metrics-server request or metric sample is made;
 3. converts the pod events that are new or whose count changed (`BackOff`, `Unhealthy`,
    `FailedScheduling`, `OOMKilled`, `Failed`);
-4. packs everything into batches below 900 KiB and sends them, oldest first.
+4. packs everything into batches below 900 KiB including envelope metadata and sends them oldest first.
+   Samples, pods, events and resources share one `COLLECTOR_DELIVERY_BATCH_SIZE` limit per batch.
 
 When metrics-server answers but has no usage for a container, the sample is sent with 0 bytes: a
 container that keeps crashing has no usage, and its restart count and last termination reason are
@@ -176,14 +177,19 @@ Isolation and bounds:
   one arrives. One namespace or resource that fails costs only itself.
 - 401 or 403 clears the source at once and publishes; the namespace is reported as forbidden. A
   namespace whose ReplicaSets or Jobs are refused, or not yet listed, serves no pods: they would be
-  misnamed.
+  misnamed. After a 404, standard resources retry on their normal watch backoff or poll interval.
+  The optional OpenShift DeploymentConfig API is probed again after five minutes, with watch
+  jitter or at the next poll.
 - `COLLECTOR_METRICS_MAX_OBJECTS` is shared fairly: each namespace has its share of each resource
   and may use what the others leave free. Objects past the cap, or past
   `COLLECTOR_KUBERNETES_DISCOVERY_MAX_CACHE_SIZE` (the projection kept, not the object sent), are
   skipped and counted (`kubernetes_objects_skipped_total{reason="capacity"}`), never read as
   deletions, and the snapshot is marked incomplete (`collection_complete` is 0). Lists that run
   together reserve the cache bytes they stage, so together they never pass the cache size, and each
-  is checked again against the object cap when it is swapped in.
+  is checked again against the object cap when it is swapped in. When namespaces outnumber the
+  limit, they share all slots without a guaranteed minimum. On reconnect, a truncated watch lists
+  again if both an object slot and enough bytes for a skipped object are available and at least
+  30 seconds have passed since the last successful list.
 - One object of a list or watch larger than 1 MiB, or with more than 32,768 array elements and
   object fields, is skipped and counted before it is decoded. An object that does not end within
   2 MiB breaks the page, like a cut response: the source keeps its last state.
@@ -196,6 +202,7 @@ Isolation and bounds:
   ended cleanly after at least 30 seconds. A watch that ends at once without an event confirms
   nothing; after three in a row the source is listed again. Past that age, the address is not
   attributed, and the sampling cycle leaves the namespace out until it is confirmed again.
+  The earliest expiry of pods, ReplicaSets and Jobs sets the namespace deadline.
 - `COLLECTOR_KUBERNETES_LABEL_SELECTOR` and `COLLECTOR_KUBERNETES_FIELD_SELECTOR` are sent with the
   pod lists and watches only: the owners of a pod do not carry its labels.
 
@@ -205,7 +212,12 @@ Every `COLLECTOR_METRICS_INTERVAL` the cycle reads the discovery cache, which co
 and metrics-server, which has no watch. A metrics-server failure in one namespace costs only that
 namespace (`namespaces_metrics_unavailable`). The metrics-server read of one cycle has one
 interval at most, over every namespace: the namespaces answered by then are kept, the others have
-unknown usage for that cycle. With a central instance, a separate sender drains the
+unknown usage for that cycle. Each read keeps at most four times `COLLECTOR_METRICS_MAX_OBJECTS`
+container measurements across all namespaces, up to 100,000. Extra measurements count as
+`skipped`. A failed namespace list releases its share. A measurement with a different pod UID
+counts as missing when both UIDs are present.
+
+With a central instance, a separate sender drains the
 batches: a slow REST or Kafka destination delays neither discovery nor sampling. At most 64
 batches wait for the sender; past that the oldest is dropped and counted.
 
@@ -219,6 +231,8 @@ terminated, their reasons, restarts, last termination reason, exit code and time
 requests and limits; Deployment, StatefulSet, DaemonSet, ReplicaSet, Job, CronJob, HPA, PDB, PVC,
 Service, EndpointSlice (`kube_endpoint_address_available` and `_not_ready`), ResourceQuota and
 OpenShift DeploymentConfig families, for the resources in `COLLECTOR_METRICS_KUBE_STATE_RESOURCES`.
+Excluding `pods` suppresses all pod and container state families while preserving discovery and
+usage. With `COLLECTOR_METRICS_KUBE_STATE_ENABLED=false`, only usage consumes the point budget.
 Reasons outside a fixed vocabulary become `Other`; quota resource names must look like resource
 names (at most 32). One cycle sends at most 100,000 points (`metric_points_dropped_total`).
 
@@ -245,7 +259,8 @@ and the discovery metrics: `kubernetes_requests_total{operation,result}`,
 `kubernetes_discovery_synced`, `kubernetes_forbidden_namespaces`, `namespaces_configured`,
 `_readable`, `_metrics_available`, `_metrics_unavailable`, `collection_complete`,
 `collection_duration_seconds`. A self metric that is not registered, or has a label outside its
-vocabulary, is refused and counted in `self_metrics_rejected_total`.
+vocabulary, is refused and counted in `self_metrics_rejected_total`. Repeated label names are
+refused too. Label order follows the metric declaration, so reordered labels share one series.
 
 The trace receiver adds `trace_requests_refused_total{reason}` (`unknown_sender`,
 `namespace_not_allowed`, `malformed`, `busy` when every decoding slot is taken, `pending_limit` past
@@ -261,10 +276,10 @@ The self metrics are offered to the metrics destination every `COLLECTOR_SELF_ME
 whatever happens to Kubernetes collection, and only there: the metrics cycle does not carry them,
 so each arrives once.
 
-`/readyz` and its Alloy alias `/-/ready` succeed once every namespace was listed and its pods are
-fresh (and, with traces on, while the receiver serves); they fail again when every namespace is
-stale. `/-/healthy` answers `ok`, or 503 with one `component: reason` line per unhealthy
-component, in fixed words. `component_healthy{component}` has the same state. Readiness includes
+Discovery is ready once every pod and owner source has been listed or refused and at least one
+namespace has fresh, readable pods, ReplicaSets and Jobs. `/readyz` and its Alloy alias `/-/ready`
+also require the trace receiver to be serving when traces are enabled. `/-/healthy` answers `ok`,
+or 503 with one `component: reason` line per unhealthy component, in fixed words. `component_healthy{component}` has the same state. Readiness includes
 the same detail. `logs` degrades on a forbidden request, a missing target in cooldown, three
 short-lived failed connections, or excess demand for slots. Only a continuous two-minute outage
 with pending demand fails readiness for logs. An idle source stays healthy. `/livez` is unchanged. At
@@ -381,30 +396,35 @@ Alloy has the setting:
   A pod deleted before discovery cannot be read. Finished pods never supply trace addresses.
 - **Where reading starts.** Without a saved position, the whole log the kubelet still has is read
   (Alloy's default); `COLLECTOR_LOGS_TAIL_FROM_END=true` starts at the end instead. Afterwards a
-  stream resumes from its position: the timestamp of the last line and how many lines had exactly
-  that timestamp. The API answers from the start of that second; lines older than the position are
-  skipped, and so are only as many lines with the same timestamp as were already read. So a
-  reconnect repeats nothing, distinct lines with the same timestamp are all sent, and stdout and
-  stderr lines that arrive slightly out of order are kept.
+  stream resumes from the greatest Kubernetes timestamp read and the count of lines at that time.
+  The API replies from the start of that second. For the entire response, the reader skips lines older
+  than the saved timestamp and the first saved count of lines equal to it. This assumes stable order
+  among ties. Within a response, stdout and stderr can arrive out of order above that cutoff.
+  A late line older than the cutoff is lost even if it first appears after reconnect. There is no
+  replay window.
 - **Reconnects.** A stream that ends or fails is opened again after a random wait from 10 ms,
   doubling up to 1 minute; a stream that lasted a minute resets the wait. Every stream is reopened
   after `COLLECTOR_LOGS_STREAM_MAX_AGE` (1 hour), so an API server that stops sending without
   closing cannot stall it. Before Kubernetes 1.29 a stream could stop at a log rotation; with
-  `COLLECTOR_LOGS_ROTATION_DETECTION=auto` the collector asks the version once (`GET /version`) and,
-  on those versions, reopens a stream silent for 3 times its usual gap between lines (after 100
-  lines, at least 2 seconds). Request starts are limited to `COLLECTOR_LOGS_REQUEST_QPS` per second
+  `COLLECTOR_LOGS_ROTATION_DETECTION=auto` the collector asks the version once (`GET /version`,
+  5-second timeout). Streams opened while the lookup is pending or after it fails use the same
+  check as older versions. The reader reopens a stream silent for 3 times its usual gap between
+  lines (after 100 lines, at least 2 seconds). Request starts are limited to `COLLECTOR_LOGS_REQUEST_QPS` per second
   with bursts of `COLLECTOR_LOGS_REQUEST_BURST` (client-go's 5 and 10).
 - **Permissions.** A 403 releases the stream; it is tried again after a minute, so a repaired
   RoleBinding needs no restart. A 404 is tried again after 10 seconds while the pod is listed.
 - **Restarts.** When the restart count of a container rises, the end of the previous run (at most
-  256 KiB) is read first, from the position, then the new run from its start: the timestamps and
-  an unfinished private key of the previous run do not apply to it. More than one restart between two
-  looks is counted in `log_missed_restarts_total`: Kubernetes keeps only the last previous run.
+  256 KiB per request) is read first, from the position. A transient failure gets one retry from
+  the last complete line. Cancellation preserves the previous position for the next worker.
+  After recovery or exhausted retries the new run starts with a fresh timestamp and private-key state.
+  Kubernetes keeps only the last previous run. The collector counts missed restarts in
+  `log_missed_restarts_total`.
 - **More containers than `COLLECTOR_LOGS_MAX_STREAMS`.** Alloy has no such limit. Here, when
-  containers wait for a slot, the oldest streams (open for 30 seconds at least) give their slot,
-  up to `COLLECTOR_LOGS_REQUEST_BURST` at a time, to the containers that were read least recently.
-  Every container is read in turn; the waiting ones are behind, not lost, as long as the kubelet
-  keeps their file.
+  containers wait for a slot, streams give up their slot in order of first response, after at least
+  30 seconds since that response. Time waiting for a request token does not count. Slots go
+  to the least recently read containers, up to `COLLECTOR_LOGS_REQUEST_BURST` at a time.
+  If another container is waiting, a worker that fails three times before opening its first
+  response releases its slot and retries after 10 seconds.
 - **Lines and records.** One line keeps at most 8 KiB of text after its timestamp; the rest is read
   and discarded without being kept (`log_lines_total{result="truncated"}`). A line without a valid
   timestamp, or with one more than a day ahead, is sent with the time it was read and does not move
@@ -425,16 +445,18 @@ Alloy has the setting:
   `COLLECTOR_LOGS_BUFFER_MAX_SIZE`. One batcher groups them by container and sends a batch when its
   JSON reaches `COLLECTOR_LOGS_MAX_SIZE` or 5,000 records, or 1 second after its first record (like
   `loki.write`). When the central receiver postpones a batch, the same batch is sent again; the
-  queue fills and the readers stop reading, so the kubelet's log files are the buffer. Lines are
-  lost only if the kubelet rotates a file away while its reader waits (as with Alloy). A batch
-  refused for good is split in halves until only the refused records are dropped
-  (`log_lines_total{result="dropped"}`). Export destinations admit the batch after central delivery;
-  a full export queue makes the readers wait too.
-- **Positions.** A position is committed only when the destinations have the lines. With
+  queue fills and the readers stop reading. Unread lines can be lost if the kubelet rotates the file.
+  Size or validation failures (HTTP 400, 413, 422 or a transport size limit) split a batch in halves
+  to isolate refused records. Other permanent refusals, including HTTP 404 and 415, drop the whole
+  refused batch without splitting. Each dropped record counts toward `log_lines_total{result="dropped"}`.
+  Rejection warnings appear at most once per minute. Export destinations admit the batch after
+  central delivery. A full export queue makes the readers wait too.
+- **Positions.** The collector commits a position after delivery or a counted permanent drop. With
   `COLLECTOR_LOGS_POSITIONS_DIRECTORY`, positions are kept in `positions.json` there (mode 0600, no
   names, one SHA-256 per container), written every `COLLECTOR_LOGS_POSITIONS_SYNC_INTERVAL` and at
-  shutdown by replacing the file whole. After a restart, reading resumes from them: lines are sent
-  at least once. An unreadable file is renamed `positions.json.invalid` and reading starts afresh.
+  shutdown by replacing the file whole. After a restart, reading resumes from the last saved position
+  with the same cutoff as a reconnect. Lines sent since the last save may repeat. An invalid file
+  (including one over 8 MiB or 20,000 entries) becomes `positions.json.invalid` and reading starts afresh.
   Positions of containers not seen for 24 hours are forgotten; at most 20,000 are kept. Use an
   `emptyDir` to survive container restarts, a PVC to survive the pod. Without the directory,
   positions live in memory only.
@@ -463,7 +485,7 @@ each step is switched on by its settings. With no setting, only the steps marked
    (empty means any) equal the container's trusted identity applies. `ACTION=drop` drops every
    record of those containers; `FORMAT` runs only that parser; `OUTPUT_SOURCE` replaces the global
    one. Unselected containers keep the global settings.
-3. **Extraction**: JSON (`JSON_FIELDS`, plain dotted paths instead of JMESPath), logfmt
+3. **Extraction**: JSON (`JSON_FIELDS`, dots separate nested keys and cannot match literal dots in keys), logfmt
    (`LOGFMT_FIELDS`, quoted values and escapes) and RE2 named groups (`REGEX_EXPRESSION`). A parser
    may read a field of another (`*_SOURCE`); they run in that order, and cycles are refused. JSON
    keeps the text of scalars and never extracts objects or arrays; a document deeper than
@@ -477,8 +499,11 @@ each step is switched on by its settings. With no setting, only the steps marked
    reader detected. Known words (`trace`, `debug`, `info`, `notice`, `warn`, `error`, `fatal`,
    `critical`, `panic`...) become the OTLP number and a fixed text (`TRACE`...`FATAL`). Numeric levels
    are read only with an explicit `LEVEL_NUMERIC_FORMAT`: `otlp` (1-24), `syslog` (0-7) or `pino`
-   (10-60), because the conventions contradict each other. An unknown level keeps no text, so the
-   level cannot carry application text; with `KEEP_UNKNOWN_LEVEL=false` the record is dropped.
+   (10-60), because the conventions contradict each other. Central OTLP JSON includes the integer
+   `severityNumber` for known levels, preserving distinctions such as 17 and 20 within `ERROR`.
+   An unknown level keeps no text, so the level cannot carry application text.
+   `COLLECTOR_LOGS_MIN_LEVEL` applies to the resolved number after extraction.
+   With `KEEP_UNKNOWN_LEVEL=false`, a record whose level is not recognized is dropped.
 5. **Time**: with `TIMESTAMP_SOURCE`, the record time comes from that field, tried with each format.
    A format without a year takes the year nearest to now. As in Alloy, an unreadable time or the
    same time as the previous record of the container becomes 1 ns after the previous one
@@ -488,8 +513,9 @@ each step is switched on by its settings. With no setting, only the steps marked
    are an OR, as Alloy's `stage.drop`. Reasons are fixed words; a dropped record reaches no
    destination.
 7. **Sampling**: `SAMPLING_RATE` keeps that fraction. The decision comes from the container's
-   identity, the record time and its order at that time instead of a random number, so a record
-   read again gets the same decision. Records at or above `SAMPLING_KEEP_MIN_LEVEL` are always kept.
+   identity, the Kubernetes time of the first physical line and its ordinal at that time. This
+   keeps replay decisions stable for ordered lines even when application timestamps repeat.
+   Older lines within one response use their order among late lines. Records at or above `SAMPLING_KEEP_MIN_LEVEL` are always kept.
 8. **Rate limit**: a token bucket of `LIMIT_RATE` records per second and `LIMIT_BURST`. By default a
    record over the limit waits, as in Alloy, but at most 10s; a longer wait drops it. With
    `LIMIT_DROP=true` it is dropped at once. `LIMIT_BY_LABEL_NAME` keeps one bucket per namespace,
@@ -527,7 +553,7 @@ an error that names the variable.
 The processing counts, with fixed words only: records received and kept, dropped records by
 reason (`profile`, `malformed`, `level`, `drop_rule`, `sampling`, `limit`, `empty`), parse failures
 by format (`json`, `logfmt`, `regex`, `timestamp`), redactions by category, and the time spent
-waiting for the rate limit.
+waiting for the rate limit. Shutdown releases those waits as soon as the log workers start draining.
 
 | Variable | Property | Default | Allowed values | Meaning |
 | --- | --- | --- | --- | --- |
@@ -652,7 +678,8 @@ and Memcached only the command is kept, up to the first whitespace character of 
 HTTP traces use `/v1/traces` on `COLLECTOR_TRACES_PORT`. When enabled, OTLP/gRPC uses
 `COLLECTOR_TRACES_GRPC_PORT` and the unary `TraceService/Export` method; the HTTP listener does not
 serve that method. It accepts one length-prefixed protobuf message per request, uncompressed or gzip
-(`grpc-encoding: gzip`), and honours `grpc-timeout`. Every gRPC answer is HTTP 200 with
+(`grpc-encoding: gzip`), and applies `grpc-timeout` to reading, decoding and admission.
+Every gRPC answer is HTTP 200 with
 `Content-Type: application/grpc`, `grpc-accept-encoding: gzip` and a fixed gRPC status trailer;
 success contains one response message frame. A configured
 `COLLECTOR_TRACES_TOKEN_FILE` requires the same bearer token on both endpoints. Sampling uses the
@@ -660,8 +687,8 @@ first eight bytes of the trace ID, so every span in one trace has the same decis
 received in different requests.
 
 Log filters are applied before forwarding. Excluded container names are never read; excluded pod or
-container entries ending in `*` match prefixes. `COLLECTOR_LOGS_MIN_LEVEL` drops only lines with a
-detected level below the setting; lines without a detected level remain.
+container entries ending in `*` match prefixes. `COLLECTOR_LOGS_MIN_LEVEL` drops records whose resolved
+severity is known and below the setting.
 
 A span with a nonempty parent span ID that does not contain exactly 16 hex characters, or that
 contains only zeros, is forwarded as a root span. The receiver counts the repair before sampling.
@@ -692,11 +719,11 @@ The receiver follows Grafana Alloy's `otelcol.receiver.otlp`, `otelcol.processor
 `otelcol.processor.memory_limiter`, with their defaults; the settings are in the Traces table.
 
 - **Admission.** A request is answered with success only after its spans were admitted: by the
-  central instance or, without one, by every export destination (`SubmitTraces`). A refusal answers
-  503 with `Retry-After` (gRPC `UNAVAILABLE`), so the SDK keeps its spans and sends them again. With
-  a central instance, the export destinations get the spans only after the central instance accepted
-  them, so a retry after a central refusal does not duplicate them there. Until the exporter offers
-  `SubmitTraces`, standalone mode falls back to the unconfirmed offer.
+  central instance or, without one, by every export destination (`SubmitTraces`). Admission has
+  eight seconds, including the wait for a delivery slot or a batch. An earlier client deadline wins.
+  A temporary refusal returns 503 with `Retry-After` (gRPC `UNAVAILABLE`). If any part of a split
+  request needs a retry, the SDK can retry the whole request even if another part was permanently
+  rejected. Retries can duplicate spans already admitted or still queued when the wait ended.
 - **Limits.** `COLLECTOR_TRACES_HTTP_MAX_REQUEST_BODY_SIZE` (20 MiB) and
   `COLLECTOR_TRACES_GRPC_MAX_RECV_MSG_SIZE` (4 MiB) bound the bytes received and again the bytes after
   decompression, so a decompression bomb is refused (413, `RESOURCE_EXHAUSTED`). At most
@@ -704,9 +731,12 @@ The receiver follows Grafana Alloy's `otelcol.receiver.otlp`, `otelcol.processor
   released before the spans wait for admission. Decoded spans waiting for admission or in a batch
   share `COLLECTOR_TRACES_MAX_PENDING_SPANS`; without batching at most 16 requests are sent at a time.
   Text fields are copied up to 2 KiB before cleaning; JSON spans are decoded one at a time.
-- **Encodings.** HTTP accepts `identity`, `gzip`, `zlib` and `deflate`. Alloy's `zstd`, `snappy` and
-  `lz4` need a library outside the standard one and are refused by the settings check; gRPC accepts
-  gzip only, and answers `UNIMPLEMENTED` to another `grpc-encoding`.
+  The receiver skips invalid JSON numeric attributes and numeric text over 64 bytes. Integers must
+  fit a signed 64-bit value. Doubles accept JSON numbers and `NaN`, `Infinity` and `-Infinity`.
+- **Encodings.** HTTP accepts `identity`, `gzip`, `zlib` and `deflate`. Trailing data after a
+  compressed stream is refused. Alloy's `zstd`, `snappy` and `lz4` need an external library and
+  are refused by the settings check. gRPC accepts gzip only and answers `UNIMPLEMENTED`
+  to another `grpc-encoding`.
 - **Resource groups.** Spans are grouped by service name and version; a group is never shared by two
   services. Spans of resources past `COLLECTOR_TRACES_MAX_RESOURCE_GROUPS`, and invalid spans, are
   dropped and reported in an OTLP partial success (`rejectedSpans`, fixed message). Spans left out by
@@ -714,10 +744,11 @@ The receiver follows Grafana Alloy's `otelcol.receiver.otlp`, `otelcol.processor
 - **Batching.** With `COLLECTOR_TRACES_BATCH_ENABLED=true`, a batch leaves when it holds
   `COLLECTOR_TRACES_BATCH_SEND_BATCH_SIZE` spans or `COLLECTOR_TRACES_BATCH_TIMEOUT` after its first
   span, with at most `COLLECTOR_TRACES_BATCH_SEND_BATCH_MAX_SIZE` spans; the rest of a request goes
-  to the next batch, and spans keep their own resource. Unlike Alloy, each request waits for the
-  admission of the batches that hold its spans, so failures still reach the sender; the wait adds up
-  to the timeout. On shutdown the listeners close first, then the pending batch is sent for at most 5s:
-  past that the batch being sent is cancelled and the requests still waiting get a retryable answer.
+  to the next batch, and spans keep their own resource. A batch timeout above eight seconds can
+  outlast the admission budget for low-volume requests.
+- **Shutdown.** The HTTP and gRPC listeners drain together for up to five seconds. The receiver
+  then cancels outstanding handlers, closes active connections and waits for handlers to finish.
+  The batcher has up to five more seconds to flush pending spans.
 - **Memory limiter.** With `COLLECTOR_TRACES_MEMORY_LIMITER_LIMIT` (or the percentage of the cgroup
   memory limit), the heap is sampled every check interval. Above the limit minus the spike limit,
   new trace requests get 503 or `UNAVAILABLE` before their body is read, and a garbage collection is
@@ -814,8 +845,15 @@ Each destination has `SENDERS` shards. A shard is an ordered queue, in memory or
 sending worker, as in Alloy's `loki.write`: the stream labels of a log (the Loki default index
 labels such as `k8s.namespace.name` and `k8s.pod.name`, plus the external labels) choose its shard,
 so one stream always arrives in order and a retrying batch holds only its own shard.
+For metrics, a hash of the metric name and emitted labels selects the sender before batching.
+Label order, sample time and value do not affect the choice. A newer sample waits behind any retry
+of the same series. Drain old round-robin metric queues before upgrading to preserve this order
+across the upgrade. Connection attempts have their own timeout, the shorter of 30s and the
+destination timeout.
 `QUEUE_MAX_SIZE` and `QUEUE_MAX_ITEMS` bound the whole destination and are split evenly between its
-shards. The defaults of logs follow `loki.write`, those of traces Alloy's `otelcol` exporter:
+shards. Each sender needs at least one queue item and 64 KiB. Startup fails if `QUEUE_MAX_ITEMS`
+is less than `SENDERS`. Log defaults follow `loki.write` and trace defaults follow Alloy's
+`otelcol` exporter.
 
 | Behavior | Logs | Traces | Metrics |
 | --- | --- | --- | --- |
@@ -824,7 +862,7 @@ shards. The defaults of logs follow `loki.write`, those of traces Alloy's `otelc
 | Backoff | dskit: 500ms to 5m, random in [d, 2d) | OTel: 5s x 1.5, jitter 0.5, at most 30s | as traces |
 | Attempts | `RETRY_MAX_RETRIES=10` attempts in total, no elapsed limit | until `RETRY_MAX_ELAPSED_TIME=5m` | as traces |
 | Retried statuses | 260, 429 (`RETRY_ON_HTTP_429`), every 5xx, no answer | 429, 502, 503, 504, no answer | as traces |
-| Senders | `1` | `10` | `4` (round robin, metrics have no stream) |
+| Senders | `1` | `10` | `4` (by series hash) |
 | Queue | `10MB`, 4096 batches | `4MB`, 1000 batches | `4MB`, 4096 batches |
 
 `Retry-After` on 429 and 503 can lengthen a wait up to `RETRY_MAX_INTERVAL`, never shorten it, so a
@@ -835,20 +873,22 @@ retried `ingester_error`, and a disk record is kept. An OTLP `partial_success` c
 records as dropped (`partial_rejection`) and is not retried; the server's message is never read
 into logs.
 
-**Admission.** `SubmitLogs(ctx, request)` and `SubmitTraces(ctx, request)` return nil only after every
-destination of the signal owns the data: in its memory queue, or written and fsynced to its disk
-queue. They block while a queue is full (`QUEUE_BLOCK_ON_OVERFLOW=true`; without a central instance a
-traces destination must keep it true, because the trace receiver answers the application on
-admission), return `ctx.Err()` when
-the context ends and `ErrClosed` after `Close`. When the request fits, the space of every
-destination is reserved at once, so a cancelled call leaves no destination with the data and a
-retry duplicates nothing. A request larger than a whole shard is admitted piece by piece; then a
-cancellation can leave the first destinations with it, as in Alloy. Whatever the call returns, no
-space stays reserved for data that no destination took. The admission time of a record, from which
-`BATCH_WAIT` and `WAL_MAX_SEGMENT_AGE` count, is taken when it enters the queue or its disk write
-starts, after any wait for space. A record that cannot fit in a request is dropped as
-`batch_too_large`, and the call still returns nil for the rest. `Offer*` never block: a full
-queue drops the batch and counts `queue_is_full`.
+**Admission.** `SubmitLogs` and `SubmitTraces` check for cancellation before encoding and before
+each commit. For blocking destinations where the request fits, capacity is reserved together
+before any commit. Cancellation while waiting for that space delivers nothing. A request larger
+than a shard is admitted piece by piece. Destinations commit separately, so cancellation after
+commits begin, including during a disk failure, can leave some data queued or already sent.
+A retry can duplicate those records. Unused reservations are released on return.
+
+A successful submission puts each accepted fragment in memory or syncs it to disk. Oversized
+records are dropped as `batch_too_large`. With `QUEUE_BLOCK_ON_OVERFLOW=false` a full queue
+drops the fragment and counts `queue_is_full`. Standalone trace destinations require blocking
+admission. `BATCH_WAIT` and `WAL_MAX_SEGMENT_AGE` start when the fragment enters memory or its
+successful disk write begins, after any wait for capacity.
+
+`Offer*` calls never wait for space or retry a failed write. A full queue counts `queue_is_full`.
+Persistent queues write and sync each offered fragment on the caller's thread. Slow storage can
+delay later destinations and the trace response to the application after central acceptance.
 
 **Disk queue.** With a `QUEUE_DIRECTORY` each destination keeps
 `<directory>/<signal>-<identity>/shard-<n>/record-<sequence>`: one file per admitted batch, written
@@ -869,13 +909,16 @@ then is sent again at the next start. A `.pending-manifest` left by a crash is r
 
 **Memory.** Each queue keeps its own bound, as in Alloy. The optional
 `COLLECTOR_EXPORT_MEMORY_MAX_SIZE` also bounds what every destination together can hold: the memory
-queues, plus for each sender one request and its compressed copy; when it is set, startup fails
-when the configured queues need more.
+queues, one request per sender and another copy when gzip is enabled. Persistent log senders
+also budget the loaded fragments of one batch while assembling the request. Startup fails if
+the configured queues need more.
 
-**Shutdown.** `Close` stops admission (waiting Submit calls return `ErrClosed`), lets every shard send
-what is queued without waiting for `BATCH_WAIT`, for up to the longest `QUEUE_DRAIN_TIMEOUT`, then
-cancels the running requests; with `QUEUE_DRAIN_TIMEOUT=0s` it cancels them at once. Disk records
-stay for the next start; what remains in memory is counted as `shutdown_timeout`.
+**Shutdown.** The longest `QUEUE_DRAIN_TIMEOUT` bounds `Close` from the moment admission stops,
+including time spent waiting for active submissions. Waiting submissions return `ErrClosed`.
+Workers skip `BATCH_WAIT` during the drain. At the deadline (immediately for `0s`), `Close` cancels
+requests and returns. Cleanup can finish later if filesystem operations are still running. Queue
+locks remain held until cleanup finishes. Unacknowledged disk records replay on restart and
+remaining memory records count as `shutdown_timeout` during cleanup.
 
 **Metrics.** `Exporter.WriteMetrics` writes, per signal and endpoint index:
 `log_sentinel_collector_export_sent_entries_total`, `_sent_bytes_total`, `_dropped_entries_total` and
@@ -1269,10 +1312,10 @@ Boot. The property is how the same setting is written there. There is no configu
 | `COLLECTOR_LOGS_MULTILINE_MAX_WAIT` | `logs.multiline-max-wait` | `3s` | `1s` to `1m` | A record is sent this long after its last line. |
 | `COLLECTOR_LOGS_REQUEST_QPS` | `logs.request-qps` | `5` | `1` to `1000` | Log requests started per second. |
 | `COLLECTOR_LOGS_REQUEST_BURST` | `logs.request-burst` | `10` | `1` to `1000` | Log requests started at once. |
-| `COLLECTOR_LOGS_ROTATION_DETECTION` | `logs.rotation-detection` | `auto` | `auto`, `always`, `disabled` | Reopen silent streams; `auto` only before Kubernetes 1.29. |
+| `COLLECTOR_LOGS_ROTATION_DETECTION` | `logs.rotation-detection` | `auto` | `auto`, `always`, `disabled` | Reopen silent streams automatically before Kubernetes 1.29 or while the version is unknown. |
 | `COLLECTOR_LOGS_EXCLUDE_CONTAINERS` | `logs.exclude-containers` | none | At most 50 names or prefixes ending in `*` | Containers whose logs are not read. |
 | `COLLECTOR_LOGS_EXCLUDE_PODS` | `logs.exclude-pods` | none | At most 50 names or prefixes ending in `*` | Pods whose logs are not read. |
-| `COLLECTOR_LOGS_MIN_LEVEL` | `logs.min-level` | none | `trace`, `debug`, `info`, `warn`, `error`, `fatal` | Drop detected lines below this level; unknown levels are kept. |
+| `COLLECTOR_LOGS_MIN_LEVEL` | `logs.min-level` | none | `trace`, `debug`, `info`, `warn`, `error`, `fatal` | Drop known severities below this level after extraction. |
 
 ### Traces
 
@@ -1330,8 +1373,10 @@ Boot. The property is how the same setting is written there. There is no configu
 | `COLLECTOR_HEALTH_PORT` | `health.port` | `8081` | `1024` to `65535`, different from trace port | Private `/livez` and `/readyz` endpoints. |
 | `COLLECTOR_HEALTH_BIND_ADDRESS` | `health.bind-address` | every address | IP address | Address of the health listener, such as `127.0.0.1`. |
 
-The health port is not exposed by a Service. Probes accept GET and HEAD. `/readyz` and `/-/ready`
-return `ok` (200) or `not ready` (503), followed by fixed component details when degraded.
+The health port is not exposed by a Service. It accepts up to 32 connections, including idle
+connections and clients still sending headers, and serves up to eight requests at once. At shutdown
+it allows five seconds for responses to finish before closing connections.
+Probes accept GET and HEAD. `/readyz` and `/-/ready` return `ok` (200) or `not ready` (503), followed by fixed component details when degraded.
 Discovery and the enabled trace receiver must be ready. Log source failures affect readiness only
 after two continuous minutes of demand with no open stream or successful open. `/livez` fails when
 no cycle, successful or not, finished in three metrics intervals: a failed cycle, such as an
@@ -1679,7 +1724,8 @@ collector crashes; non-Linux lock files are a development-only fallback.
 
 A 101 connection is closed without reading from it. Waiting batches are compressed in memory. The
 oldest are dropped when they have waited longer than `COLLECTOR_DELIVERY_MAX_AGE` or when the buffer
-passes 16 MiB. A batch sent twice keeps its
+passes 16 MiB. Age starts when the batch enters the pending queue, including time behind a slow
+send. The sender checks expiry before selecting each batch. A batch sent twice keeps its
 `batch_id`, and the central instance stores it once.
 
 ## Security

@@ -218,7 +218,9 @@ func (pendingBatch *batcher) flush(trigger string) {
 	}
 	for _, part := range parts {
 		item := part.item
-		if err != nil && item.err == nil {
+		// The sender can retry only the entire request. A permanent rejection
+		// must never hide a transient failure in another part.
+		if item.err == nil || err == errRetry || (err == errFailed && item.err == errRejected) {
 			item.err = err
 		}
 		item.remaining -= part.spans

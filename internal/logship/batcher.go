@@ -46,13 +46,14 @@ func newBatch() batch {
 // or 1 second after its first item (loki.write's batch_size and batch_wait). It commits a
 // container's position only when the destinations have the batch.
 type batcher struct {
-	pipeline  *pipeline
-	transport delivery.Transport
-	submitter LogSubmitter
-	exporter  export.Sink
-	store     *positionStore
-	maxBytes  int
-	pending   batch
+	pipeline      *pipeline
+	transport     delivery.Transport
+	submitter     LogSubmitter
+	exporter      export.Sink
+	store         *positionStore
+	maxBytes      int
+	pending       batch
+	lastRejection time.Time
 }
 
 func (sender *batcher) run(drainContext context.Context) {
@@ -133,20 +134,19 @@ func (sender *batcher) flush(drainContext context.Context) {
 	}
 }
 
-// deliver sends to central delivery, then to the export destinations. A batch refused for good is
-// split in halves, so that one bad record does not lose its neighbours.
+// deliver splits only size and validation failures that could be isolated to a record.
 func (sender *batcher) deliver(drainContext context.Context, request otlp.LogsRequest) bool {
 	parts := []otlp.LogsRequest{request}
 	for len(parts) > 0 {
 		part := parts[0]
 		parts = parts[1:]
-		result, ok := sender.sendCentral(drainContext, part)
-		if !ok {
+		result, reason := sender.sendCentral(drainContext, part)
+		if result == delivery.Retry {
 			return false
 		}
 		records := countRecords(part)
 		if result == delivery.Rejected {
-			if records > 1 {
+			if records > 1 && (reason == "http_400" || reason == "http_413" || reason == "http_422" || reason == "too_large") {
 				first, second := split(part)
 				parts = append([]otlp.LogsRequest{first, second}, parts...)
 				continue
@@ -164,13 +164,13 @@ func (sender *batcher) deliver(drainContext context.Context, request otlp.LogsRe
 
 // sendCentral retries a postponed batch until it is accepted or refused for good. Waiting here is
 // the backpressure that stops the readers.
-func (sender *batcher) sendCentral(drainContext context.Context, part otlp.LogsRequest) (delivery.Result, bool) {
+func (sender *batcher) sendCentral(drainContext context.Context, part otlp.LogsRequest) (delivery.Result, string) {
 	if delivery.IsStandalone(sender.transport) {
-		return delivery.Delivered, true // no central instance: nothing to encode
+		return delivery.Delivered, "" // no central instance: nothing to encode
 	}
 	body, err := json.Marshal(part)
 	if err != nil {
-		return delivery.Rejected, true
+		return delivery.Rejected, "encoding"
 	}
 	retry := newBackoff(sender.pipeline.timing.deliveryBackoffMinimum, sender.pipeline.timing.deliveryBackoffMaximum)
 	warned := false
@@ -178,17 +178,20 @@ func (sender *batcher) sendCentral(drainContext context.Context, part otlp.LogsR
 		result, reason := sender.transport.Send(drainContext, body)
 		switch result {
 		case delivery.Delivered:
-			return result, true
+			return result, reason
 		case delivery.Rejected:
-			sender.pipeline.log.Warn("log records rejected", "reason", reason, "records", countRecords(part))
-			return result, true
+			if time.Since(sender.lastRejection) >= time.Minute {
+				sender.lastRejection = time.Now()
+				sender.pipeline.log.Warn("log records rejected", "reason", reason, "records", countRecords(part))
+			}
+			return result, reason
 		}
 		if !warned {
 			sender.pipeline.log.Warn("log delivery postponed", "reason", reason, "records", countRecords(part))
 			warned = true
 		}
 		if !retry.wait(drainContext) {
-			return result, false
+			return delivery.Retry, reason
 		}
 	}
 }
@@ -259,6 +262,9 @@ func split(request otlp.LogsRequest) (first, second otlp.LogsRequest) {
 // recordSize is an upper bound of the JSON of a record.
 func recordSize(value otlp.LogRecord) int {
 	size := recordJSONOverhead + jsonStringSize(value.SeverityText) + jsonStringSize(value.Body.StringValue)
+	if value.SeverityNumber != 0 {
+		size += len(`,"severityNumber":24`) // OTLP severity ranges from 1 through 24.
+	}
 	if value.TraceID != "" || value.SpanID != "" {
 		size += 32 + jsonStringSize(value.TraceID) + jsonStringSize(value.SpanID)
 	}

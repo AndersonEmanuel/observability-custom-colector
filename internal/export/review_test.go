@@ -7,11 +7,16 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"andersonemanuel/log-sentinel-collector/internal/config"
+	"andersonemanuel/log-sentinel-collector/internal/metricpoint"
+	"andersonemanuel/log-sentinel-collector/internal/otlp"
+	"andersonemanuel/log-sentinel-collector/internal/selfmetrics"
+	"andersonemanuel/log-sentinel-collector/internal/telemetry"
 )
 
 func TestCancellationReleasesTheReservationsOfEveryDestination(t *testing.T) {
@@ -135,7 +140,7 @@ func TestLokiBlockedIngestionKeepsTheRecord(t *testing.T) {
 			t.Fatal(err)
 		}
 		eventually(t, func() bool { return requests.Load() > 1 })
-		exporter.Close()
+		closeAndWait(t, exporter)
 		if found := len(records(t, setting.QueueDirectory)); found != 1 {
 			t.Errorf("%s: %d records left after HTTP 260, want 1", protocol, found)
 		}
@@ -228,5 +233,227 @@ func TestLokiEnvelopeFitsTheBatchSize(t *testing.T) {
 	current.pending[1].body = current.pending[1].body[:121]
 	if count, _ := current.candidates(); count != 2 || len(target.requestBody(current.pending)) != setting.BatchSize {
 		t.Fatal("two streams that fit BATCH_SIZE exactly were not batched")
+	}
+}
+
+func TestConcurrentReservationsMakeProgress(t *testing.T) {
+	exporter := &Exporter{capacity: make(chan struct{})}
+	const count = 1024
+	plans := make([]planned, count)
+	for i := range plans {
+		plans[i].fragment = &fragment{physical: 1}
+	}
+	for range 20 {
+		current := &shard{capacity: count, maxItems: count}
+		targets := []*destination{{shards: []*shard{current}}}
+		start := make(chan struct{})
+		results := make(chan bool, 4)
+		for range cap(results) {
+			go func() {
+				<-start
+				results <- exporter.reserveAll(targets, [][]planned{plans}, []int{0}) == nil
+			}()
+		}
+		close(start)
+		successes := 0
+		for range cap(results) {
+			if <-results {
+				successes++
+			}
+		}
+		if successes != 1 || current.items != count {
+			t.Fatalf("got %d full reservations and %d items", successes, current.items)
+		}
+	}
+}
+
+func TestCanceledSubmissionDoesNotAdmit(t *testing.T) {
+	setting := logDestination("http://localhost")
+	exporter, err := New(config.Export{Destinations: [3][]config.Destination{{setting}, {setting}}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer exporter.Close()
+	requestContext, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := exporter.SubmitLogs(requestContext, logsWith("canceled")); !errors.Is(err, context.Canceled) {
+		t.Errorf("logs returned %v", err)
+	}
+	if err := exporter.SubmitTraces(requestContext, otlp.TracesRequest{}); !errors.Is(err, context.Canceled) {
+		t.Errorf("traces returned %v", err)
+	}
+}
+
+func TestCloseBoundsAdmissionAndWorkerWaits(t *testing.T) {
+	for _, stage := range []string{"admission", "worker"} {
+		t.Run(stage, func(t *testing.T) {
+			setting := diskDestination("http://localhost", t.TempDir())
+			exporter, err := New(config.Export{Destinations: [3][]config.Destination{{setting}}}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var release func()
+			if stage == "admission" {
+				exporter.admission.RLock()
+				release = exporter.admission.RUnlock
+			} else {
+				exporter.workers.Add(1)
+				release = exporter.workers.Done
+			}
+			done := make(chan struct{})
+			go func() { exporter.Close(); close(done) }()
+			select {
+			case <-done:
+				if exporter.hard.Err() == nil {
+					t.Error("workers still active")
+				}
+				if lock, err := acquireQueueLock(setting.QueueDirectory); err == nil {
+					lock.release()
+					t.Error("released queue during outstanding work")
+				}
+			case <-time.After(time.Second):
+				t.Error("Close exceeded the deadline")
+			}
+			release()
+			eventually(t, func() bool {
+				lock, err := acquireQueueLock(setting.QueueDirectory)
+				if err != nil {
+					return false
+				}
+				lock.release()
+				return true
+			})
+		})
+	}
+}
+
+func TestPersistentBatchMemory(t *testing.T) {
+	setting := diskDestination("http://localhost", t.TempDir())
+	setting.BatchSize = 64 << 10
+	setting.Compression = "gzip"
+	setting.Senders = 2
+	target, err := newDestination(setting, false, signalLogs, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if target.memoryNeed() < 3*setting.BatchSize*setting.Senders {
+		t.Error("loaded fragments missing from memory budget")
+	}
+	item := &fragment{body: []byte("payload"), size: 7}
+	if &target.requestBody([]*fragment{item})[0] != &item.body[0] {
+		t.Error("single protobuf body copied")
+	}
+}
+
+func TestMetricSeriesStayOnOneSender(t *testing.T) {
+	setting := logDestination("http://localhost")
+	setting.Senders = 4
+	target, err := newDestination(setting, false, signalMetrics, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exporter := &Exporter{capacity: make(chan struct{})}
+	exporter.destinations[signalMetrics] = []*destination{target}
+	for cycle := range 2 {
+		var points []metricpoint.Point
+		for i := range 32 {
+			labels := []metricpoint.Label{{Name: "pod", Value: strconv.Itoa(i)}, {Name: "cluster", Value: "test"}}
+			if cycle == 1 {
+				labels[0], labels[1] = labels[1], labels[0]
+			}
+			points = append(points, metricpoint.Point{Name: "usage", Labels: labels, Value: float64(cycle)})
+		}
+		exporter.OfferPoints(points)
+	}
+	senders := map[string]int{}
+	used := 0
+	for index, current := range target.shards {
+		if len(current.pending) > 0 {
+			used++
+		}
+		for _, item := range current.pending {
+			for _, point := range decodePoints(t, item.body) {
+				pod := point.labels["pod"]
+				if previous, ok := senders[pod]; ok && previous != index {
+					t.Fatalf("pod %s moved from %d to %d", pod, previous, index)
+				}
+				senders[pod] = index
+			}
+		}
+	}
+	if len(senders) != 32 || used < 2 {
+		t.Fatalf("%d series on %d senders", len(senders), used)
+	}
+}
+
+func TestDrainSendsTheLastPush(t *testing.T) {
+	for range 100 {
+		exporter := &Exporter{hard: t.Context(), drain: make(chan struct{})}
+		current := &shard{owner: &destination{batchWait: time.Hour}, notify: make(chan struct{}, 1)}
+		result := make(chan []*fragment, 1)
+		go func() { result <- current.take(exporter) }()
+		last := &fragment{admitted: time.Now()}
+		current.push(last)
+		close(exporter.drain)
+		select {
+		case batch := <-result:
+			if len(batch) != 1 || batch[0] != last {
+				t.Fatal("drain missed final fragment")
+			}
+		case <-time.After(time.Second):
+			t.Fatal("worker did not drain")
+		}
+	}
+}
+
+func TestCancellationAtCommitReleasesCapacity(t *testing.T) {
+	current := &shard{owner: &destination{}, capacity: 1, maxItems: 1}
+	item := &fragment{physical: 1}
+	current.reserve(item)
+	exporter := &Exporter{capacity: make(chan struct{})}
+	requestContext, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := exporter.commit(requestContext, current, item, true); !errors.Is(err, context.Canceled) || current.items != 0 || current.bytes != 0 {
+		t.Fatalf("commit returned %v with %d reservations", err, current.items)
+	}
+}
+
+func TestMetricFanOutWithDifferentSenderCounts(t *testing.T) {
+	exporter := &Exporter{capacity: make(chan struct{})}
+	for index, senders := range []int{2, 3, 3} {
+		setting := logDestination("http://localhost")
+		setting.Senders = senders
+		target, err := newDestination(setting, false, signalMetrics, index)
+		if err != nil {
+			t.Fatal(err)
+		}
+		exporter.destinations[signalMetrics] = append(exporter.destinations[signalMetrics], target)
+	}
+	for cycle := range 2 {
+		sample := usage("app", time.Duration(cycle)*time.Minute, 1, 0)
+		sample.Timestamp = time.Now()
+		exporter.OfferMetricsAndWorkloads([]telemetry.MetricSample{sample}, []telemetry.WorkloadMetric{{Cluster: "prod", Namespace: "shop", Name: "api", Kind: "deployments"}})
+		exporter.OfferSelfMetrics([]selfmetrics.Sample{{Name: "cycle_duration_seconds", Labels: []selfmetrics.Label{{Name: "cluster", Value: "prod"}}}, {Name: "build_info", Labels: []selfmetrics.Label{{Name: "version", Value: "test"}}}})
+		exporter.OfferPoints([]metricpoint.Point{{Name: "ready", Value: float64(cycle)}})
+	}
+	for _, target := range exporter.destinations[signalMetrics] {
+		counts := map[string]int{}
+		for _, current := range target.shards {
+			local := map[string]int{}
+			for _, item := range current.pending {
+				for _, point := range decodePoints(t, item.body) {
+					local[point.family]++
+					counts[point.family]++
+				}
+			}
+			for family, count := range local {
+				if count != 2 {
+					t.Errorf("%s occurred %d times on one shard", family, count)
+				}
+			}
+		}
+		if len(counts) != 8 {
+			t.Errorf("unexpected series counts %v", counts)
+		}
 	}
 }

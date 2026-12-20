@@ -77,6 +77,8 @@ type Snapshot struct {
 	MetricsIn map[string]bool
 	// States are the other objects discovery keeps for the state metrics, such as Jobs and HPAs.
 	States []StateObject
+	// SkipPodState keeps pods for identity and usage when pod state families are excluded.
+	SkipPodState bool
 	// Forbidden are the configured namespaces left out because the ServiceAccount may not list
 	// their pods or the owners of those pods.
 	Forbidden []string
@@ -245,6 +247,8 @@ type UsageResult struct {
 // the item cap only once its list is complete. It is safe for concurrent use.
 func (client *Client) ReadUsage(usageContext context.Context, namespaces []string) (UsageResult, error) {
 	result := UsageResult{Usage: map[ContainerKey]Usage{}, Answered: map[string]bool{}}
+	// Allow sidecars without letting one pod expand the usage map without limit.
+	measurementLimit := min(4*client.maxItems, 100_000)
 	items := 0
 	for index, namespace := range namespaces {
 		if usageContext.Err() != nil {
@@ -263,7 +267,11 @@ func (client *Client) ReadUsage(usageContext context.Context, namespaces []strin
 			stagedItems++
 			timestamp, _ := ParseTime(pod.Timestamp)
 			window := parseWindow(pod.Window)
-			for _, container := range pod.Containers {
+			for index, container := range pod.Containers {
+				if len(result.Usage)+len(staged) >= measurementLimit {
+					skipped += len(pod.Containers) - index
+					break
+				}
 				memory, memoryErr := ParseQuantity(container.Usage.Memory)
 				cpu, cpuErr := ParseQuantity(container.Usage.CPU)
 				if memoryErr != nil || cpuErr != nil || !telemetry.ValidName(container.Name) {

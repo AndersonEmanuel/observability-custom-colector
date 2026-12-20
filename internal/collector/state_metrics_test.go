@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"andersonemanuel/log-sentinel-collector/internal/delivery"
@@ -374,6 +375,140 @@ func TestPodSeriesNameTheirApplication(t *testing.T) {
 	for _, name := range []string{"kube_pod_info", "kube_pod_status_phase", "container_memory_working_set_bytes"} {
 		if _, ok := findPoint(points, name, "service_name", "pay", "workload", "pay", "workload_type", "deployment"); !ok {
 			t.Errorf("%s has no service_name, workload and workload_type of its Deployment", name)
+		}
+	}
+}
+
+func TestDisabledStateLeavesThePointBudgetForUsage(t *testing.T) {
+	state := richSnapshot(t)
+	state.Pods = slices.Repeat(state.Pods, 3000)
+	sink := &pointExporter{}
+	loop := &Loop{cluster: "prod-a", exporter: sink, cpu: newCPUEstimator()}
+	loop.offerMetrics(state, nil, 0, now)
+	if len(sink.points) != 3*len(state.Pods) {
+		t.Fatalf("got %d usage points for %d pods", len(sink.points), len(state.Pods))
+	}
+}
+
+func TestUsageOfReplacedPodIsMissing(t *testing.T) {
+	state := richSnapshot(t)
+	state.Pods[0].Metadata.UID = "replacement"
+	samples, measured, _, _ := observe("prod-a", state, now, true)
+	if len(samples) != 2 || samples[0].MemoryBytes != 0 || samples[0].CPUMillicores != 0 || samples[0].Restarts != 2 {
+		t.Errorf("unexpected central samples: %+v", samples)
+	}
+	sink := &pointExporter{}
+	loop := &Loop{cluster: "prod-a", exporter: sink, cpu: newCPUEstimator(), stateEnabled: true}
+	loop.offerMetrics(state, measured, len(samples)-len(measured), now)
+	if _, ok := findPoint(sink.points, "container_memory_working_set_bytes"); ok || len(loop.cpu.totals) != 0 {
+		t.Error("previous pod contributed usage")
+	}
+	legacy := &legacyExporter{}
+	loop.SetExporter(legacy)
+	loop.offerMetrics(state, measured, len(samples)-len(measured), now)
+	if len(legacy.samples) != 0 {
+		t.Error("previous pod appeared as measured")
+	}
+}
+
+func TestSecurityStateAndUsageMatchTheSameContainerStatus(t *testing.T) {
+	for _, count := range []int{1, 16} {
+		state := richSnapshot(t)
+		pod := &state.Pods[0]
+		pod.Status.ContainerStatuses = append(pod.Status.ContainerStatuses, make([]kube.ContainerStatus, count)...)
+		pod.Status.ContainerStatuses = append(pod.Status.ContainerStatuses, kube.ContainerStatus{Name: "app", RestartCount: 9})
+		estimator := newCPUEstimator()
+		points, _, _ := statePoints("prod-a", state, now, estimator)
+		expectPoint(t, points, 2, "kube_pod_container_status_restarts_total", "container", "app")
+		if _, ok := estimator.totals[cpuKey{"u1", "shop", "pay-1", "app", 2}]; !ok {
+			t.Error("usage used a different restart generation")
+		}
+	}
+}
+
+func TestPendingAgeIncludesWaitForSender(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		loop, transport, _ := newTestLoop(t, &fakeReader{})
+		loop.EnableSeparateDelivery()
+		loop.enqueue([]byte("{}"))
+		time.Sleep(16 * time.Minute)
+		loop.enqueue([]byte(`{"sequence":2}`))
+		parent, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		go loop.RunDelivery(parent, time.Hour)
+		synctest.Wait()
+		if len(transport.sent) != 1 || transport.sent[0].Sequence != 2 {
+			t.Errorf("sent %+v", transport.sent)
+		}
+	})
+}
+
+func TestFlushExpiresBatchesBetweenSends(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		loop, transport, _ := newTestLoop(t, &fakeReader{})
+		transport.answer = func(batch) delivery.Result { time.Sleep(16 * time.Minute); return delivery.Delivered }
+		for range 2 {
+			if err := loop.buffer.Append([]byte("{}")); err != nil {
+				t.Fatal(err)
+			}
+		}
+		delivered, err := loop.flush(t.Context())
+		if err != nil || delivered != 1 || loop.buffer.TakeDropped() != 1 {
+			t.Fatalf("delivered %d, error %v", delivered, err)
+		}
+	})
+}
+
+func TestPodStateSelectionPreservesUsageAndOtherResources(t *testing.T) {
+	state := richSnapshot(t)
+	state.SkipPodState = true
+	points, _, _ := statePoints("prod-a", state, now, newCPUEstimator())
+	expectPoint(t, points, 32<<20, "container_memory_working_set_bytes", "service_name", "pay")
+	expectPoint(t, points, 5, "kube_statefulset_replicas")
+	for _, point := range points {
+		if strings.HasPrefix(point.Name, "kube_pod_") {
+			t.Fatalf("excluded family %s", point.Name)
+		}
+	}
+}
+
+func TestPendingNotificationSurvivesABoundedDrain(t *testing.T) {
+	loop := &Loop{}
+	loop.EnableSeparateDelivery()
+	for range maxPendingBatches {
+		loop.enqueue(nil)
+	}
+	<-loop.pending.ready
+	for range maxPendingBatches {
+		loop.pending.pop()
+		loop.enqueue(nil)
+	}
+	select {
+	case <-loop.pending.ready:
+	default:
+		t.Fatal("a full queue was left waiting for the retry interval")
+	}
+}
+
+func TestConcurrentDrainDoesNotEvictAnExtraBatch(t *testing.T) {
+	for range 1000 {
+		loop := &Loop{}
+		loop.EnableSeparateDelivery()
+		for i := range maxPendingBatches {
+			loop.enqueue([]byte{byte(i)})
+		}
+		first := make(chan byte, 1)
+		go func() { batch, _ := loop.pending.pop(); first <- batch.body[0] }()
+		loop.enqueue([]byte{maxPendingBatches})
+		// Either the producer evicted batch zero or the sender took it. No other gap is valid.
+		received := <-first
+		if received > 1 {
+			t.Fatalf("first batch %d", received)
+		}
+		for i := int(received) + 1; i <= maxPendingBatches; i++ {
+			if batch, ok := loop.pending.pop(); !ok || int(batch.body[0]) != i {
+				t.Fatalf("lost batch %d", i)
+			}
 		}
 	}
 }

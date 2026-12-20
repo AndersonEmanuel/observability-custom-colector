@@ -2,13 +2,16 @@ package traces
 
 import (
 	"context"
+	"encoding/json"
 	"runtime"
 	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
+	"unsafe"
 
 	"andersonemanuel/log-sentinel-collector/internal/config"
+	"andersonemanuel/log-sentinel-collector/internal/inventory"
 	"andersonemanuel/log-sentinel-collector/internal/otlp"
 )
 
@@ -181,4 +184,66 @@ func TestBatchShutdownDoesNotWaitForAFullQueue(t *testing.T) {
 		close(release)
 		<-stopped
 	})
+}
+
+func TestAdmissionDeadlineIncludesSlotAndBatchWait(t *testing.T) {
+	for _, batched := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			server := &Server{settings: config.DefaultTracesReceiver(), deliveries: make(chan struct{})}
+			if batched {
+				pending := newBatcher(config.TracesBatch{}, nil)
+				defer pending.cancelDeliveries()
+				for range cap(pending.items) {
+					pending.items <- nil
+				}
+				server.batch.Store(pending)
+			}
+			requestContext, cancel := context.WithTimeout(t.Context(), time.Minute)
+			defer cancel()
+			start := time.Now()
+			err := server.admit(requestContext, inventory.Pod{}, &collected{spans: 1})
+			if err != errRetry || time.Since(start) != forwardTimeout || server.pending.Load() != 0 {
+				t.Fatalf("batched %v: %v after %v, pending %d", batched, err, time.Since(start), server.pending.Load())
+			}
+		})
+	}
+}
+
+func TestSplitBatchRetryTakesPrecedence(t *testing.T) {
+	for _, outcomes := range [][]error{{errRejected, errRetry}, {errRetry, errRejected}, {errFailed, errRetry}} {
+		pending := newBatcher(config.TracesBatch{SendBatchMaxSize: 1}, func(context.Context, otlp.TracesRequest) error {
+			result := outcomes[0]
+			outcomes = outcomes[1:]
+			return result
+		})
+		go pending.run()
+		requestContext, cancel := context.WithTimeout(t.Context(), time.Second)
+		err := pending.submit(requestContext, resourceRequest("service", 2), 2, func() {})
+		cancel()
+		pending.stop()
+		if err != errRetry {
+			t.Errorf("split result: %v", err)
+		}
+	}
+}
+
+func TestSecurityJSONFieldRetentionAndNumbers(t *testing.T) {
+	original := strings.Repeat("a", 1<<20)
+	cut := boundedString(original, maxFieldBytes)
+	if len(cut) != maxFieldBytes || unsafe.StringData(cut) == unsafe.StringData(original) {
+		t.Error("truncated field retains the original")
+	}
+	raw := `[{"key":"overflow","value":{"intValue":"9223372036854775808"}},
+ {"key":"huge","value":{"doubleValue":"` + original + `"}},
+ {"key":"invalid","value":{"intValue":{"data":"hidden"}}},
+ {"key":"infinite","value":{"doubleValue":1e999}},
+ {"key":"integer","value":{"intValue":"-9223372036854775808"}},
+ {"key":"double","value":{"doubleValue":1.5}}]`
+	attributes := map[string]string{}
+	if err := decodeAttributes(json.NewDecoder(strings.NewReader(raw)), attributes); err != nil {
+		t.Fatal(err)
+	}
+	if len(attributes) != 2 || attributes["integer"] != "-9223372036854775808" || attributes["double"] != "1.5" {
+		t.Errorf("kept %d attributes", len(attributes))
+	}
 }

@@ -36,6 +36,8 @@ const (
 	maxBackoff     = 30 * time.Second
 	// A watch that lasts this long, or brings an event, resets the backoff.
 	healthyWatch = 30 * time.Second
+	// A capacity drop alone must not cause an immediate loop of list requests.
+	capacityRelistInterval = 30 * time.Second
 )
 
 type cachedObject struct {
@@ -57,8 +59,9 @@ type source struct {
 	streaming       bool
 	synced          bool
 	denied          bool
-	absent          bool // the cluster does not have this API
+	retryAt         time.Time // next probe after a missing optional API
 	truncated       bool
+	smallestSkipped int // projected bytes needed to recover a capacity drop
 	failed          bool
 	prematureEnds   int // short watches in a row that ended cleanly without an event
 }
@@ -76,7 +79,12 @@ func (budget *kindBudget) unused(count int) int { return max(0, budget.share-cou
 // allows says whether a namespace holding count objects, other objects than these, may hold one
 // more.
 func (budget *kindBudget) allows(count, othersCount, othersReserved, limit int) bool {
-	return count < budget.share || othersCount+count+othersReserved < limit
+	return othersCount+count < limit && (count < budget.share || othersCount+count+othersReserved < limit)
+}
+
+// The three sources needed to resolve a namespace's workload identities.
+type identitySources struct {
+	pods, replicaSets, jobs *source
 }
 
 // Discovery keeps the pods and the other kept resources of the configured namespaces up to date,
@@ -93,6 +101,7 @@ type Discovery struct {
 	registry     *selfmetrics.Registry
 	now          func() time.Time
 	sources      []*source
+	identities   []identitySources
 	listSlots    chan struct{}
 	urgent       chan struct{}
 	framedBytes  atomic.Int64 // bytes of watch events being read, over every stream
@@ -121,6 +130,7 @@ func NewDiscovery(
 		usageTimeout: pollInterval, now: time.Now, listSlots: make(chan struct{}, max(1, options.ListConcurrency)),
 		urgent: make(chan struct{}, 1), budgets: map[string]*kindBudget{}, stateKinds: map[string]bool{},
 	}
+	discovery.identities = make([]identitySources, len(client.namespaces))
 	kinds := []string{"pods", "replicasets", "jobs"}
 	if withEvents {
 		kinds = append(kinds, "events")
@@ -133,14 +143,23 @@ func NewDiscovery(
 	}
 	namespaces := max(1, len(client.namespaces))
 	for _, kind := range kinds {
-		share := max(1, client.maxItems/namespaces)
+		share := client.maxItems / namespaces
 		discovery.budgets[kind] = &kindBudget{share: share, reserved: share * len(client.namespaces)}
-		for _, namespace := range client.namespaces {
+		for index, namespace := range client.namespaces {
 			watched := options.Mode == config.DiscoveryWatch && len(discovery.sources) < options.MaxStreams
-			discovery.sources = append(discovery.sources, &source{
+			input := &source{
 				namespace: namespace, kind: kind, watched: watched, objects: map[string]cachedObject{},
 				path: resourceBases[kind] + "/namespaces/" + url.PathEscape(namespace) + "/" + kind,
-			})
+			}
+			discovery.sources = append(discovery.sources, input)
+			switch kind {
+			case "pods":
+				discovery.identities[index].pods = input
+			case "replicasets":
+				discovery.identities[index].replicaSets = input
+			case "jobs":
+				discovery.identities[index].jobs = input
+			}
 		}
 	}
 	return discovery
@@ -231,6 +250,7 @@ func (discovery *Discovery) list(parent context.Context, input *source) error {
 	discovery.mutex.Unlock()
 	staged := map[string]cachedObject{}
 	size, malformed, capped := 0, 0, 0
+	smallestSkipped := discovery.options.CacheBytes + 1
 	// The bytes staged past the cached copy of this source are reserved as they are accepted, so
 	// lists that run together, and watches meanwhile, never promise the same room twice.
 	reserved := true
@@ -250,6 +270,7 @@ func (discovery *Discovery) list(parent context.Context, input *source) error {
 			}
 			if !budget.allows(len(staged), othersCount, othersReserved, discovery.client.maxItems) ||
 				!discovery.reserve(input, size, object.size) {
+				smallestSkipped = min(smallestSkipped, object.size)
 				capped++ // never read as a deletion: the object exists, there is no room for it
 				return
 			}
@@ -268,7 +289,7 @@ func (discovery *Discovery) list(parent context.Context, input *source) error {
 	reserved = false
 	// Other lists of the same kind may have committed since the admission above: check the
 	// staged objects against the accounting as it is now, and leave out what no longer fits.
-	capped += discovery.trim(input, staged, &size)
+	capped += discovery.trim(input, staged, &size, &smallestSkipped)
 	discovery.add("kubernetes_objects_skipped_total", capped, selfmetrics.Label{Name: "reason", Value: "capacity"})
 	discovery.replace(input, staged, size)
 	now := discovery.now()
@@ -281,6 +302,8 @@ func (discovery *Discovery) list(parent context.Context, input *source) error {
 		}
 	}
 	input.synced, input.denied, input.failed, input.truncated = true, false, false, capped > 0
+	input.retryAt = time.Time{}
+	input.smallestSkipped = smallestSkipped
 	input.prematureEnds = 0
 	discovery.skipped += malformed + capped
 	discovery.dirty = true
@@ -311,12 +334,13 @@ func (discovery *Discovery) release(input *source, staged int) {
 
 // trim removes from staged the objects that the object and byte caps no longer allow, as they are
 // now, last names first, and returns how many it removed. The mutex is held.
-func (discovery *Discovery) trim(input *source, staged map[string]cachedObject, size *int) int {
+func (discovery *Discovery) trim(input *source, staged map[string]cachedObject, size, smallestSkipped *int) int {
 	budget := discovery.budgets[input.kind]
 	othersCount := budget.count - len(input.objects)
 	othersReserved := budget.reserved - budget.unused(len(input.objects))
 	// The most objects allows accepts: its share, or what the others leave.
-	most := max(budget.share, discovery.client.maxItems-othersCount-othersReserved)
+	remaining := discovery.client.maxItems - othersCount
+	most := min(remaining, max(budget.share, remaining-othersReserved))
 	freeBytes := discovery.options.CacheBytes - discovery.pendingBytes - (discovery.cacheBytes - input.bytes)
 	if len(staged) <= most && *size <= freeBytes {
 		return 0
@@ -324,6 +348,7 @@ func (discovery *Discovery) trim(input *source, staged map[string]cachedObject, 
 	names := slices.Sorted(maps.Keys(staged))
 	removed := 0
 	for index := len(names) - 1; index >= 0 && (len(staged) > most || *size > freeBytes); index-- {
+		*smallestSkipped = min(*smallestSkipped, staged[names[index]].size)
 		*size -= staged[names[index]].size
 		delete(staged, names[index])
 		removed++
@@ -359,9 +384,13 @@ func (discovery *Discovery) failure(input *source, err error) {
 		case discovery.urgent <- struct{}{}:
 		default:
 		}
-	case "http_404": // an API this cluster does not serve, such as DeploymentConfigs outside OpenShift
+	case "http_404":
 		discovery.replace(input, map[string]cachedObject{}, 0)
-		input.version, input.synced, input.absent, input.failed = "", true, true, false
+		input.version, input.synced, input.denied, input.authoritativeAt = "", false, false, time.Time{}
+		if input.kind == "deploymentconfigs" { // OpenShift only
+			input.retryAt = discovery.now().Add(5 * time.Minute)
+			input.synced, input.failed = true, false
+		}
 		discovery.dirty = true
 	case "http_410":
 		input.version = ""
@@ -385,18 +414,33 @@ func wait(parent context.Context, delay time.Duration) bool {
 	}
 }
 
+// At watch reconnect, retry a truncated source only if a skipped object could fit.
+// The minimum interval also bounds retries when a concurrent list takes that space.
+func (discovery *Discovery) canRecover(input *source, now time.Time) bool {
+	if !input.truncated || now.Sub(input.listedAt) < capacityRelistInterval ||
+		discovery.cacheBytes+discovery.pendingBytes+input.smallestSkipped > discovery.options.CacheBytes {
+		return false
+	}
+	budget := discovery.budgets[input.kind]
+	count := len(input.objects)
+	return budget.allows(count, budget.count-count, budget.reserved-budget.unused(count), discovery.client.maxItems)
+}
+
 // maintain lists a watched source, then watches it, until parent is done.
 func (discovery *Discovery) maintain(parent context.Context, input *source) {
 	backoff := firstBackoff
 	for parent.Err() == nil {
 		discovery.mutex.Lock()
-		needsList := input.version == "" ||
-			(discovery.options.Resync > 0 && discovery.now().Sub(input.listedAt) >= discovery.options.Resync)
-		absent, relist := input.absent, !input.listedAt.IsZero()
+		now := discovery.now()
+		needsList := input.version == "" || discovery.canRecover(input, now) ||
+			(discovery.options.Resync > 0 && now.Sub(input.listedAt) >= discovery.options.Resync)
+		delay, relist := input.retryAt.Sub(now), !input.listedAt.IsZero()
 		discovery.mutex.Unlock()
-		if absent {
-			<-parent.Done()
-			return
+		if delay > 0 {
+			if !wait(parent, delay) {
+				return
+			}
+			continue
 		}
 		if needsList {
 			if relist {
@@ -446,7 +490,7 @@ func (discovery *Discovery) poll(parent context.Context, sources []*source) {
 	for parent.Err() == nil {
 		for _, input := range sources {
 			discovery.mutex.Lock()
-			absent := input.absent
+			absent := discovery.now().Before(input.retryAt)
 			discovery.mutex.Unlock()
 			if absent {
 				continue
@@ -514,10 +558,15 @@ func (discovery *Discovery) Run(parent context.Context, publish func(Snapshot)) 
 func (discovery *Discovery) Synced() bool {
 	discovery.mutex.Lock()
 	defer discovery.mutex.Unlock()
-	for _, input := range discovery.sources {
-		owner := input.kind == "pods" || input.kind == "replicasets" || input.kind == "jobs"
-		if owner && !input.synced && !input.denied {
-			return false
+	return discovery.synced()
+}
+
+func (discovery *Discovery) synced() bool {
+	for _, sources := range discovery.identities {
+		for _, input := range []*source{sources.pods, sources.replicaSets, sources.jobs} {
+			if !input.synced && !input.denied {
+				return false
+			}
 		}
 	}
 	return true
@@ -553,6 +602,28 @@ func (discovery *Discovery) Read(readContext context.Context) (Snapshot, error) 
 	return state, nil
 }
 
+// A namespace can identify a pod only while all three sources are authoritative.
+// The caller holds the discovery mutex.
+func (discovery *Discovery) eligibility(sources identitySources, now time.Time) (until time.Time, denied bool) {
+	until = discovery.freshUntil(sources.pods, now)
+	for _, owner := range []*source{sources.replicaSets, sources.jobs} {
+		if deadline := discovery.freshUntil(owner, now); deadline.Before(until) {
+			until = deadline
+		}
+	}
+	return until, sources.pods.denied || sources.replicaSets.denied || sources.jobs.denied
+}
+
+func (discovery *Discovery) freshUntil(input *source, now time.Time) time.Time {
+	if !input.synced || input.denied {
+		return time.Time{}
+	}
+	if input.streaming {
+		return now.Add(discovery.options.MaxAge)
+	}
+	return input.authoritativeAt.Add(discovery.options.MaxAge)
+}
+
 // snapshot copies the cache. Without full, it holds pods and owners only, for the inventory.
 func (discovery *Discovery) snapshot(full bool) Snapshot {
 	discovery.mutex.Lock()
@@ -561,17 +632,17 @@ func (discovery *Discovery) snapshot(full bool) Snapshot {
 	if !full { // only a publication consumes a pending change; the sampler does not publish
 		discovery.dirty, discovery.lastPublished = false, now
 	}
-	state := Snapshot{Owners: Controllers{}, FreshUntil: map[string]time.Time{}, Complete: true}
+	state := Snapshot{SkipPodState: !discovery.stateKinds["pods"], Owners: Controllers{}, Complete: true}
 	if full { // the sampler reports what was skipped since its last read
 		state.Skipped, discovery.skipped = discovery.skipped, 0
 	}
-	ownersDenied, ownersUnknown := map[string]bool{}, map[string]bool{}
-	for _, input := range discovery.sources {
-		if (input.kind == "replicasets" || input.kind == "jobs") && input.denied {
-			ownersDenied[input.namespace] = true
-		}
-		if (input.kind == "replicasets" || input.kind == "jobs") && !input.synced {
-			ownersUnknown[input.namespace] = true // a pod without its owners would be misnamed
+	state.FreshUntil = make(map[string]time.Time, len(discovery.identities))
+	for _, sources := range discovery.identities {
+		namespace := sources.pods.namespace
+		if until, denied := discovery.eligibility(sources, now); denied {
+			state.Forbidden = append(state.Forbidden, namespace)
+		} else if now.Before(until) {
+			state.FreshUntil[namespace] = until
 		}
 	}
 	objects, streaming := 0, 0
@@ -583,19 +654,11 @@ func (discovery *Discovery) snapshot(full bool) Snapshot {
 		if !input.synced || input.denied || input.failed || input.truncated {
 			state.Complete = false
 		}
-		if input.kind == "pods" && (input.denied || ownersDenied[input.namespace]) {
-			state.Forbidden = append(state.Forbidden, input.namespace)
+		if _, ok := state.FreshUntil[input.namespace]; !ok {
+			continue
 		}
-		freshUntil := input.authoritativeAt.Add(discovery.options.MaxAge)
-		if input.streaming {
-			freshUntil = now.Add(discovery.options.MaxAge)
-		}
-		if !input.synced || input.denied || ownersDenied[input.namespace] || ownersUnknown[input.namespace] ||
-			!now.Before(freshUntil) {
-			continue // never served as fresh: stale, refused or not yet known
-		}
-		if input.kind == "pods" {
-			state.FreshUntil[input.namespace] = freshUntil
+		if !now.Before(discovery.freshUntil(input, now)) {
+			continue
 		}
 		discovery.collect(&state, input, full)
 	}
@@ -640,43 +703,27 @@ func boolean(value bool) float64 {
 // Health tells whether discovery is serving fresh pods for every readable namespace, with a fixed
 // reason when it is not.
 func (discovery *Discovery) Health() (healthy bool, reason string) {
-	if !discovery.Synced() {
-		return false, "not_synced"
-	}
-	state := discovery.snapshotFreshness()
-	switch {
-	case state == 0:
-		return false, "stale"
-	case state < 0:
-		return true, "partial"
-	}
-	return true, "ok"
-}
-
-// snapshotFreshness is 1 when every pods source is fresh or refused, -1 when some are fresh, and 0
-// when none is.
-func (discovery *Discovery) snapshotFreshness() int {
 	discovery.mutex.Lock()
 	defer discovery.mutex.Unlock()
+	if !discovery.synced() {
+		return false, "not_synced"
+	}
 	now := discovery.now()
 	fresh, stale := 0, 0
-	for _, input := range discovery.sources {
-		if input.kind != "pods" || input.denied {
-			continue
-		}
-		if input.streaming || (input.synced && now.Before(input.authoritativeAt.Add(discovery.options.MaxAge))) {
+	for _, sources := range discovery.identities {
+		if until, denied := discovery.eligibility(sources, now); now.Before(until) {
 			fresh++
-		} else {
+		} else if !denied {
 			stale++
 		}
 	}
-	switch {
-	case fresh == 0:
-		return 0
-	case stale > 0:
-		return -1
+	if fresh == 0 {
+		return false, "stale"
 	}
-	return 1
+	if stale > 0 {
+		return true, "partial"
+	}
+	return true, "ok"
 }
 
 // versionOf reads the resource version of a source.

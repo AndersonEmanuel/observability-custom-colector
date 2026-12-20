@@ -65,7 +65,7 @@ func TestBatchesGroupRecordsByContainerAndStayBelowTheSizeLimit(t *testing.T) {
 
 func TestSecurityJSONSizeIsAnUpperBound(t *testing.T) {
 	for _, text := range []string{"plain", `"quoted" \ back`, "<script>&</script>", "   line", "tab\tand\nnew"} {
-		record := otlp.LogRecord{TimeUnixNano: 1 << 62, SeverityText: "ERROR", Body: otlp.Value{StringValue: text},
+		record := otlp.LogRecord{TimeUnixNano: ^otlp.Nanos(0), SeverityNumber: 24, SeverityText: "ERROR", Body: otlp.Value{StringValue: text},
 			Attributes: []otlp.Attribute{otlp.String("note", text)}, TraceID: strings.Repeat("a", 32), SpanID: strings.Repeat("b", 16)}
 		request := otlp.LogsRequest{ResourceLogs: []otlp.ResourceLogs{{ScopeLogs: []otlp.ScopeLogs{{LogRecords: []otlp.LogRecord{record}}}}}}
 		empty := otlp.LogsRequest{ResourceLogs: []otlp.ResourceLogs{{ScopeLogs: []otlp.ScopeLogs{{}}}}}

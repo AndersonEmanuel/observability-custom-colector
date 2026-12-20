@@ -433,6 +433,7 @@ func (reader *processingReader) extraction(settings *LogsProcessing) map[string]
 		{"logfmt", "LOGFMT", len(settings.Logfmt.Fields) > 0, &settings.Logfmt.Source},
 		{"regex", "REGEX", settings.Regex.Expression != nil, &settings.Regex.Source},
 	}
+	dependencies := make(map[string]string, len(parsers))
 	for _, parser := range parsers {
 		name := parser.name + "_SOURCE"
 		if !reader.has(name) {
@@ -443,15 +444,21 @@ func (reader *processingReader) extraction(settings *LogsProcessing) map[string]
 			continue
 		}
 		*parser.source = reader.source(name, produced)
-		if produced[*parser.source] == parser.parser {
-			reader.fail(name, "must name a field of another parser")
-		}
+		dependencies[parser.parser] = produced[*parser.source]
 	}
+	// Each parser reads at most one other parser. A valid chain ends at the body
+	// before it visits as many dependencies as there are parsers.
 	for _, parser := range parsers {
-		for _, other := range parsers {
-			if *parser.source != "" && *other.source != "" && produced[*parser.source] == other.parser && produced[*other.source] == parser.parser {
-				reader.fail(parser.name+"_SOURCE", "must not read a field of a parser that reads this parser's fields")
+		source := dependencies[parser.parser]
+		for range parsers {
+			if source == "" {
+				break
 			}
+			if source == parser.parser {
+				reader.fail(parser.name+"_SOURCE", "must not form a parser dependency cycle")
+				break
+			}
+			source = dependencies[source]
 		}
 	}
 	if reader.has("JSON_DROP_MALFORMED") && len(settings.JSON.Fields) == 0 {

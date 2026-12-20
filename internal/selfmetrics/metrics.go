@@ -185,16 +185,22 @@ func (registry *Registry) Cluster() string {
 
 func key(name string, labels []Label) string {
 	result := name
-	for _, label := range labels {
-		result += "\x00" + label.Name + "=" + label.Value
+	// Use descriptor order, including when optional labels are omitted.
+	for _, declared := range descriptors[name].Labels {
+		for _, label := range labels {
+			if declared == label.Name {
+				result += "\x00" + label.Name + "=" + label.Value
+				break
+			}
+		}
 	}
 	return result
 }
 
 func (registry *Registry) get(name string, labels []Label, gauge bool) *counter {
+	seriesKey := key(name, labels)
 	registry.mu.Lock()
 	defer registry.mu.Unlock()
-	seriesKey := key(name, labels)
 	result := registry.counters[seriesKey]
 	if result == nil && registry.series < maxSeries {
 		result = &counter{gauge: gauge}
@@ -210,12 +216,25 @@ func (registry *Registry) get(name string, labels []Label, gauge bool) *counter 
 // Add increments a counter. An unregistered name, a gauge, or a label outside the vocabulary is
 // refused and counted.
 func (registry *Registry) Add(name string, amount uint64, labels ...Label) {
-	if !registry.accepts(name, Counter, labels) {
-		return
+	registry.ResolveCounter(name, labels...).Add(amount)
+}
+
+// CounterHandle increments a validated series without another registry lookup.
+// Its zero value discards updates.
+type CounterHandle struct{ series *counter }
+
+func (handle CounterHandle) Add(amount uint64) {
+	if handle.series != nil {
+		handle.series.value.Add(amount)
 	}
-	if series := registry.get(name, labels, false); series != nil {
-		series.value.Add(amount)
+}
+
+// ResolveCounter registers a fixed series once for frequent updates.
+func (registry *Registry) ResolveCounter(name string, labels ...Label) CounterHandle {
+	if registry == nil || !registry.accepts(name, Counter, labels) {
+		return CounterHandle{}
 	}
+	return CounterHandle{registry.get(name, labels, false)}
 }
 
 // Set records a last-value gauge or timestamp.
@@ -274,18 +293,22 @@ func (registry *Registry) withCluster(samples []Sample) []Sample {
 
 // copySeries copies the registered series, sorted by key, with the rejection count.
 func (registry *Registry) copySeries() []Sample {
-	registry.mu.Lock()
-	keys := make([]string, 0, len(registry.counters))
-	for seriesKey := range registry.counters {
-		keys = append(keys, seriesKey)
+	type entry struct {
+		key   string
+		value float64
 	}
-	sort.Strings(keys)
-	result := make([]Sample, 0, len(keys)+1)
-	for _, seriesKey := range keys {
-		name, labels := splitKey(seriesKey)
-		result = append(result, Sample{name, labels, seriesValue(registry.counters[seriesKey])})
+	registry.mu.Lock()
+	entries := make([]entry, 0, len(registry.counters))
+	for seriesKey, series := range registry.counters {
+		entries = append(entries, entry{seriesKey, seriesValue(series)})
 	}
 	registry.mu.Unlock()
+	slices.SortFunc(entries, func(first, second entry) int { return strings.Compare(first.key, second.key) })
+	result := make([]Sample, 0, len(entries)+1)
+	for _, item := range entries {
+		name, labels := splitKey(item.key)
+		result = append(result, Sample{name, labels, item.value})
+	}
 	if rejected := registry.rejected.Load(); rejected > 0 {
 		result = append(result, Sample{"self_metrics_rejected_total", nil, float64(rejected)})
 	}
@@ -393,7 +416,12 @@ func valid(name string, labels []Label) bool {
 	if !known || len(labels) > maxLabels {
 		return false
 	}
-	for _, label := range labels {
+	for i, label := range labels {
+		for _, previous := range labels[:i] {
+			if previous.Name == label.Name {
+				return false
+			}
+		}
 		if !slices.Contains(descriptor.Labels, label.Name) || !slices.Contains(labelValues[label.Name], label.Value) {
 			return false
 		}

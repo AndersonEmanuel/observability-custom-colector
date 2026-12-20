@@ -47,6 +47,9 @@ func newHTTPClient(destination config.Destination, allowExternal bool, signal, i
 		return nil, nil, err
 	}
 	senders := max(1, destination.Senders)
+	timeout := destinationTimeout(destination, signal)
+	dialer := netguard.Dialer(allowExternal && destination.AllowExternal && parsed.Scheme == "https")
+	dialer.Timeout = min(dialer.Timeout, timeout)
 	transport := &http.Transport{
 		ForceAttemptHTTP2:      destination.EnableHTTP2,
 		MaxConnsPerHost:        senders,
@@ -54,14 +57,14 @@ func newHTTPClient(destination config.Destination, allowExternal bool, signal, i
 		MaxIdleConns:           senders,
 		IdleConnTimeout:        90 * time.Second,
 		TLSHandshakeTimeout:    10 * time.Second,
-		ResponseHeaderTimeout:  destinationTimeout(destination, signal),
+		ResponseHeaderTimeout:  timeout,
 		MaxResponseHeaderBytes: maxResponseHeaders,
 		DisableCompression:     true,
 		TLSClientConfig:        &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: rootCAs, Certificates: certificate},
-		DialContext:            netguard.Dialer(allowExternal && destination.AllowExternal && parsed.Scheme == "https").DialContext,
+		DialContext:            dialer.DialContext,
 	}
 	httpClient := &http.Client{
-		Timeout:       destinationTimeout(destination, signal),
+		Timeout:       timeout,
 		Transport:     transport,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}

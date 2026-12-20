@@ -133,7 +133,7 @@ func one(t *testing.T, fields []wireField, number, wire uint64) wireField {
 }
 
 func TestProtobufUsesOTLPFieldNumbersAndWireTypes(t *testing.T) {
-	logs := encodeLogs(otlp.LogsRequest{ResourceLogs: []otlp.ResourceLogs{{Resource: otlp.Resource{Attributes: []otlp.Attribute{otlp.String("k8s.cluster.name", "c")}}, ScopeLogs: []otlp.ScopeLogs{{LogRecords: []otlp.LogRecord{{TimeUnixNano: 7, SeverityNumber: 17, SeverityText: "ERROR", Body: otlp.Value{StringValue: "x"},
+	logs := logRequestBody(t, otlp.LogsRequest{ResourceLogs: []otlp.ResourceLogs{{Resource: otlp.Resource{Attributes: []otlp.Attribute{otlp.String("k8s.cluster.name", "c")}}, ScopeLogs: []otlp.ScopeLogs{{LogRecords: []otlp.LogRecord{{TimeUnixNano: 7, SeverityNumber: 17, SeverityText: "ERROR", Body: otlp.Value{StringValue: "x"},
 		Attributes: []otlp.Attribute{otlp.String("request.id", "42")}, TraceID: "00112233445566778899aabbccddeeff", SpanID: "0011223344556677"}}}}}}})
 	root, _ := readWire(logs)
 	rl := one(t, root, 1, 2)
@@ -158,7 +158,7 @@ func TestProtobufUsesOTLPFieldNumbersAndWireTypes(t *testing.T) {
 	if got := string(one(t, body, 1, 2).value); got != "x" {
 		t.Errorf("body %q", got)
 	}
-	traces := encodeTraces(otlp.TracesRequest{ResourceSpans: []otlp.ResourceSpans{{ScopeSpans: []otlp.ScopeSpans{{Spans: []otlp.Span{{TraceID: "00112233445566778899aabbccddeeff", SpanID: "0011223344556677", Name: "n", StartTimeUnixNano: 1, EndTimeUnixNano: 2}}}}}}})
+	traces := traceRequestBody(t, otlp.TracesRequest{ResourceSpans: []otlp.ResourceSpans{{ScopeSpans: []otlp.ScopeSpans{{Spans: []otlp.Span{{TraceID: "00112233445566778899aabbccddeeff", SpanID: "0011223344556677", Name: "n", StartTimeUnixNano: 1, EndTimeUnixNano: 2}}}}}}})
 	root, _ = readWire(traces)
 	rs := one(t, root, 1, 2)
 	rsf, _ := readWire(rs.value)
@@ -505,10 +505,10 @@ func TestInvalidIDsAreNotEncoded(t *testing.T) {
 		{TraceID: "00112233445566778899aabbccddeeff", SpanID: ""},
 		{TraceID: "00000000000000000000000000000000", SpanID: "0011223344556677"},
 	} {
-		body := encodeTraces(otlp.TracesRequest{ResourceSpans: []otlp.ResourceSpans{{
+		body := traceRequestBody(t, otlp.TracesRequest{ResourceSpans: []otlp.ResourceSpans{{
 			ScopeSpans: []otlp.ScopeSpans{{Spans: []otlp.Span{span}}},
 		}}})
-		if string(body) != "\x0a\x04\x0a\x00\x12\x00" {
+		if len(body) != 0 {
 			t.Errorf("%+v: %x", span, body)
 		}
 	}

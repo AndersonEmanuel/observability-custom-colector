@@ -34,6 +34,17 @@ func logsWith(text string) otlp.LogsRequest {
 	}}}
 }
 
+// A timed-out Close can return before cleanup releases the queue for a restart.
+func closeAndWait(t *testing.T, exporter *Exporter) {
+	t.Helper()
+	exporter.Close()
+	select {
+	case <-exporter.done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("export cleanup did not finish")
+	}
+}
+
 // records lists the queued record files under a queue directory.
 func records(t *testing.T, root string) []string {
 	t.Helper()
@@ -75,7 +86,7 @@ func TestExporterDiskQueueDeliversAfterRestart(t *testing.T) {
 	if len(records(t, directory)) != 1 {
 		t.Fatal("Submit returned before the record was on disk")
 	}
-	first.Close()
+	closeAndWait(t, first)
 	if len(records(t, directory)) != 1 {
 		t.Fatal("the record was acknowledged during shutdown")
 	}
@@ -127,7 +138,7 @@ func TestExporterDiskQueueCancellationDuringTransportBackoffKeepsRecord(t *testi
 	for requests.Load() == 0 && time.Now().Before(deadline) {
 		time.Sleep(5 * time.Millisecond)
 	}
-	exporter.Close() // the worker sleeps in its backoff: the hard stop interrupts it
+	closeAndWait(t, exporter) // the worker sleeps in its backoff: the hard stop interrupts it
 	if len(records(t, directory)) != 1 {
 		t.Fatal("a record interrupted during the backoff was acknowledged")
 	}
@@ -151,7 +162,7 @@ func TestSecurityDiskQueueRefusesAnotherTenantURLProtocolOrSenders(t *testing.T)
 	if err = exporter.SubmitLogs(t.Context(), logsWith("backlog")); err != nil {
 		t.Fatal(err)
 	}
-	exporter.Close()
+	closeAndWait(t, exporter)
 	for name, change := range map[string]func(*config.Destination){
 		"tenant":   func(value *config.Destination) { value.Tenant = "team-b" },
 		"protocol": func(value *config.Destination) { value.Protocol = "loki_push" },
@@ -170,20 +181,20 @@ func TestSecurityDiskQueueRefusesAnotherTenantURLProtocolOrSenders(t *testing.T)
 	if err != nil {
 		t.Fatalf("with NAME the URL may change: %v", err)
 	}
-	renamed.Close()
+	closeAndWait(t, renamed)
 	unnamed := diskDestination(server.URL, t.TempDir())
 	first, err := New(config.Export{Destinations: [3][]config.Destination{{unnamed}}}, slog.Default())
 	if err != nil {
 		t.Fatal(err)
 	}
 	_ = first.SubmitLogs(t.Context(), logsWith("backlog"))
-	first.Close()
+	closeAndWait(t, first)
 	unnamed.URL = server.URL + "/other"
 	second, err := New(config.Export{Destinations: [3][]config.Destination{{unnamed}}}, slog.Default())
 	if err != nil {
 		t.Fatal(err)
 	}
-	second.Close()
+	closeAndWait(t, second)
 	if len(records(t, unnamed.QueueDirectory)) != 1 {
 		t.Fatal("without NAME a new URL must use another queue and leave the old backlog alone")
 	}
@@ -220,7 +231,7 @@ func TestSecurityDiskQueueDropsCorruptRecords(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, text := range []string{"damaged header", "damaged payload", "good"} {
-		body := encodeLogs(logsWith(text))
+		body := logRequestBody(t, logsWith(text))
 		if err = queues[0].append(&fragment{body: body, size: len(body), count: 1, streams: 1, admitted: time.Now()}); err != nil {
 			t.Fatal(err)
 		}
@@ -276,7 +287,7 @@ func TestDiskQueueExpiresOldRecords(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	body := encodeLogs(logsWith("stale"))
+	body := logRequestBody(t, logsWith("stale"))
 	if err = queues[0].append(&fragment{body: body, size: len(body), count: 1, streams: 1, admitted: time.Now().Add(-time.Hour)}); err != nil {
 		t.Fatal(err)
 	}
@@ -288,7 +299,7 @@ func TestDiskQueueExpiresOldRecords(t *testing.T) {
 	for len(records(t, directory)) != 0 && time.Now().Before(deadline) {
 		time.Sleep(5 * time.Millisecond)
 	}
-	exporter.Close()
+	closeAndWait(t, exporter)
 	target := exporter.destinations[0][0]
 	if requests.Load() != 0 || target.metrics.droppedEntries[slices.Index(dropReasons, reasonExpired)] != 1 {
 		t.Fatalf("requests=%d dropped=%v", requests.Load(), target.metrics.droppedEntries)
@@ -323,7 +334,7 @@ func TestDiskQueuePhysicalSizeStaysWithinTheLimit(t *testing.T) {
 		}
 		total += info.Size()
 	}
-	exporter.Close()
+	closeAndWait(t, exporter)
 	if total == 0 || total > int64(setting.QueueMaxSize) {
 		t.Fatalf("queue files use %d bytes for a %d byte queue", total, setting.QueueMaxSize)
 	}

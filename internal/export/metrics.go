@@ -222,15 +222,80 @@ func encodeWorkloads(workloads []telemetry.WorkloadMetric) []byte {
 	return message(1, message(1, resource(otlp.Resource{Attributes: []otlp.Attribute{otlp.String("service.name", "log-sentinel-collector")}})), message(2, metrics))
 }
 
-func encodeSelfMetrics(samples []selfmetrics.Sample) []byte {
-	var metrics []byte
+// The legacy resource encoders emit several related series per resource, including
+// pod-wide series without a container label. Route by their shared identity.
+func (exporter *Exporter) offerResources(samples []telemetry.MetricSample, totals []cpuTotal, workloads []telemetry.WorkloadMetric) {
+	type resourceBatch struct {
+		samples   []telemetry.MetricSample
+		totals    []cpuTotal
+		workloads []telemetry.WorkloadMetric
+	}
+	for senders, targets := range exporter.metricTargets() {
+		batches := make([]resourceBatch, senders)
+		if senders == 1 {
+			batches[0] = resourceBatch{samples, totals, workloads}
+		} else {
+			for i, sample := range samples {
+				identity := sample.Identity
+				batch := &batches[hashOf(identity.Cluster+"\x00"+identity.Namespace+"\x00"+identity.Pod)%uint64(senders)]
+				batch.samples = append(batch.samples, sample)
+				batch.totals = append(batch.totals, totals[i])
+			}
+			for _, workload := range workloads {
+				batch := &batches[hashOf(workload.Cluster+"\x00"+workload.Namespace+"\x00"+workload.Name)%uint64(senders)]
+				batch.workloads = append(batch.workloads, workload)
+			}
+		}
+		for index, batch := range batches {
+			body := encodeMetrics(batch.samples, batch.totals)
+			if len(batch.workloads) > 0 {
+				body = append(body, encodeWorkloads(batch.workloads)...)
+			}
+			exporter.offerMetricBody(targets, index, body, len(batch.samples)+len(batch.workloads)*4)
+		}
+	}
+}
+
+// OfferSelfMetrics preserves the snapshot's resource version across all senders.
+func (exporter *Exporter) OfferSelfMetrics(samples []selfmetrics.Sample) {
+	if len(samples) == 0 || len(exporter.destinations[signalMetrics]) == 0 {
+		return
+	}
 	version := "dev"
+	for _, sample := range samples {
+		if sample.Name == "build_info" {
+			for _, label := range sample.Labels {
+				if label.Name == "version" {
+					version = label.Value
+				}
+			}
+		}
+	}
+	for senders, targets := range exporter.metricTargets() {
+		batches := make([][]selfmetrics.Sample, senders)
+		if senders == 1 {
+			batches[0] = samples
+		} else {
+			for _, sample := range samples {
+				series := hashOf(sample.Name)
+				for _, label := range sample.Labels {
+					series ^= hashOf(label.Name + "\x00" + label.Value)
+				}
+				index := series % uint64(senders)
+				batches[index] = append(batches[index], sample)
+			}
+		}
+		for index, batch := range batches {
+			exporter.offerMetricBody(targets, index, encodeSelfMetrics(batch, version), len(batch))
+		}
+	}
+}
+
+func encodeSelfMetrics(samples []selfmetrics.Sample, version string) []byte {
+	var metrics []byte
 	for _, sample := range samples {
 		var attributes []byte
 		for _, labelValue := range sample.Labels {
-			if sample.Name == "build_info" && labelValue.Name == "version" {
-				version = labelValue.Value
-			}
 			attributes = append(attributes, fieldBytes(7, attribute(otlp.String(labelValue.Name, labelValue.Value)))...)
 		}
 		exportTime := time.Now()

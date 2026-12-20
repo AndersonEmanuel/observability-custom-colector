@@ -50,6 +50,11 @@ func (buffer *Buffer) TakeDropped() int {
 
 // Append queues a batch, then drops the oldest ones past the limits.
 func (buffer *Buffer) Append(body []byte) error {
+	return buffer.AppendAt(body, buffer.now())
+}
+
+// AppendAt includes time spent waiting for the sender in the age of a batch.
+func (buffer *Buffer) AppendAt(body []byte, since time.Time) error {
 	if len(body) > maxStoredBatch {
 		return fmt.Errorf("buffer batch is larger than %d bytes", maxStoredBatch)
 	}
@@ -69,7 +74,7 @@ func (buffer *Buffer) Append(body []byte) error {
 	if err := buffer.writer.Close(); err != nil {
 		return fmt.Errorf("buffer batch: %w", err)
 	}
-	buffer.items = append(buffer.items, waiting{since: buffer.now(), data: compressed.Bytes()})
+	buffer.items = append(buffer.items, waiting{since: since, data: compressed.Bytes()})
 	buffer.size += compressed.Len()
 	buffer.Expire()
 	return nil

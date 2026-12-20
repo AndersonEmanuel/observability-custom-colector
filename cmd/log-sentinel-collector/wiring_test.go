@@ -10,11 +10,13 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"andersonemanuel/log-sentinel-collector/internal/config"
 	"andersonemanuel/log-sentinel-collector/internal/export"
 	"andersonemanuel/log-sentinel-collector/internal/health"
+	"andersonemanuel/log-sentinel-collector/internal/logprocess"
 	"andersonemanuel/log-sentinel-collector/internal/otlp"
 	"andersonemanuel/log-sentinel-collector/internal/selfmetrics"
 )
@@ -107,4 +109,23 @@ func TestHealthMetricsHaveTheSelfAndTheDeliveryMetrics(t *testing.T) {
 			t.Fatal("a family is written twice")
 		}
 	}
+}
+
+func TestLogWorkerCancellationReleasesRateLimit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		processor := logprocess.New(config.LogsProcessing{Level: config.LevelSettings{KeepUnknown: true}, Limit: &config.RateLimit{Rate: 1, Burst: 1, MaxDistinctLabels: 10000}})
+		workerContext, stop := context.WithCancel(t.Context())
+		defer stop()
+		run := func(context.Context, time.Duration) {
+			time.AfterFunc(10*time.Millisecond, stop)
+			processor.Process([]otlp.LogRecord{{Body: otlp.Value{StringValue: "one"}}, {Body: otlp.Value{StringValue: "two"}}}, otlp.Resource{})
+		}
+		start := time.Now()
+		if err := logWorker(run, processor, selfmetrics.New("test"), time.Minute)(workerContext); err != nil {
+			t.Fatal(err)
+		}
+		if time.Since(start) != 10*time.Millisecond || processor.Counts().RateLimitWait != time.Second {
+			t.Fatalf("elapsed %v counts %+v", time.Since(start), processor.Counts())
+		}
+	})
 }

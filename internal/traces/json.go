@@ -219,18 +219,54 @@ func decodeAttributes(decoder *json.Decoder, result map[string]string) error {
 		if err := decoder.Decode(&item); err != nil {
 			return err
 		}
+		key := boundedString(item.Key, maxFieldBytes)
 		switch value := item.Value; {
 		case value.String != nil:
-			result[boundedString(item.Key, maxFieldBytes)] = boundedString(*value.String, maxFieldBytes)
+			result[key] = boundedString(*value.String, maxFieldBytes)
 		case value.Bool != nil:
-			result[item.Key] = strconv.FormatBool(*value.Bool)
+			result[key] = strconv.FormatBool(*value.Bool)
 		case value.Int != nil:
-			result[item.Key] = strings.Trim(string(*value.Int), `"`)
+			if number, ok := numericAttribute(*value.Int, true); ok {
+				result[key] = number
+			}
 		case value.Double != nil:
-			result[item.Key] = strings.Trim(string(*value.Double), `"`)
+			if number, ok := numericAttribute(*value.Double, false); ok {
+				result[key] = number
+			}
 		}
 		return nil
 	})
+}
+
+// numericAttribute bounds the spelling before conversion. OTLP may quote
+// numbers, including the three special protobuf floating-point values.
+func numericAttribute(raw []byte, integer bool) (string, bool) {
+	quoted := len(raw) >= 2 && raw[0] == '"'
+	if quoted {
+		raw = raw[1 : len(raw)-1]
+	}
+	if len(raw) == 0 || len(raw) > 64 {
+		return "", false
+	}
+	if quoted {
+		if !integer {
+			switch string(raw) {
+			case "NaN", "Infinity", "-Infinity":
+				return string(raw), true
+			}
+		}
+		// Unquoted values have already passed the JSON decoder.
+		if !json.Valid(raw) {
+			return "", false
+		}
+	}
+	value := string(raw)
+	if integer {
+		_, err := strconv.ParseInt(value, 10, 64)
+		return value, err == nil
+	}
+	_, err := strconv.ParseFloat(value, 64)
+	return value, err == nil
 }
 
 // open reads the first token of a value: false for null, an error for anything but delimiter.

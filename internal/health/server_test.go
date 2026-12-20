@@ -3,6 +3,7 @@ package health
 import (
 	"context"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -277,5 +278,86 @@ func TestLogsDegradeBeforeReadinessFailsAndRecover(t *testing.T) {
 	state.renderMetrics(&output)
 	if !strings.Contains(output.String(), `component_healthy{component="logs"} 1`) {
 		t.Fatal("missing recovered metric")
+	}
+}
+
+func runHealthServer(t *testing.T, state *State) (*Server, context.CancelFunc, <-chan error) {
+	t.Helper()
+	server, err := ListenOn("127.0.0.1", 0, state, time.Minute, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	shutdown, stop := context.WithCancel(t.Context())
+	t.Cleanup(stop)
+	done := make(chan error, 1)
+	go func() { done <- server.Run(shutdown) }()
+	return server, stop, done
+}
+
+func TestSecurityHealthConnectionsBeforeHeaders(t *testing.T) {
+	server, stop, done := runHealthServer(t, NewState())
+	defer func() {
+		stop()
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	}()
+	for range maxConnections {
+		connection, err := net.DialTimeout("tcp", server.Address(), time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer connection.Close()
+		if _, err := io.WriteString(connection, "GET /livez HTTP/1.1\r\n"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	client := http.Client{Timeout: time.Second}
+	if response, err := client.Get("http://" + server.Address() + "/livez"); err == nil {
+		response.Body.Close()
+		t.Fatal("served a connection above the cap")
+	}
+}
+
+func TestHealthShutdownWaitsForMetrics(t *testing.T) {
+	state := NewState()
+	started, release := make(chan struct{}), make(chan struct{})
+	state.AddMetricsWriter(func(io.Writer) error {
+		close(started)
+		select {
+		case <-release:
+		case <-time.After(3 * time.Second):
+		}
+		return nil
+	})
+	server, stop, done := runHealthServer(t, state)
+	connection, err := net.DialTimeout("tcp", server.Address(), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer connection.Close()
+	if _, err := io.WriteString(connection, "GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("metrics did not start")
+	}
+	stop()
+	select {
+	case err := <-done:
+		close(release)
+		t.Fatalf("returned during metrics rendering: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(release)
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("shutdown did not finish")
 	}
 }

@@ -145,3 +145,25 @@ func TestBuildSplitsFourListsBelowIntakeLimit(t *testing.T) {
 		}
 	}
 }
+
+func TestBuildSharesItemAndByteLimitsAcrossLists(t *testing.T) {
+	builder := NewBuilder("c", "test", 1)
+	batches, err := builder.Build([]MetricSample{{}}, []PodStatus{{}}, []Event{{}}, []ResourceStatus{{}})
+	if err != nil || len(batches) != 4 {
+		t.Errorf("got %d batches, %v", len(batches), err)
+	}
+	for _, body := range batches {
+		batch := decode(t, body)
+		if len(batch.Samples)+len(batch.Pods)+len(batch.Events)+len(batch.Resources) != 1 {
+			t.Error("wrong item count")
+		}
+	}
+	empty, err := encode(Event{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The event alone fits. The envelope around it does not.
+	if _, err := builder.Build(nil, nil, []Event{{Message: strings.Repeat("x", MaxBatchBytes-len(empty)-32)}}, nil); err == nil {
+		t.Error("oversized envelope accepted")
+	}
+}

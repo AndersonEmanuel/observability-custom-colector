@@ -719,7 +719,7 @@ func parseSize(raw string) (int, error) {
 	unit := raw[len(digits):]
 	multiplier := map[string]int{"KB": 1 << 10, "MB": 1 << 20, "GB": 1 << 30}[unit]
 	value, err := strconv.Atoi(digits)
-	if err != nil || multiplier == 0 || value < 0 || value > (1<<30)/multiplier {
+	if err != nil || multiplier == 0 || value < 0 || value > math.MaxInt/multiplier {
 		return 0, errors.New("invalid size")
 	}
 	return value * multiplier, nil

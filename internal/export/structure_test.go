@@ -9,6 +9,29 @@ import (
 	"andersonemanuel/log-sentinel-collector/internal/telemetry"
 )
 
+func logRequestBody(t *testing.T, request otlp.LogsRequest) []byte {
+	t.Helper()
+	target := &destination{fragmentLimit: 1 << 20, shards: []*shard{{}}}
+	plans, dropped := target.logFragments(groupLogs(request))
+	if dropped != 0 || len(plans) != 1 {
+		t.Fatalf("got %d fragments, %d dropped logs", len(plans), dropped)
+	}
+	return target.requestBody([]*fragment{plans[0].fragment})
+}
+
+func traceRequestBody(t *testing.T, request otlp.TracesRequest) []byte {
+	t.Helper()
+	target := &destination{fragmentLimit: 1 << 20, shards: []*shard{{}}}
+	plans, dropped, _ := target.traceFragments(request)
+	if dropped != 0 || len(plans) > 1 {
+		t.Fatalf("got %d fragments, %d oversized spans", len(plans), dropped)
+	}
+	if len(plans) == 0 {
+		return nil
+	}
+	return target.requestBody([]*fragment{plans[0].fragment})
+}
+
 // otlpFieldTables lists every field emitted by the encoders and its protobuf wire type.
 // Keeping this table beside the structural test makes an accidental envelope shift fail at
 // the message where it happens instead of being accepted as another length-delimited value.
@@ -188,7 +211,7 @@ func TestOTLPEncodersUseStrictMessageStructures(t *testing.T) {
 	}
 	validateMetricExport(t, encodeMetrics([]telemetry.MetricSample{sample}, (&cpuCounter{}).update([]telemetry.MetricSample{sample})))
 	validateMetricExport(t, encodeWorkloads([]telemetry.WorkloadMetric{{Namespace: "namespace", Name: "workload", Cluster: "cluster", ServiceName: "workload", Kind: "deployments", Desired: 2, Available: 1}}))
-	validateMetricExport(t, encodeSelfMetrics([]selfmetrics.Sample{{Name: "cycles_total", Value: 1}, {Name: "cycle_duration_seconds", Value: 0.5}}))
+	validateMetricExport(t, encodeSelfMetrics([]selfmetrics.Sample{{Name: "cycles_total", Value: 1}, {Name: "cycle_duration_seconds", Value: 0.5}}, "dev"))
 	logs := otlp.LogsRequest{ResourceLogs: []otlp.ResourceLogs{{
 		Resource: otlp.Resource{Attributes: []otlp.Attribute{otlp.String("service.name", "service")}},
 		ScopeLogs: []otlp.ScopeLogs{{LogRecords: []otlp.LogRecord{{
@@ -197,7 +220,7 @@ func TestOTLPEncodersUseStrictMessageStructures(t *testing.T) {
 			TraceID:    "00112233445566778899aabbccddeeff", SpanID: "0011223344556677",
 		}}}},
 	}}}
-	validateLogsExport(t, encodeLogs(logs))
+	validateLogsExport(t, logRequestBody(t, logs))
 	traces := otlp.TracesRequest{ResourceSpans: []otlp.ResourceSpans{{
 		Resource: otlp.Resource{Attributes: []otlp.Attribute{otlp.String("service.name", "service")}},
 		ScopeSpans: []otlp.ScopeSpans{{Spans: []otlp.Span{{
@@ -206,7 +229,7 @@ func TestOTLPEncodersUseStrictMessageStructures(t *testing.T) {
 			Attributes: []otlp.Attribute{otlp.String("key", "value")}, Status: otlp.Status{Code: 2, Message: "failed"},
 		}}}},
 	}}}
-	validateTracesExport(t, encodeTraces(traces))
+	validateTracesExport(t, traceRequestBody(t, traces))
 }
 
 func TestSecurityInvalidLogIDsDoNotReachProtobuf(t *testing.T) {

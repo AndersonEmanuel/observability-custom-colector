@@ -52,16 +52,17 @@ digest, and mount a private CA through `COLLECTOR_EXPORT_CA_FILE` (or the signal
 when only one destination needs it). Confirm the setting name in `internal/config` before rollout.
 
 With several destinations, configure contiguous indexes from 0 for each signal. Every destination
-receives every batch and has an independent queue, `SENDERS` consumers and retry loop. A slow endpoint therefore
-does not delay its siblings; inspect `endpoint="0"` through `endpoint="3"` when deciding which
+has an independent queue, `SENDERS` consumers and retry loop. A blocked submission or a slow
+synchronous disk write can delay admission to later destinations. Inspect `endpoint="0"` through `endpoint="3"` when deciding which
 destination or NetworkPolicy rule needs attention. The indexed form cannot be combined with the
 single `COLLECTOR_<SIGNAL>_EXPORT_URL` form.
 
 Use the per-destination timeout, retry, compression, sender and queue settings when endpoints have
 different latency or capacity. Retry 429, all 5xx responses and connection errors until the elapsed
 limit; `Retry-After` is honored up to `RETRY_MAX_INTERVAL`. A full memory queue refuses the newest
-batch and increments `items_dropped_total{reason="queue_full"}`. Shutdown drains for at most five
-seconds and counts remaining batches as canceled. `gzip` requests are marked with `Content-Encoding: gzip`; a
+batch and increments `items_dropped_total{reason="queue_full"}`. Shutdown waits up to the longest
+`QUEUE_DRAIN_TIMEOUT` (15s by default), including active admissions. A timed-out disk operation
+can keep the queue locked until cleanup finishes. `gzip` requests are marked with `Content-Encoding: gzip`; a
 destination configured as `none` receives the original body. Mutual TLS and header files are
 validated before workers start. Header values, authorization, tenant values and URLs are absent
 from logs and metrics; troubleshoot by signal and endpoint index and by the named startup setting.

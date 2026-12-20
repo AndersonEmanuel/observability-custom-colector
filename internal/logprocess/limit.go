@@ -57,12 +57,12 @@ func (limiter *limiter) reserve(label string, now time.Time) (wait time.Duration
 	if limiter.settings.Drop {
 		return 0, false
 	}
-	wait = time.Duration((1 - target.tokens) / limiter.settings.Rate * float64(time.Second))
-	if wait > maxLimitWait {
+	seconds := (1 - target.tokens) / limiter.settings.Rate
+	if seconds > maxLimitWait.Seconds() {
 		return 0, false
 	}
 	target.tokens-- // the token is taken now and paid for by the wait
-	return wait, true
+	return time.Duration(seconds * float64(time.Second)), true
 }
 
 func (limiter *limiter) labelBucket(label string, now time.Time) *bucket {
@@ -91,8 +91,8 @@ func (limiter *limiter) labelBucket(label string, now time.Time) *bucket {
 
 // admit applies the rate limit to one record, waiting when the limit does not drop. A closed
 // processor lets waiting records through rather than lose them at shutdown.
-func (processor *Processor) admit(identity identity) bool {
-	wait, ok := processor.limiter.reserve(identity.label(processor.limiter.settings.ByLabelName), processor.now())
+func (processor *Processor) admit(label string) bool {
+	wait, ok := processor.limiter.reserve(label, processor.now())
 	if !ok {
 		return false
 	}

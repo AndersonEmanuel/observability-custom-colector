@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"math"
 )
 
 // MaxBatchBytes keeps every batch below the intake's 1 MiB body cap.
@@ -18,7 +20,7 @@ type Builder struct {
 	sequence int64
 }
 
-// NewBuilder packs at most maxItems samples, pods and events in each batch.
+// NewBuilder packs at most maxItems observations in total in each batch.
 func NewBuilder(cluster, version string, maxItems int) *Builder {
 	return &Builder{cluster: cluster, version: version, maxItems: maxItems}
 }
@@ -36,84 +38,91 @@ type envelope struct {
 }
 
 // Build encodes the cycle as batches. It returns at least one: an empty batch still tells the
-// central instance that the cluster is reporting. The lists share MaxBatchBytes: a third each, or a
-// quarter when there are resources.
+// central instance that the cluster is reporting. All lists share the item and byte limits.
 func (builder *Builder) Build(
 	samples []MetricSample, pods []PodStatus, events []Event, resources []ResourceStatus,
 ) ([][]byte, error) {
-	budget := MaxBatchBytes / 3
-	if len(resources) > 0 {
-		budget = MaxBatchBytes / 4
-	}
-	sampleParts, err := pack(samples, builder.maxItems, budget)
+	packer := batchPacker{builder: builder}
+	packer.reset()
+	// Reserve the longest sequence, a UUID and the optional resources field.
+	packer.current.Sequence = math.MaxInt64
+	metadata, err := encode(packer.current)
 	if err != nil {
 		return nil, err
 	}
-	podParts, err := pack(pods, builder.maxItems, budget)
-	if err != nil {
+	packer.budget = MaxBatchBytes - len(metadata) - len(",\"resources\":[]")
+	if packer.budget <= 0 {
+		return nil, errBatchTooLarge
+	}
+	if err := pack(&packer, samples, &packer.current.Samples); err != nil {
 		return nil, err
 	}
-	eventParts, err := pack(events, builder.maxItems, budget)
-	if err != nil {
+	if err := pack(&packer, pods, &packer.current.Pods); err != nil {
 		return nil, err
 	}
-	resourceParts, err := pack(resources, builder.maxItems, budget)
-	if err != nil {
+	if err := pack(&packer, events, &packer.current.Events); err != nil {
 		return nil, err
 	}
-	count := max(len(sampleParts), len(podParts), len(eventParts), len(resourceParts), 1)
-	batches := make([][]byte, 0, count)
-	for index := range count {
-		body, err := encode(envelope{
-			Version:          1,
-			BatchID:          newUUID(),
-			Sequence:         builder.sequence,
-			CollectorVersion: builder.version,
-			Cluster:          builder.cluster,
-			Samples:          at(sampleParts, index),
-			Pods:             at(podParts, index),
-			Events:           at(eventParts, index),
-			Resources:        at(resourceParts, index), // left out of the JSON when empty
-		})
-		if err != nil {
-			return nil, err
-		}
-		builder.sequence++
-		batches = append(batches, body)
+	if err := pack(&packer, resources, &packer.current.Resources); err != nil {
+		return nil, err
 	}
-	return batches, nil
+	if err := packer.flush(); err != nil {
+		return nil, err
+	}
+	builder.sequence += int64(len(packer.batches))
+	return packer.batches, nil
 }
 
-func pack[T any](items []T, maxItems, budget int) ([][]json.RawMessage, error) {
-	var parts [][]json.RawMessage
-	var current []json.RawMessage
-	var buffer bytes.Buffer // reused: a cycle encodes thousands of items
-	size := 0
+var errBatchTooLarge = errors.New("telemetry batch too large")
+
+type batchPacker struct {
+	builder             *Builder
+	current             envelope
+	batches             [][]byte
+	budget, size, count int
+}
+
+func (packer *batchPacker) reset() {
+	packer.current = envelope{
+		Version: 1, BatchID: newUUID(), CollectorVersion: packer.builder.version, Cluster: packer.builder.cluster,
+		Samples: []json.RawMessage{}, Pods: []json.RawMessage{}, Events: []json.RawMessage{},
+	}
+	packer.size, packer.count = 0, 0
+}
+
+func (packer *batchPacker) flush() error {
+	packer.current.Sequence = packer.builder.sequence + int64(len(packer.batches))
+	body, err := encode(packer.current)
+	if err != nil {
+		return err
+	}
+	packer.batches = append(packer.batches, body)
+	return nil
+}
+
+// destination points into packer.current and stays valid when reset replaces its contents.
+func pack[T any](packer *batchPacker, items []T, destination *[]json.RawMessage) error {
+	var buffer bytes.Buffer
 	for _, item := range items {
 		buffer.Reset()
 		if err := encodeTo(&buffer, item); err != nil {
-			return nil, err
+			return err
 		}
-		raw := bytes.Clone(buffer.Bytes())
-		if len(current) > 0 && (len(current) >= maxItems || size+len(raw)+1 > budget) {
-			parts = append(parts, current)
-			current, size = nil, 0
+		size := buffer.Len() + 1 // include a comma even for the first item
+		if size > packer.budget {
+			return errBatchTooLarge
 		}
-		current = append(current, raw)
-		size += len(raw) + 1
+		if packer.count > 0 && (packer.count >= packer.builder.maxItems || packer.size+size > packer.budget) {
+			if err := packer.flush(); err != nil {
+				return err
+			}
+			packer.reset()
+		}
+		*destination = append(*destination, bytes.Clone(buffer.Bytes()))
+		packer.size += size
+		packer.count++
 	}
-	if len(current) > 0 {
-		parts = append(parts, current)
-	}
-	return parts, nil
-}
-
-// at returns an empty, never nil, list past the end: the schema refuses null.
-func at(parts [][]json.RawMessage, index int) []json.RawMessage {
-	if index < len(parts) {
-		return parts[index]
-	}
-	return []json.RawMessage{}
+	return nil
 }
 
 func encode(value any) ([]byte, error) {

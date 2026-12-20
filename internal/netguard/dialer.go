@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/netip"
 	"syscall"
+	"time"
 )
 
 // ErrAddress reports that a destination address is outside the export policy.
@@ -13,7 +14,8 @@ var ErrAddress = errors.New("address refused")
 
 // Dialer checks the resolved address of each connection, preventing DNS from bypassing policy.
 func Dialer(allowPublic bool) *net.Dialer {
-	return &net.Dialer{Control: func(_, resolved string, _ syscall.RawConn) error {
+	// The HTTP transport may detach a dial from the request context.
+	return &net.Dialer{Timeout: 30 * time.Second, Control: func(_, resolved string, _ syscall.RawConn) error {
 		address, err := netip.ParseAddrPort(resolved)
 		if err != nil {
 			return ErrAddress

@@ -135,6 +135,10 @@ func delivery(destination Destination, resolve resolveSetting, prefix string) (D
 	options.QueueBlockOnOverflow = flag("QUEUE_BLOCK_ON_OVERFLOW", true)
 	options.RetryOnHTTP429 = flag("RETRY_ON_HTTP_429", true)
 	options.QueueMaxItems = number("QUEUE_MAX_ITEMS", 1, 16384)
+	if options.QueueMaxItems < destination.Senders {
+		_, itemsName := resolve("QUEUE_MAX_ITEMS", "")
+		fail(itemsName, "QUEUE_MAX_ITEMS", "must be at least the number of senders")
+	}
 	options.RetryMaxRetries = number("RETRY_MAX_RETRIES", 0, 1000)
 	if options.RetryMaxRetries == 0 && destination.RetryEnabled && destination.RetryMaxElapsedTime == 0 {
 		_, name := resolve("RETRY_MAX_RETRIES", "")

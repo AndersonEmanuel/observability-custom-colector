@@ -1,6 +1,7 @@
 package otlp
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 
@@ -33,5 +34,23 @@ func TestPointAttributesHaveUniquePrometheusLabels(t *testing.T) {
 			t.Fatalf("duplicate Prometheus label %q", key)
 		}
 		seen[key] = true
+	}
+}
+
+func TestLogRecordNumericSeverity(t *testing.T) {
+	for _, number := range []int32{0, 17, 20, 24} {
+		encoded, err := json.Marshal(LogRecord{SeverityNumber: number})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var record struct {
+			Number *int32 `json:"severityNumber"`
+		}
+		if err := json.Unmarshal(encoded, &record); err != nil {
+			t.Fatal(err)
+		}
+		if number == 0 && record.Number != nil || number != 0 && (record.Number == nil || *record.Number != number) {
+			t.Errorf("severity %d encoded as %s", number, encoded)
+		}
 	}
 }

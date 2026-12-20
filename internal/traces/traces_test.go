@@ -675,7 +675,7 @@ func TestSecurityTraceOptionsAndGrpcFailureMapping(t *testing.T) {
 	} {
 		central, transport := newTestServer(t)
 		transport.result = testCase.result
-		if code, _ := central.exportGRPC(grpcRequest(t, protobufRequest(t), "")); code != testCase.code {
+		if code, _ := central.exportGRPC(httptest.NewRecorder(), grpcRequest(t, protobufRequest(t), "")); code != testCase.code {
 			t.Errorf("result=%v code=%s", testCase.result, code)
 		}
 	}

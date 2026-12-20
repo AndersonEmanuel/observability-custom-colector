@@ -130,6 +130,9 @@ func statePoints(cluster string, state kube.Snapshot, now time.Time, cpu *cpuEst
 // namespace that metrics-server answered for.
 func (builder *points) pod(cluster string, pod kube.Pod, state kube.Snapshot, cpu *cpuEstimator) int {
 	metadata := pod.Metadata
+	if state.SkipPodState && !state.MetricsIn[metadata.Namespace] {
+		return 0
+	}
 	if !telemetry.ValidName(metadata.Namespace) || !telemetry.ValidName(metadata.Name) {
 		return 0
 	}
@@ -145,6 +148,15 @@ func (builder *points) pod(cluster string, pod kube.Pod, state kube.Snapshot, cp
 		labels = append(labels, label("service_name", workload), label("workload", workload),
 			label("workload_type", strings.ToLower(word(kind, append(ownerKinds, "Pod")))))
 	}
+	statuses := indexStatuses(pod.Status.ContainerStatuses)
+	if !state.SkipPodState {
+		builder.podState(labels, pod, kind, workload, statuses)
+	}
+	return builder.usage(labels, pod, state, cpu, statuses)
+}
+
+func (builder *points) podState(labels []metricpoint.Label, pod kube.Pod, kind, workload string, statuses containerStatuses) {
+	metadata := pod.Metadata
 	info := []metricpoint.Label{label("created_by_kind", word(kind, append(ownerKinds, "Pod")))}
 	if telemetry.ValidName(workload) {
 		info = append(info, label("created_by_name", workload))
@@ -182,14 +194,13 @@ func (builder *points) pod(cluster string, pod kube.Pod, state kube.Snapshot, cp
 			}
 		}
 	}
-	builder.containers("kube_pod_init_container", labels, pod.Spec.InitContainers, pod.Status.InitContainerStatuses, created)
-	builder.containers("kube_pod_container", labels, pod.Spec.Containers, pod.Status.ContainerStatuses, created)
-	return builder.usage(labels, pod, state, cpu)
+	builder.containers("kube_pod_init_container", labels, pod.Spec.InitContainers, indexStatuses(pod.Status.InitContainerStatuses), created)
+	builder.containers("kube_pod_container", labels, pod.Spec.Containers, statuses, created)
 }
 
 // containers writes the families of the containers, or of the init containers, of one pod.
 func (builder *points) containers(
-	prefix string, podLabels []metricpoint.Label, containers []kube.Container, statuses []kube.ContainerStatus, created time.Time,
+	prefix string, podLabels []metricpoint.Label, containers []kube.Container, statuses containerStatuses, created time.Time,
 ) {
 	for _, container := range containers {
 		if !telemetry.ValidName(container.Name) {
@@ -201,11 +212,10 @@ func (builder *points) containers(
 			builder.resource("kube_pod_container_resource_requests", labels, requests.CPU, requests.Memory)
 			builder.resource("kube_pod_container_resource_limits", labels, limits.CPU, limits.Memory)
 		}
-		index := slices.IndexFunc(statuses, func(status kube.ContainerStatus) bool { return status.Name == container.Name })
-		if index < 0 {
+		status, ok := statuses.lookup(container.Name)
+		if !ok {
 			continue // not started yet: Kubernetes has nothing to say about it
 		}
-		status := statuses[index]
 		info := []metricpoint.Label{}
 		if image := telemetry.SanitizeLabel(status.Image, 512); image != "" {
 			info = append(info, label("image", image))
@@ -247,7 +257,7 @@ func (builder *points) resource(name string, labels []metricpoint.Label, cpu, me
 
 // usage writes what metrics-server measured. A container it has no measurement for gets no point:
 // never a 0 that would look like an idle container.
-func (builder *points) usage(podLabels []metricpoint.Label, pod kube.Pod, state kube.Snapshot, cpu *cpuEstimator) int {
+func (builder *points) usage(podLabels []metricpoint.Label, pod kube.Pod, state kube.Snapshot, cpu *cpuEstimator, statuses containerStatuses) int {
 	if !state.MetricsIn[pod.Metadata.Namespace] {
 		return 0
 	}
@@ -256,9 +266,9 @@ func (builder *points) usage(podLabels []metricpoint.Label, pod kube.Pod, state 
 		if !telemetry.ValidName(container.Name) {
 			continue
 		}
-		used, present := state.Usage[kube.ContainerKey{
+		used, present := matchingUsage(state.Usage, kube.ContainerKey{
 			Namespace: pod.Metadata.Namespace, Pod: pod.Metadata.Name, Container: container.Name,
-		}]
+		}, pod.Metadata.UID)
 		if !present {
 			if pod.Status.Phase == "Running" {
 				missing++
@@ -274,17 +284,12 @@ func (builder *points) usage(podLabels []metricpoint.Label, pod kube.Pod, state 
 			Value: used.MemoryBytes, Time: at})
 		builder.add(metricpoint.Point{Name: "log_sentinel_container_cpu_usage_cores", Labels: labels,
 			Value: used.CPUMillicores / 1000, Time: at})
-		restarts := int64(0)
-		for _, status := range pod.Status.ContainerStatuses {
-			if status.Name == container.Name {
-				restarts = status.RestartCount
-			}
-		}
+		status, _ := statuses.lookup(container.Name)
 		uid := used.PodUID
 		if uid == "" {
 			uid = pod.Metadata.UID
 		}
-		total := cpu.update(cpuKey{uid, pod.Metadata.Namespace, pod.Metadata.Name, container.Name, restarts}, used, at)
+		total := cpu.update(cpuKey{uid, pod.Metadata.Namespace, pod.Metadata.Name, container.Name, status.RestartCount}, used, at)
 		builder.add(metricpoint.Point{Name: "container_cpu_usage_seconds_total", Kind: metricpoint.Counter,
 			Labels: append(labels, label("estimated", "true")), Value: total.seconds, Time: at, Start: total.start})
 	}
