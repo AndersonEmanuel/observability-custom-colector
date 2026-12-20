@@ -95,9 +95,15 @@ func newManager(shipper *Shipper, pipeline *pipeline) *manager {
 func (manager *manager) run(runContext context.Context) {
 	refresh := time.NewTicker(manager.pipeline.timing.refresh)
 	defer refresh.Stop()
+	// A new pod is followed as soon as discovery publishes it, as Alloy does; the ticker still
+	// retries cooldowns and forbidden streams.
+	changed := manager.shipper.pods.Changed()
 	manager.reconcile(runContext)
 	for {
 		select {
+		case <-changed:
+			changed = manager.shipper.pods.Changed()
+			manager.reconcile(runContext)
 		case <-runContext.Done():
 			for len(manager.active) > 0 {
 				manager.retire(<-manager.completed)

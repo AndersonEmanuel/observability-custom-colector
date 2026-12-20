@@ -11,9 +11,15 @@ markdown_file=$output_directory/benchmark.md
 rates=${RATES:-"200 1000"}
 duration=${DURATION_SECONDS:-120}
 outage_duration=${OUTAGE_SECONDS:-90}
+# The kubelet rotates a container log at 10 MiB by default (kind too): a larger burst is rotated away
+# before an API reader, the collector or Alloy, can open it, and would measure the rotation.
+bursts=${BURSTS:-"10000 25000 50000 75000"}
+burst_timeout=${BURST_TIMEOUT_SECONDS:-600}
 logs_only=${BENCHMARK_LOGS_ONLY:-1}
 loki_tenant=${LOKI_TENANT:-alloy-benchmark}
 printf 'tool,rate,phase,cpu_millicores,memory_bytes,delivered_per_second,lost_sequence_numbers\n' > "$csv_file"
+burst_file=$output_directory/burst.csv
+printf 'tool,lines,seconds_to_deliver,delivered,lines_per_second\n' > "$burst_file"
 
 port_forward_pid=''
 cleanup() {
@@ -180,6 +186,7 @@ measure_tool() {
     MEASURE_LOST=$(awk -v span="$span" -v delivered="$delivered" 'BEGIN {print span-delivered}')
 }
 
+declare -A last_count=()
 failures=()
 record_failure() { failures+=("$1"); }
 
@@ -236,11 +243,71 @@ for rate in $rates; do
     done
 done
 
+# Bursts: the generator writes a fixed number of lines as fast as it can, then stays idle. The time
+# to deliver is from the start of the generator container until the last line is in Loki for each
+# tool, so it includes reading, processing, batching, retries and Loki's ingestion.
+if [ -n "$bursts" ]; then
+    # The default Loki limits (4 MB/s per tenant) would measure Loki, not the tools.
+    kubectl -n monitoring get configmap loki-config -o yaml | grep -q ingestion_rate_mb || {
+        kubectl -n monitoring get configmap loki-config -o json | "${PYTHON:-python}" -I -c '
+import json, sys
+config = json.load(sys.stdin)
+key = next(iter(config["data"]))
+config["data"][key] = config["data"][key].replace("limits_config:\n",
+    "limits_config:\n  ingestion_rate_mb: 256\n  ingestion_burst_size_mb: 512\n"
+    "  per_stream_rate_limit: 256MB\n  per_stream_rate_limit_burst: 512MB\n", 1)
+json.dump(config, sys.stdout)' | kubectl apply -f -
+        kubectl -n monitoring rollout restart deployment/loki
+        kubectl -n monitoring rollout status deployment/loki --timeout=300s
+        kill "$port_forward_pid" 2>/dev/null || true
+        kubectl port-forward -n monitoring svc/loki 13100:3100 >"$benchmark_directory/loki-port-forward.log" 2>&1 &
+        port_forward_pid=$!
+        until curl -fsS http://127.0.0.1:13100/ready >/dev/null 2>&1; do sleep 2; done
+    }
+fi
+for lines in $bursts; do
+    kubectl -n apps set env deployment/benchmark-generator "BURST_LINES=$lines"
+    kubectl -n apps rollout status deployment/benchmark-generator --timeout=300s
+    pod=$(kubectl -n apps get pod -l app=benchmark-generator --field-selector=status.phase=Running \
+        -o jsonpath='{range .items[*]}{.metadata.deletionTimestamp}{" "}{.metadata.name}{"\n"}{end}' | awk 'NF == 1 {print $1}' | head -n 1)
+    started=$(kubectl -n apps get pod "$pod" -o jsonpath='{.status.containerStatuses[0].state.running.startedAt}')
+    started_epoch=$(date -d "$started" +%s)
+    declare -A done_at=()
+    deadline=$((started_epoch + burst_timeout))
+    while [ "${#done_at[@]}" -lt 2 ] && [ "$(date +%s)" -lt "$deadline" ]; do
+        for tool in collector alloy; do
+            [ -z "${done_at[$tool]:-}" ] || continue
+            selector=$(tool_selector "$tool" "$pod")
+            count=$(loki_query query --data-urlencode "query=sum(count_over_time($selector[30m]))" 2>/dev/null |
+                json_values value | awk 'NF {print $1+0; exit}')
+            if [ "${count:-0}" -ge "$lines" ]; then
+                done_at[$tool]=$(date +%s.%N)
+            fi
+            last_count[$tool]=${count:-0}
+        done
+        sleep 1
+    done
+    for tool in collector alloy; do
+        if [ -n "${done_at[$tool]:-}" ]; then
+            awk -v tool="$tool" -v lines="$lines" -v done="${done_at[$tool]}" -v start="$started_epoch" \
+                'BEGIN {seconds = done - start; printf "%s,%s,%.1f,%s,%.0f\n", tool, lines, seconds, lines, lines / seconds}' >> "$burst_file"
+        else
+            printf '%s,%s,timeout,%s,NA\n' "$tool" "$lines" "${last_count[$tool]:-0}" >> "$burst_file"
+            record_failure "burst $tool $lines lines: not delivered within ${burst_timeout}s"
+        fi
+    done
+    unset done_at
+done
+kubectl -n apps set env deployment/benchmark-generator BURST_LINES- >/dev/null 2>&1 || true
 {
     printf '| Tool | Rate | Phase | CPU (mCPU) | Memory (bytes) | Delivered/s | Lost sequences |\n'
     printf '|---|---:|---|---:|---:|---:|---:|\n'
     awk -F, 'NR > 1 {printf "| %s | %s | %s | %s | %s | %s | %s |\n", $1,$2,$3,$4,$5,$6,$7}' "$csv_file"
 } > "$markdown_file"
+{
+    printf '\n| Tool | Lines | Seconds to deliver | Lines/s |\n|---|---:|---:|---:|\n'
+    awk -F, 'NR > 1 {printf "| %s | %s | %s | %s |\n", $1,$2,$3,$5}' "$burst_file"
+} >> "$markdown_file"
 [ -s "$csv_file" ] && [ -s "$markdown_file" ] || { echo 'benchmark result files are empty' >&2; exit 1; }
 awk -F, 'NR == 1 {next} NF != 7 {printf "benchmark CSV row %d has %d columns\n", NR, NF > "/dev/stderr"; bad=1} END {exit bad}' "$csv_file"
 if [ "${#failures[@]}" -ne 0 ]; then

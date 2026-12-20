@@ -110,3 +110,35 @@ either ceiling: the generator, one Python process, was the limit.
 
 The collector uses about 7 times less memory and, at these rates, 1.2 to 1.5 times the CPU of
 Alloy. At 1,000 lines/s its CPU fell from 304 to 177 mCPU with the masking change.
+
+### After the CPU work on the log path (2026-12-20)
+
+Same setup. Masking, level detection and cleaning skip what cannot match, the processor masks each
+line once, and a new pod is followed as soon as discovery publishes it. The local pipeline profile
+(`PROFILE_LOG_LINES=200000 go test ./internal/logship -run TestProfilePipeline -v`) went from 47.5
+to about 13 µs of CPU per line.
+
+| Tool | Rate (lines/s) | CPU (mCPU) | Memory (MiB) | Delivered/s |
+| --- | ---: | ---: | ---: | ---: |
+| Log Sentinel collector | 1,000 | 106 | 11.0 | 1,000.0 |
+| Grafana Alloy | 1,000 | 142 | 58.2 | 1,000.0 |
+| Log Sentinel collector | 3,000 | 184 | 11.4 | 2,998.0 |
+| Grafana Alloy | 3,000 | 203 | 71.3 | 2,998.0 |
+| Log Sentinel collector | 6,000 | 238 | 12.1 | 6,000.0 |
+| Grafana Alloy | 6,000 | 249 | 75.8 | 6,000.0 |
+
+**Time to deliver a burst.** The generator writes a fixed number of lines as fast as it can; the
+time runs from the start of its container until the last line is in Loki, so it includes discovery
+of the new pod, reading, processing, batching and Loki's ingestion (limits raised for the test).
+
+| Lines | Collector (s) | Alloy (s) |
+| ---: | ---: | ---: |
+| 10,000 | 8.1 | 8.4 |
+| 25,000 | 8.2 | 9.7 |
+| 50,000 | 8.5 | 10.1 |
+| 75,000 | 6.4 | 7.9 |
+
+Bursts stay below 10 MiB of container log: the kubelet rotates the file at that size by default,
+and a burst of 100,000 lines was rotated away before either tool, both reading through the
+Kubernetes API, opened the stream. Neither delivered any of it. Only a reader of the node's files,
+which needs a host mount and so an SCC on OpenShift, avoids that loss.
