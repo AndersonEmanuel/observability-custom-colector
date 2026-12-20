@@ -92,3 +92,21 @@ The "lost sequences" and outage columns show the same number for both tools at e
 | Grafana Alloy | 200 | 80 | 53.3 | 200.0 | 200 (harness) | same for both | |
 | Log Sentinel collector | 1,000 | 304 | 8.5 | 999.3 | 998 (harness) | same for both | 8x less memory, 2.5x more CPU |
 | Grafana Alloy | 1,000 | 122 | 66.6 | 999.3 | 998 (harness) | same for both | |
+
+### After skipping masking patterns that cannot match (2026-12-19)
+
+Same setup, rates 1,000, 3,000 and 6,000 lines/s, 30 s outage. CPU and memory are the mean of the
+metrics-server samples. Neither tool fell behind up to 6,000 lines/s, so this run did not find
+either ceiling: the generator, one Python process, was the limit.
+
+| Tool | Rate (lines/s) | CPU (mCPU) | Memory (MiB) | Delivered/s |
+| --- | ---: | ---: | ---: | ---: |
+| Log Sentinel collector | 1,000 | 177 | 9.0 | 1,000.0 |
+| Grafana Alloy | 1,000 | 149 | 63.8 | 1,000.0 |
+| Log Sentinel collector | 3,000 | 249 | 10.6 | 2,988.8 |
+| Grafana Alloy | 3,000 | 199 | 75.7 | 2,988.8 |
+| Log Sentinel collector | 6,000 | 375 | 10.9 | 6,000.0 |
+| Grafana Alloy | 6,000 | 242 | 76.5 | 6,000.0 |
+
+The collector uses about 7 times less memory and, at these rates, 1.2 to 1.5 times the CPU of
+Alloy. At 1,000 lines/s its CPU fell from 304 to 177 mCPU with the masking change.
