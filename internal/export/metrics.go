@@ -226,11 +226,11 @@ func encodeSelfMetrics(samples []selfmetrics.Sample) []byte {
 	var metrics []byte
 	version := "dev"
 	for _, sample := range samples {
-		if sample.Name == "build_info" && len(sample.Labels) == 1 && sample.Labels[0].Name == "version" {
-			version = sample.Labels[0].Value
-		}
 		var attributes []byte
 		for _, labelValue := range sample.Labels {
+			if sample.Name == "build_info" && labelValue.Name == "version" {
+				version = labelValue.Value
+			}
 			attributes = append(attributes, fieldBytes(7, attribute(otlp.String(labelValue.Name, labelValue.Value)))...)
 		}
 		exportTime := time.Now()

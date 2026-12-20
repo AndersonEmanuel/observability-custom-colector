@@ -15,8 +15,8 @@ Operational material: [capacity](docs/capacity.md), [operations](docs/operations
 optional [Prometheus rules](deploy/openshift/alerts.yaml).
 
 The public OpenShift starting point is `deploy/openshift/`; replace its `REPLACE_*` values before
-applying. `scripts/namespaces.sh` prints validated RoleBinding YAML and trace-label commands for
-namespace onboarding without contacting the cluster.
+applying. `scripts/namespaces.sh` prints validated Role and RoleBinding YAML and trace-label
+commands for namespace onboarding without contacting the cluster.
 
 For an optional persistent queue, review and apply the restricted-v2-compatible
 `deploy/openshift/disk-queue-patch.yaml`; it mounts a bounded `emptyDir` at
@@ -27,9 +27,10 @@ signal also includes container resource requests, pod phase, last termination re
 Deployment and StatefulSet replica families. OTLP/gRPC traces use port 4317 by default; the
 HTTP receiver uses 4318.
 
-Self-metric labels are fixed words only. The endpoint exposes send/drop/export counters, queue
-size, cycle duration and results, trace and log counts, and `build_info{version}` under the
-`log_sentinel_collector_` prefix; it never exposes cluster names, URLs, tokens or request text.
+Every `/metrics` sample and every OTLP self-metric data point carries a `cluster` label from
+`COLLECTOR_CLUSTER_NAME`. Use a distinct name per cluster. The endpoint exposes delivery
+counters, queue size, cycle duration and results, trace and log counts, and build info
+under the `log_sentinel_collector_` prefix.
 Prometheus output includes a `# TYPE` line for every metric family; gauges retain fractional values.
 
 The gRPC listener serves only the unary `TraceService/Export` method. Every gRPC response uses HTTP
@@ -87,6 +88,15 @@ scheme are refused; use the replacements below.
 
 ### Logs
 
+The collector follows regular, init and ephemeral containers. It drains terminated runs, including
+Jobs discovered after completion, and remembers clean EOF in the positions file when configured.
+An open response can drain for 15 seconds after removal. Pod and container exclusions still apply.
+
+Extracted fields become masked OTLP string attributes and Loki structured metadata. The limit is
+16 attributes, 512 bytes per value and 2 KiB of keys and values per record. Use `COLLECTOR_LOGS_ATTRIBUTES`
+to select a subset. Trusted identity keys are reserved. Extract `trace_id` and `span_id` for native
+correlation using nonzero hexadecimal IDs of 32 and 16 digits respectively.
+
 | Variable | Property | Default | Allowed values | Meaning |
 | --- | --- | --- | --- | --- |
 | `COLLECTOR_LOGS_ENABLED` | `logs.enabled` | `false` | `true`, `false` | Read and send container logs. |
@@ -110,6 +120,8 @@ scheme are refused; use the replacements below.
 | `COLLECTOR_LOGS_EXCLUDE_CONTAINERS` | `logs.exclude-containers` | none | At most 50 names or prefixes ending in `*` | Containers whose logs are not read. |
 | `COLLECTOR_LOGS_EXCLUDE_PODS` | `logs.exclude-pods` | none | At most 50 names or prefixes ending in `*` | Pods whose logs are not read. |
 | `COLLECTOR_LOGS_MIN_LEVEL` | `logs.min-level` | none | `trace`, `debug`, `info`, `warn`, `error`, `fatal` | Drop detected lines below this level; unknown levels are kept. |
+| `COLLECTOR_LOGS_STATIC_ATTRIBUTES` | `logs.static-attributes` | none | Comma-separated `name=value` pairs, up to 512 bytes per value | Add masked constants to each record before extracted fields. |
+| `COLLECTOR_LOGS_ATTRIBUTES` | `logs.attributes` | all eligible extracted fields | Comma-separated `name=field` or `field` entries, up to 16 including static attributes | Select and rename record attributes. Correlation is independent. |
 | `COLLECTOR_LOGS_JSON_FIELDS` | `logs.json-fields` | none | At most 32 `name=path` or `name`; paths such as `request.id` | Fields read from a JSON object (Alloy `stage.json`). |
 | `COLLECTOR_LOGS_JSON_SOURCE` | `logs.json-source` | the body | A field of another parser | Field that holds the JSON instead of the body. |
 | `COLLECTOR_LOGS_JSON_DROP_MALFORMED` | `logs.json-drop-malformed` | `false` | `true`, `false` | Drop records that are not a JSON object within the bounds. |
@@ -258,8 +270,10 @@ scheme are refused; use the replacements below.
 | `COLLECTOR_HEALTH_BIND_ADDRESS` | `health.bind-address` | every address | IP address | Address of the health listener, such as `127.0.0.1`. |
 
 The health port is not exposed by a Service. `/livez` and `/readyz` accept GET and HEAD and return
-only `ok` (200) or `not ready` (503); any other path answers 404. `/readyz` succeeds after the
-first successful cycle and, with traces on, while the trace receiver serves. `/livez` fails when no
+`ok` (200) or `not ready` (503). Readiness includes fixed component details when degraded.
+Discovery and the enabled trace receiver must be ready. Log failures set `component_healthy{component="logs"}`
+to zero. They fail readiness only after two minutes with targets and no successful stream.
+`/livez` fails when no
 cycle, successful or not, finished in three metrics intervals. Kubernetes Service-link variables are ignored; every other unknown
 `COLLECTOR_` name stops startup.
 
@@ -414,10 +428,32 @@ The optional queue setting is also accepted on each legacy signal destination as
 
 Send OTLP/HTTP traces to `http://log-sentinel-collector-traces.<collector namespace>.svc:4318/v1/traces`.
 The NetworkPolicy of the example accepts traces only from namespaces with the label
-`log-sentinel.io/traces=enabled`. Label each application namespace with
-`oc label namespace <ns> log-sentinel.io/traces=enabled` and give the collector the `view` role in it:
-`oc adm policy add-role-to-user view system:serviceaccount:<collector namespace>:log-sentinel-collector -n <ns>`. Applications must generate traces through
-environment variables, an agent, or the OpenTelemetry Operator.
+`log-sentinel.io/traces=enabled`. Use the namespace commands in the
+[OpenShift example](deploy/openshift/README.md) to grant the collector a read-only Role and
+add the trace label.
+Applications must generate traces through environment variables, an agent, or the OpenTelemetry
+Operator.
+
+A span with a malformed or all-zero parent span ID is forwarded as a root span. Repairs are counted
+in `log_sentinel_collector_trace_spans_repaired_total{reason="invalid_parent"}`.
+
+## Turning traces off
+
+Set `COLLECTOR_TRACES_ENABLED=false` and unset the other `COLLECTOR_TRACES_*` settings, including
+receiver ports, namespaces and destination overrides. Keep `COLLECTOR_CENTRAL_OTLP_URL` and its
+token file if logs still use them. Keep a destination for any signals that remain enabled.
+
+Remove the trace Service or its OTLP ports (4317 and 4318), and remove the NetworkPolicy ingress
+rule for those ports. Keep the health port and its monitoring ingress. Remove the trace-only
+Tempo egress rule if it is no longer used. Clean up collector-owned namespace labels with
+`sh scripts/namespaces.sh unlabels log-sentinel-collector <namespace> | sh`. Coordinate removal of
+manually managed labels with their owners.
+
+In applications, set `OTEL_TRACES_EXPORTER=none` where the SDK supports it, or disable the trace
+exporter in code or in the instrumentation configuration. Remove collector-specific
+`OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` and `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL` settings. If the
+application uses the shared `OTEL_EXPORTER_OTLP_ENDPOINT` for other signals, keep or repoint it
+for those signals. Redeploy the applications to apply the changes.
 
 ## Rules checked at startup
 

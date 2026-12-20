@@ -27,9 +27,10 @@ const (
 
 // Processor processes the records of one container at a time. It is safe for concurrent use.
 type Processor struct {
-	settings config.LogsProcessing
-	fields   fieldSet
-	parsers  []parser
+	settings   config.LogsProcessing
+	attributes []recordAttribute
+	fields     fieldSet
+	parsers    []parser
 	// levelFields are the indexes of the extracted fields that may hold the level.
 	levelFields []int
 	output      int
@@ -60,6 +61,7 @@ func New(settings config.LogsProcessing) *Processor {
 		output:   -1,
 	}
 	processor.fields = newFieldSet(settings)
+	processor.prepareAttributes()
 	processor.parsers = newParsers(settings, processor.fields)
 	for _, name := range settings.Level.Fields {
 		if index, ok := processor.fields.index[name]; ok {
@@ -155,6 +157,7 @@ func (processor *Processor) Process(records []otlp.LogRecord, resource otlp.Reso
 			processor.counters.drop(reasonEmpty, 1)
 			continue
 		}
+		processor.attachAttributes(&record, values, resource)
 		kept = append(kept, record)
 	}
 	processor.counters.kept.Add(uint64(len(kept)))

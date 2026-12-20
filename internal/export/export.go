@@ -349,10 +349,7 @@ func (exporter *Exporter) SubmitLogs(ctx context.Context, value otlp.LogsRequest
 
 // SubmitTraces is SubmitLogs for traces.
 func (exporter *Exporter) SubmitTraces(ctx context.Context, value otlp.TracesRequest) error {
-	if len(exporter.destinations[signalTraces]) == 0 {
-		return nil
-	}
-	return exporter.admit(ctx, signalTraces, true, func(target *destination) ([]planned, int) { return target.traceFragments(value) })
+	return exporter.admitTraces(ctx, value, true)
 }
 
 // OfferLogs queues logs without blocking: a full queue drops them and counts it.
@@ -366,10 +363,21 @@ func (exporter *Exporter) OfferLogs(value otlp.LogsRequest) {
 
 // OfferTraces queues traces without blocking: a full queue drops them and counts it.
 func (exporter *Exporter) OfferTraces(value otlp.TracesRequest) {
-	if len(exporter.destinations[signalTraces]) == 0 {
-		return
+	_ = exporter.admitTraces(context.Background(), value, false)
+}
+
+func (exporter *Exporter) admitTraces(ctx context.Context, value otlp.TracesRequest, blocking bool) error {
+	targets := exporter.destinations[signalTraces]
+	if len(targets) == 0 {
+		return nil
 	}
-	_ = exporter.admit(context.Background(), signalTraces, false, func(target *destination) ([]planned, int) { return target.traceFragments(value) })
+	return exporter.admit(ctx, signalTraces, blocking, func(target *destination) ([]planned, int) {
+		fragments, tooLarge, repaired := target.traceFragments(value)
+		if registry := exporter.registry.Load(); registry != nil && target == targets[0] && repaired > 0 {
+			registry.Add("trace_spans_repaired_total", uint64(repaired), selfmetrics.Label{Name: "reason", Value: "invalid_parent"})
+		}
+		return fragments, tooLarge
+	})
 }
 
 // OfferMetrics queues metrics without blocking and without returning an error.

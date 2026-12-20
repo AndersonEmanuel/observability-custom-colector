@@ -64,6 +64,33 @@ func TestRegistryPreservesGaugeFractionsAndTimestampSeconds(t *testing.T) {
 	}
 }
 
+func TestSecurityRegistryLabelsEverySampleWithTheConfiguredCluster(t *testing.T) {
+	registry := NewForCluster("test", "prod-east")
+	registry.Add("items_sent_total", 2, Label{"signal", "logs"})
+	registry.Set("component_healthy", 1, Label{"component", "discovery"})
+	registry.Add("items_sent_total", 1, Label{"cluster", "forged"})
+	var output strings.Builder
+	if err := registry.Render(&output); err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range strings.Split(strings.TrimSpace(output.String()), "\n") {
+		if !strings.HasPrefix(line, "#") && strings.Count(line, `cluster="prod-east"`) != 1 {
+			t.Errorf("missing or duplicate cluster label: %s", line)
+		}
+	}
+	for _, sample := range registry.Samples() {
+		clusters := 0
+		for _, label := range sample.Labels {
+			if label.Name == "cluster" && label.Value == "prod-east" {
+				clusters++
+			}
+		}
+		if clusters != 1 {
+			t.Errorf("sample %s has %d configured cluster labels", sample.Name, clusters)
+		}
+	}
+}
+
 func TestSecurityRegistryRejectsUntrustedLabels(t *testing.T) {
 	registry := New("test")
 	registry.Add("items_sent_total", 1, Label{"signal", "logs\nforged"})

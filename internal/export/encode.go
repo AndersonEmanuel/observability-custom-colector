@@ -106,7 +106,7 @@ func encodeTraces(value otlp.TracesRequest) []byte {
 		for _, scope := range resourceSpans.ScopeSpans {
 			var spans []byte
 			for _, span := range scope.Spans {
-				if fields, ok := encodeSpan(span); ok {
+				if fields, _ := encodeSpan(span); fields != nil {
 					spans = append(spans, message(2, fields)...)
 				}
 			}
@@ -146,10 +146,24 @@ func encodeLogRecord(record otlp.LogRecord) []byte {
 	if record.SeverityText != "" {
 		fields = append(fields, stringField(3, record.SeverityText)...)
 	}
-	return append(fields, message(5, stringField(1, record.Body.StringValue))...)
+	fields = append(fields, message(5, stringField(1, record.Body.StringValue))...)
+	for _, item := range record.Attributes {
+		fields = append(fields, fieldBytes(6, attribute(item))...)
+	}
+	if len(record.TraceID) == 32 {
+		if decoded, err := hexBytes(record.TraceID); err == nil && nonzero(decoded) {
+			fields = append(fields, fieldBytes(9, decoded)...)
+		}
+	}
+	if len(record.SpanID) == 16 {
+		if decoded, err := hexBytes(record.SpanID); err == nil && nonzero(decoded) {
+			fields = append(fields, fieldBytes(10, decoded)...)
+		}
+	}
+	return fields
 }
 
-// encodeSpan returns the fields of one Span message; false when its identifiers are invalid.
+// encodeSpan returns nil for an invalid trace or span ID and reports a discarded parent ID.
 func encodeSpan(span otlp.Span) ([]byte, bool) {
 	traceID, err := hexBytes(span.TraceID)
 	if err != nil || len(traceID) != 16 || !nonzero(traceID) {
@@ -162,12 +176,15 @@ func encodeSpan(span otlp.Span) ([]byte, bool) {
 	var fields []byte
 	fields = append(fields, fieldBytes(1, traceID)...)
 	fields = append(fields, fieldBytes(2, spanID)...)
-	if span.ParentSpanID != "" {
+	invalidParent := false
+	if span.ParentSpanID != "" && len(span.ParentSpanID) != 16 {
+		invalidParent = true
+	} else if span.ParentSpanID != "" {
 		parent, err := hexBytes(span.ParentSpanID)
-		if err != nil || len(parent) != 8 || !nonzero(parent) {
-			return nil, false
+		invalidParent = err != nil || !nonzero(parent)
+		if !invalidParent {
+			fields = append(fields, fieldBytes(4, parent)...)
 		}
-		fields = append(fields, fieldBytes(4, parent)...)
 	}
 	fields = append(fields, stringField(5, span.Name)...)
 	fields = append(fields, varint(6, uint64(span.Kind))...) // #nosec G115 -- never negative
@@ -176,5 +193,5 @@ func encodeSpan(span otlp.Span) ([]byte, bool) {
 	for _, spanAttribute := range span.Attributes {
 		fields = append(fields, fieldBytes(9, attribute(spanAttribute))...)
 	}
-	return append(fields, message(15, stringField(2, span.Status.Message), varint(3, uint64(span.Status.Code)))...), true // #nosec G115 -- never negative
+	return append(fields, message(15, stringField(2, span.Status.Message), varint(3, uint64(span.Status.Code)))...), invalidParent // #nosec G115 -- never negative
 }

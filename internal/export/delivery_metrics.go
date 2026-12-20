@@ -11,7 +11,7 @@ import (
 
 // The delivery metrics follow loki.write's (sent and dropped entries and bytes, retries, request
 // and batch sizes, request duration, entry propagation latency) under the collector prefix, with
-// the signal and the endpoint index as the only labels. They are rendered by WriteMetrics.
+// the signal and the endpoint index as destination labels. They are rendered by WriteMetrics.
 
 const deliveryMetricPrefix = "log_sentinel_collector_export_"
 
@@ -159,10 +159,14 @@ func (exporter *Exporter) WriteMetrics(writer io.Writer) error {
 		metrics *endpointMetrics
 		state   queueState
 	}
+	clusterLabel := ""
+	if registry := exporter.registry.Load(); registry != nil && registry.Cluster() != "" {
+		clusterLabel = ",cluster=" + strconv.Quote(registry.Cluster())
+	}
 	var all []series
 	for _, targets := range exporter.destinations {
 		for _, target := range targets {
-			labels := fmt.Sprintf(`signal="%s",endpoint="%d"`, signalName(target.signal), target.index)
+			labels := fmt.Sprintf(`signal="%s",endpoint="%d"`, signalName(target.signal), target.index) + clusterLabel
 			all = append(all, series{labels, target, target.metrics, target.queueState()})
 		}
 	}

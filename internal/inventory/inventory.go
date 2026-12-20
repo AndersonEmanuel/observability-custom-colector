@@ -13,8 +13,9 @@ import (
 // Container is one container of a pod that has started at least once. Restarts is the restart
 // generation: a new value means a new run of the container, whose log is another stream.
 type Container struct {
-	Name     string
-	Restarts int64
+	Name       string
+	Restarts   int64
+	Terminated bool
 }
 
 // Pod is what logs and traces need to know about a pod. Every name is a valid Kubernetes name.

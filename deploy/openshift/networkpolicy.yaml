@@ -11,6 +11,14 @@ spec:
       ports:
         - {protocol: TCP, port: 4317}
         - {protocol: TCP, port: 4318}
+    - from:
+        - namespaceSelector:
+            matchExpressions:
+              - key: kubernetes.io/metadata.name
+                operator: In
+                values: [openshift-monitoring, openshift-user-workload-monitoring]
+      ports:
+        - {protocol: TCP, port: 8081}
   egress:
     - to: [{namespaceSelector: {}}]
       ports:

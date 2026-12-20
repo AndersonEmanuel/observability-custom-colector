@@ -65,7 +65,8 @@ func TestBatchesGroupRecordsByContainerAndStayBelowTheSizeLimit(t *testing.T) {
 
 func TestSecurityJSONSizeIsAnUpperBound(t *testing.T) {
 	for _, text := range []string{"plain", `"quoted" \ back`, "<script>&</script>", "   line", "tab\tand\nnew"} {
-		record := otlp.LogRecord{TimeUnixNano: 1 << 62, SeverityText: "ERROR", Body: otlp.Value{StringValue: text}}
+		record := otlp.LogRecord{TimeUnixNano: 1 << 62, SeverityText: "ERROR", Body: otlp.Value{StringValue: text},
+			Attributes: []otlp.Attribute{otlp.String("note", text)}, TraceID: strings.Repeat("a", 32), SpanID: strings.Repeat("b", 16)}
 		request := otlp.LogsRequest{ResourceLogs: []otlp.ResourceLogs{{ScopeLogs: []otlp.ScopeLogs{{LogRecords: []otlp.LogRecord{record}}}}}}
 		empty := otlp.LogsRequest{ResourceLogs: []otlp.ResourceLogs{{ScopeLogs: []otlp.ScopeLogs{{}}}}}
 		full, _ := json.Marshal(request)
@@ -103,6 +104,8 @@ func TestAPostponedBatchIsSentAgainAndOnlyThenCommitted(t *testing.T) {
 	drain, cancel := context.WithTimeout(t.Context(), 3*time.Millisecond)
 	defer cancel()
 	sender.add(drain, item("b", 2, "two"))
+	sender.flush(drain)
+	sender.add(drain, batchItem{target: testTarget("b"), at: position{finished: true}})
 	sender.flush(drain)
 	if _, known := sender.store.get("b"); known {
 		t.Error("an undelivered batch was committed")

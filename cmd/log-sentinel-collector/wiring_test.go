@@ -70,9 +70,10 @@ func TestHealthMetricsHaveTheSelfAndTheDeliveryMetrics(t *testing.T) {
 		status   int
 		delivery bool
 	}{
-		{selfmetrics.New("test"), http.StatusOK, true},
+		{selfmetrics.NewForCluster("test", "prod-east"), http.StatusOK, true},
 		{nil, http.StatusNotFound, false},
 	} {
+		exporter.SetSelfMetrics(testCase.registry)
 		state := newHealthState(testCase.registry, exporter)
 		server, err := health.ListenOn("127.0.0.1", 0, state, time.Minute, false)
 		if err != nil {
@@ -91,9 +92,16 @@ func TestHealthMetricsHaveTheSelfAndTheDeliveryMetrics(t *testing.T) {
 		<-done
 		text := string(body)
 		if answer.StatusCode != testCase.status ||
-			strings.Contains(text, "log_sentinel_collector_export_sent_entries_total{signal=\"traces\",endpoint=\"0\"}") != testCase.delivery ||
+			strings.Contains(text, "log_sentinel_collector_export_sent_entries_total{signal=\"traces\",endpoint=\"0\",cluster=\"prod-east\"}") != testCase.delivery ||
 			(testCase.delivery && !strings.Contains(text, "log_sentinel_collector_build_info")) {
 			t.Fatalf("status %d body %q", answer.StatusCode, text)
+		}
+		if testCase.delivery {
+			for _, line := range strings.Split(strings.TrimSpace(text), "\n") {
+				if !strings.HasPrefix(line, "#") && strings.Count(line, `cluster="prod-east"`) != 1 {
+					t.Errorf("missing or duplicate cluster label: %s", line)
+				}
+			}
 		}
 		if strings.Count(text, "# TYPE log_sentinel_collector_queue_items ") > 1 {
 			t.Fatal("a family is written twice")

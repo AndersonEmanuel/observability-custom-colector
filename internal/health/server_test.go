@@ -241,3 +241,41 @@ func TestListenOnABindAddress(t *testing.T) {
 		t.Errorf("got %v", err)
 	}
 }
+
+func TestLogsDegradeBeforeReadinessFailsAndRecover(t *testing.T) {
+	state := NewState()
+	state.SetMetrics(selfmetrics.New("test"))
+	state.MarkCycle(true)
+	server := &Server{state: state, interval: time.Minute}
+	check := func(path string, status int, detail string) {
+		t.Helper()
+		answer := httptest.NewRecorder()
+		server.ServeHTTP(answer, httptest.NewRequest(http.MethodGet, path, nil))
+		if answer.Code != status || answer.Body.String() != detail {
+			t.Errorf("%s: %d %q", path, answer.Code, answer.Body.String())
+		}
+	}
+	state.SetLogHealth("stream_limit", false)
+	check("/readyz", 200, "ok\nlogs: stream_limit")
+	check("/-/healthy", 503, "logs: stream_limit")
+	var output strings.Builder
+	state.renderMetrics(&output)
+	if !strings.Contains(output.String(), `component_healthy{component="logs"} 0`) {
+		t.Fatal("missing degraded metric")
+	}
+	state.SetLogHealth("forbidden", true)
+	check("/readyz", 200, "ok\nlogs: forbidden")
+	state.logsUnavailableSince.Store(time.Now().Add(-logOutageLimit).UnixNano())
+	state.SetLogHealth("reconnecting", true)
+	check("/readyz", 503, "not ready\nlogs: reconnecting")
+	check("/-/ready", 503, "not ready\nlogs: reconnecting")
+	check("/livez", 200, "ok")
+	state.SetLogHealth("ok", false)
+	check("/readyz", 200, "ok")
+	check("/-/healthy", 200, "ok")
+	output.Reset()
+	state.renderMetrics(&output)
+	if !strings.Contains(output.String(), `component_healthy{component="logs"} 1`) {
+		t.Fatal("missing recovered metric")
+	}
+}

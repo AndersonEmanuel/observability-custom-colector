@@ -66,6 +66,7 @@ type collected struct {
 	// spans are kept, invalid ones are malformed and rejected ones belong to a resource group past the
 	// limit. received counts every span of the request, against spanLimit.
 	spans, invalid, rejected, received int
+	invalidParents                     int
 	spanLimit, groupLimit              int
 }
 
@@ -145,6 +146,8 @@ func (collectedSpans *collected) add(group *group, rawSpan rawSpan) {
 	parent := ""
 	if validID(rawSpan.parentID, 8) {
 		parent = strings.ToLower(rawSpan.parentID)
+	} else if rawSpan.parentID != "" {
+		collectedSpans.invalidParents++
 	}
 	name := cleanText(withoutQuery(rawSpan.name), maxName)
 	if name == "" {

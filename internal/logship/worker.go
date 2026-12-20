@@ -32,6 +32,7 @@ type outcome int
 
 const (
 	outcomeRetry     outcome = iota // the stream ended or failed: open it again
+	outcomeFinished                 // clean EOF of a terminated container
 	outcomeStopped                  // the context ended
 	outcomeForbidden                // HTTP 403: no permission on pods/log
 	outcomeGone                     // HTTP 404: the pod no longer exists
@@ -90,6 +91,8 @@ type worker struct {
 	pending      record
 	keyLines     int
 	lastActivity time.Time
+	removed      atomic.Bool
+	failures     atomic.Int32
 	open         atomic.Bool
 	lagSeconds   atomic.Int64
 }
@@ -104,28 +107,39 @@ func (worker *worker) run(runContext context.Context) outcome {
 	defer worker.flush()
 	pipeline := worker.pipeline
 	restarts := worker.target.container.Restarts
+	if worker.cursor.finished && restarts != worker.cursor.restarts {
+		// A completed generation cannot contribute timestamps or private-key state to the next.
+		worker.cursor = position{restarts: worker.cursor.restarts, finished: true}
+	}
 	if worker.known && restarts > worker.cursor.restarts {
 		if missed := restarts - worker.cursor.restarts - 1; missed > 0 {
 			worker.metric("log_missed_restarts_total", uint64(missed)) // #nosec G115 -- positive
 		}
-		worker.readPrevious(runContext)
+		if !worker.cursor.finished || restarts > worker.cursor.restarts+1 {
+			worker.cursor.finished = false
+			worker.readPrevious(runContext)
+		}
 	}
+	worker.cursor.finished = false
 	worker.cursor.restarts = restarts
 	retry := newBackoff(pipeline.timing.backoffMinimum, pipeline.timing.backoffMaximum)
 	for runContext.Err() == nil {
-		if !pipeline.limiter.wait(runContext) {
+		if !pipeline.limiter.wait(runContext) || worker.removed.Load() {
 			break
 		}
 		opened := time.Now()
 		result := worker.follow(runContext)
-		if result == outcomeForbidden || result == outcomeGone {
+		if result != outcomeRetry {
 			return result
 		}
-		if runContext.Err() != nil {
+		if runContext.Err() != nil || worker.removed.Load() {
 			break
 		}
 		if time.Since(opened) >= pipeline.timing.backoffMaximum {
 			retry.reset()
+			worker.failures.Store(0)
+		} else {
+			worker.failures.Add(1)
 		}
 		worker.metric("log_stream_reconnects_total", 1)
 		if !retry.wait(runContext) {
@@ -173,7 +187,7 @@ func (worker *worker) request(previous bool) kube.LogRequest {
 	if previous {
 		request.Previous, request.MaxBytes = true, previousMaxBytes
 	} else {
-		request.Follow = true
+		request.Follow = !worker.target.container.Terminated
 	}
 	return request
 }
@@ -194,22 +208,27 @@ func (worker *worker) follow(runContext context.Context) outcome {
 		}
 		return outcomeRetry
 	}
-	watch := pipeline.rotation.enabled(streamContext)
+	pipeline.opens.Add(1)
+	watch := !worker.target.container.Terminated && pipeline.rotation.enabled(streamContext)
 	worker.open.Store(true)
 	defer worker.open.Store(false)
-	worker.consume(streamContext, cancel, body, watch)
+	if worker.consume(streamContext, cancel, body, watch) && worker.target.container.Terminated {
+		// The marker travels through the batcher behind every record, even for an empty log.
+		worker.cursor.finished = true
+		return outcomeFinished
+	}
 	worker.flushPending() // the connection ended: what was assembled is complete
 	return outcomeRetry
 }
 
 // consume reads the stream in a goroutine of its own, so that a record waiting for more lines and
-// a silent stream are noticed while the read blocks.
-func (worker *worker) consume(streamContext context.Context, stop context.CancelFunc, body io.ReadCloser, watch bool) {
+// a silent stream are noticed while the read blocks. Only a clean EOF returns true.
+func (worker *worker) consume(streamContext context.Context, stop context.CancelFunc, body io.ReadCloser, watch bool) bool {
 	lines := make(chan physicalLine)
-	ended := make(chan struct{})
+	ended := make(chan readEnd, 1)
 	go func() {
 		defer close(ended)
-		readLines(body, time.Now, nil, func(line physicalLine) bool {
+		ended <- readLines(body, time.Now, nil, func(line physicalLine) bool {
 			select {
 			case lines <- line:
 				return true
@@ -236,10 +255,10 @@ func (worker *worker) consume(streamContext context.Context, stop context.Cancel
 			gaps.add(now)
 			worker.accept(line, &resume, now)
 			worker.lastActivity = time.Now() // includes the time blocked by a full queue
-		case <-ended:
-			return
+		case end := <-ended:
+			return end == readEndOfFile && streamContext.Err() == nil
 		case <-streamContext.Done():
-			return
+			return false
 		case <-timer.C:
 			now := time.Now()
 			if worker.flushDue(now) {
@@ -247,7 +266,7 @@ func (worker *worker) consume(streamContext context.Context, stop context.Cancel
 			}
 			if watch && !gaps.last.IsZero() && now.Sub(worker.lastActivity) > gaps.silenceLimit(worker.pipeline.timing.streamMaxAge, worker.pipeline.timing.rotationMinimumGap) {
 				worker.metric("log_stream_stalls_total", 1)
-				return
+				return false
 			}
 		}
 	}
@@ -403,7 +422,10 @@ func (worker *worker) handoff(records []otlp.LogRecord, at position) bool {
 	pipeline := worker.pipeline
 	weight := itemOverhead
 	for _, item := range records {
-		weight += len(item.Body.StringValue) + len(item.SeverityText)
+		weight += len(item.Body.StringValue) + len(item.SeverityText) + len(item.TraceID) + len(item.SpanID)
+		for _, attribute := range item.Attributes {
+			weight += 32 + len(attribute.Key) + len(attribute.Value.StringValue)
+		}
 	}
 	if !pipeline.budget.acquire(pipeline.drain, weight) {
 		return false

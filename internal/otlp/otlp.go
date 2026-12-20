@@ -59,10 +59,13 @@ type ScopeLogs struct {
 
 // LogRecord is one log message.
 type LogRecord struct {
-	TimeUnixNano   Nanos  `json:"timeUnixNano"`
-	SeverityNumber int32  `json:"-"`
-	SeverityText   string `json:"severityText,omitempty"`
-	Body           Value  `json:"body"`
+	TimeUnixNano   Nanos       `json:"timeUnixNano"`
+	SeverityNumber int32       `json:"-"`
+	SeverityText   string      `json:"severityText,omitempty"`
+	Body           Value       `json:"body"`
+	Attributes     []Attribute `json:"attributes,omitempty"`
+	TraceID        string      `json:"traceId,omitempty"`
+	SpanID         string      `json:"spanId,omitempty"`
 }
 
 // TracesRequest is an ExportTraceServiceRequest.

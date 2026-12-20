@@ -48,14 +48,15 @@ type Pod struct {
 		NodeName       string      `json:"nodeName"`
 	} `json:"spec"`
 	Status struct {
-		Phase                 string            `json:"phase"`
-		Reason                string            `json:"reason"`
-		QOSClass              string            `json:"qosClass"`
-		StartTime             string            `json:"startTime"`
-		Conditions            []Condition       `json:"conditions"`
-		InitContainerStatuses []ContainerStatus `json:"initContainerStatuses"`
-		ContainerStatuses     []ContainerStatus `json:"containerStatuses"`
-		PodIPs                []struct {
+		Phase                      string            `json:"phase"`
+		Reason                     string            `json:"reason"`
+		QOSClass                   string            `json:"qosClass"`
+		StartTime                  string            `json:"startTime"`
+		Conditions                 []Condition       `json:"conditions"`
+		EphemeralContainerStatuses []ContainerStatus `json:"ephemeralContainerStatuses"`
+		InitContainerStatuses      []ContainerStatus `json:"initContainerStatuses"`
+		ContainerStatuses          []ContainerStatus `json:"containerStatuses"`
+		PodIPs                     []struct {
 			IP string `json:"ip"`
 		} `json:"podIPs"`
 	} `json:"status"`

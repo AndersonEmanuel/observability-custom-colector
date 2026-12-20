@@ -9,9 +9,13 @@
 | Disk queue corrupt | `items_dropped_total{reason="corrupt"}` | Damaged or truncated segment | Restore the destination and inspect the queue volume; the collector skips the damaged record and continues. |
 | Disk queue lock | `COLLECTOR_EXPORT_QUEUE_DIRECTORY is already in use` | Two collectors share one queue root or a stale lock remains | Run one collector per queue root; remove a stale `.lock` only after confirming no collector uses the volume. |
 | Token rejected | `http_401`/`http_403` | Revoked or wrong-cluster credential | Replace the Secret; files are reread for HTTP requests. |
-| Traces 503 for a new pod | `unknown_sender` or receiver 503 | Pod is not in the last completed inventory | Wait one cycle, grant `view`, and check the trace namespace label. |
+| Traces 503 for a new pod | `unknown_sender` or receiver 503 | Pod is not in the last completed inventory | Wait one cycle, verify pod discovery RBAC, and check the trace namespace label. |
 | Metrics unavailable | `metrics=unavailable` | metrics-server unavailable or forbidden | Check metrics-server and RBAC; readiness can still succeed. |
-| Logs forbidden | `container logs` with `forbidden` | `pods/log` permission missing | Bind `view` in the monitored namespace. |
+| Logs forbidden | `logs: forbidden` on `/readyz` | Missing `pods/log` permission | Apply the generated Role and RoleBinding in the monitored namespace (`scripts/namespaces.sh add`). The collector retries after one minute. |
+| Logs falling behind | `logs: stream_limit` or `logs: reconnecting` | Targets waiting for slots or repeated stream failures | Inspect `log_targets_waiting`, `log_streams_open` and `log_stream_reconnects_total`. Check API connectivity and capacity before increasing `COLLECTOR_LOGS_MAX_STREAMS`. |
+| Log source degraded | `component_healthy{component="logs"} 0` | Partial or total failure | `/-/healthy` returns 503. `/readyz` fails for logs only after two minutes with work and no stream opening or staying open. An empty inventory resets this timer. |
+| Job logs missing or repeated | Check `log_positions_write_failures_total` and `log_positions_entries` | Pod deleted before discovery or positions lost | Retain Job pods through discovery and drain. Mount `COLLECTOR_LOGS_POSITIONS_DIRECTORY` persistently. Check exclusions and `COLLECTOR_LOGS_TAIL_FROM_END`. |
+| Field missing in Loki | Inspect structured metadata | Field excluded, reserved or over budget | Check parser mappings and `COLLECTOR_LOGS_ATTRIBUTES`. Static values count toward the 16 attributes and 2 KiB limit. |
 | Readiness never true | `/readyz` is 503 | No successful cycle or trace receiver not serving | Check API 443/6443 routing, RBAC, and trace ports. |
 | API or probes blocked | NetworkPolicy denies 443 vs 6443 or health traffic | Cluster API/probe port mismatch | Permit the actual API server port (usually 6443) and health probe ingress. |
 
@@ -19,10 +23,10 @@ The optional rule file is `deploy/openshift/alerts.yaml`; apply it separately be
 kustomization does not require the Prometheus Operator CRD. In plain Prometheus form the rules are:
 
 ```promql
-sum by (signal, destination, endpoint) (rate(log_sentinel_collector_items_dropped_total[10m])) > 0
+sum by (cluster, signal, destination, endpoint) (rate(log_sentinel_collector_items_dropped_total[10m])) > 0
 log_sentinel_collector_queue_items{destination="export"} > 100
 time() - log_sentinel_collector_last_success_timestamp_seconds{destination="export"} > 600
-rate(log_sentinel_collector_trace_spans_received_total{result="invalid"}[10m]) > 0 or rate(log_sentinel_collector_export_requests_total{result="failure"}[10m]) > 0
+rate(log_sentinel_collector_trace_spans_received_total{result="invalid"}[10m]) > 0 or sum by (cluster, signal, endpoint) (rate(log_sentinel_collector_export_requests_total{result="failure"}[10m])) > 0
 up{job="log-sentinel-collector"} == 0
 increase(kube_pod_container_status_restarts_total{container="collector"}[15m]) > 2
 ```
@@ -32,11 +36,13 @@ the rule file consequently has no false-positive `MetricsUnavailable` alert.
 
 ## Lifecycle and GitOps
 
-Uninstall with `oc delete -k deploy/openshift`, then remove bindings with
-`scripts/namespaces.sh remove log-sentinel-collector shop payments | sh`. Roll back by restoring the
-previous image digest in `kustomization.yaml` and applying it again.
+Uninstall with `oc delete -k deploy/openshift`, then remove namespace Roles, RoleBindings and
+collector-owned trace labels with `sh scripts/namespaces.sh remove log-sentinel-collector shop payments | sh`.
+Delete the optional `servicemonitor.yaml` and `alerts.yaml` resources separately if applied with
+`oc apply -f`. Roll back by restoring the previous image digest in `kustomization.yaml` and
+applying it again.
 
-For ArgoCD, commit the rendered namespace-script output to Git when GitOps owns RoleBindings. Use
+For ArgoCD, commit the rendered namespace-script output to Git when GitOps owns namespace RBAC. Use
 sync waves so namespace comes first, RBAC and namespace bindings second, and the Deployment third.
 There is no required `ignoreDifferences` entry; if an admission controller mutates resources,
 ignore only that known field and review it explicitly.
@@ -68,8 +74,10 @@ unacknowledged records replay after restart. The example overlay uses an `emptyD
 
 For several clusters in one Grafana, set a distinct `COLLECTOR_CLUSTER_NAME` per cluster. Use
 separate tenants when isolation is required, or a shared tenant with dashboards and queries
-filtered by the `cluster` label. Avoid duplicate series by never reusing a cluster name for two
-collectors.
+filtered by the `cluster` label. The label is present on every `/metrics` sample and every OTLP
+self-metric data point. In scrape configurations that also add a `cluster` label, keep the
+collector's label or configure both labels with the same cluster name. Avoid duplicate series by
+never reusing a cluster name for two collectors.
 
 ## Container log streams
 

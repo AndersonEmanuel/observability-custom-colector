@@ -11,7 +11,7 @@ spec:
     - name: log-sentinel-collector
       rules:
         - alert: LogSentinelCollectorDropping
-          expr: sum by (signal, destination, endpoint) (rate(log_sentinel_collector_items_dropped_total[10m])) > 0
+          expr: sum by (cluster, signal, destination, endpoint) (rate(log_sentinel_collector_items_dropped_total[10m])) > 0
           for: 10m
           labels: {severity: warning}
           annotations: {summary: "The collector is dropping telemetry"}
@@ -26,7 +26,7 @@ spec:
           labels: {severity: warning}
           annotations: {summary: "A collector destination has not succeeded for 10 minutes"}
         - alert: LogSentinelCollectorTraceRejections
-          expr: rate(log_sentinel_collector_trace_spans_received_total{result="invalid"}[10m]) > 0 or sum by (signal, endpoint) (rate(log_sentinel_collector_export_requests_total{result="failure"}[10m])) > 0
+          expr: rate(log_sentinel_collector_trace_spans_received_total{result="invalid"}[10m]) > 0 or sum by (cluster, signal, endpoint) (rate(log_sentinel_collector_export_requests_total{result="failure"}[10m])) > 0
           for: 10m
           labels: {severity: warning}
           annotations: {summary: "The collector is rejecting traces or export requests"}

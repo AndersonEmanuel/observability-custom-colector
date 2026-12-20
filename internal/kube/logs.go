@@ -24,7 +24,7 @@ type LogRequest struct {
 	Since time.Time
 	// Previous reads the run before the last restart.
 	Previous bool
-	// MaxBytes is limitBytes; zero means no limit, only for Follow.
+	// MaxBytes is limitBytes; zero reads to EOF or the request deadline.
 	MaxBytes int
 	// Follow keeps the request open, like kubectl logs -f. Only requestContext bounds it, so the
 	// caller gives it a deadline; the response headers still have to arrive within 30 seconds.

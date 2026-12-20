@@ -33,6 +33,7 @@ type position struct {
 	last     time.Time // zero: nothing read yet
 	count    uint64
 	restarts int64
+	finished bool // clean EOF for this restart generation
 	inKey    bool // inside a private key, whose lines are never sent
 }
 
@@ -55,6 +56,7 @@ type entry struct {
 	Count     uint64 `json:"count"`
 	Restarts  int64  `json:"restarts"`
 	InKey     bool   `json:"inKey,omitempty"`
+	Finished  bool   `json:"finished,omitempty"`
 	Updated   int64  `json:"updated"`
 }
 
@@ -161,7 +163,7 @@ func (store *positionStore) put(item entry) {
 func (store *positionStore) commit(id string, at position) {
 	store.mu.Lock()
 	defer store.mu.Unlock()
-	item := entry{ID: id, Count: at.count, Restarts: at.restarts, InKey: at.inKey, Updated: store.now().Unix()}
+	item := entry{ID: id, Count: at.count, Restarts: at.restarts, InKey: at.inKey, Finished: at.finished, Updated: store.now().Unix()}
 	if !at.last.IsZero() {
 		item.Timestamp = at.last.UnixNano()
 	}
@@ -193,7 +195,7 @@ func (store *positionStore) get(id string) (position, bool) {
 	if !time.Unix(item.Updated, 0).After(store.now().Add(-positionLifetime)) {
 		return position{}, false
 	}
-	at := position{count: item.Count, restarts: item.Restarts, inKey: item.InKey}
+	at := position{count: item.Count, restarts: item.Restarts, inKey: item.InKey, finished: item.Finished}
 	if item.Timestamp != 0 {
 		at.last = time.Unix(0, item.Timestamp).UTC()
 	}

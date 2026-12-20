@@ -37,6 +37,9 @@ func (server *Server) count(spans *collected) *collected {
 		}
 		server.selfMetrics.Add("trace_spans_received_total", uint64(spans.spans), selfmetrics.Label{Name: "result", Value: "received"})
 		server.selfMetrics.Add("trace_spans_received_total", uint64(spans.invalid), selfmetrics.Label{Name: "result", Value: "invalid"})
+		if spans.invalidParents > 0 {
+			server.selfMetrics.Add("trace_spans_repaired_total", uint64(spans.invalidParents), selfmetrics.Label{Name: "reason", Value: "invalid_parent"})
+		}
 		if spans.rejected > 0 {
 			server.selfMetrics.Add("trace_spans_received_total", uint64(spans.rejected), selfmetrics.Label{Name: "result", Value: "dropped"})
 		}

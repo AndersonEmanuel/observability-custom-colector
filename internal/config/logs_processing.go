@@ -115,19 +115,21 @@ type LogsProfile struct {
 // LogsProcessing is the fixed processing of container log records. The zero value does nothing
 // beyond the mandatory cleaning, severity consistency and masking.
 type LogsProcessing struct {
-	JSON         JSONExtraction
-	Logfmt       LogfmtExtraction
-	Regex        RegexExtraction
-	Level        LevelSettings
-	Timestamp    TimestampSettings
-	OutputSource string
-	DropRules    []DropRule
-	Limit        *RateLimit
-	Sampling     *Sampling
-	Redactions   []*regexp.Regexp
-	Replace      *Replacement
-	Luhn         *LuhnMasking
-	Profiles     []LogsProfile
+	StaticAttributes []FieldMapping
+	Attributes       []FieldMapping
+	JSON             JSONExtraction
+	Logfmt           LogfmtExtraction
+	Regex            RegexExtraction
+	Level            LevelSettings
+	Timestamp        TimestampSettings
+	OutputSource     string
+	DropRules        []DropRule
+	Limit            *RateLimit
+	Sampling         *Sampling
+	Redactions       []*regexp.Regexp
+	Replace          *Replacement
+	Luhn             *LuhnMasking
+	Profiles         []LogsProfile
 }
 
 var (
@@ -153,6 +155,7 @@ var profileProperties = []string{"NAMESPACE", "WORKLOAD", "CONTAINER", "FORMAT",
 
 func processingNames() []string {
 	names := []string{
+		"STATIC_ATTRIBUTES", "ATTRIBUTES",
 		"JSON_FIELDS", "JSON_SOURCE", "JSON_DROP_MALFORMED", "JSON_MAX_DEPTH", "JSON_MAX_FIELDS",
 		"LOGFMT_FIELDS", "LOGFMT_SOURCE", "REGEX_EXPRESSION", "REGEX_SOURCE",
 		"LEVEL_FIELDS", "LEVEL_NUMERIC_FORMAT", "KEEP_UNKNOWN_LEVEL",
@@ -362,6 +365,7 @@ func (environment lookup) logsProcessing(logs *Logs) error {
 	}
 	settings := &logs.Processing
 	produced := reader.extraction(settings)
+	reader.attributes(settings, produced)
 	reader.levels(settings, produced)
 	reader.timestamp(settings, produced)
 	settings.OutputSource = reader.source("OUTPUT_SOURCE", produced)

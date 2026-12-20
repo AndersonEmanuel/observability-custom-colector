@@ -216,6 +216,7 @@ func testPod(name string, restarts int64, containers ...string) inventory.Pod {
 
 // fastTiming makes every wait of a test short.
 func fastTiming(shipper *Shipper) {
+	shipper.timing.removalGrace = 50 * time.Millisecond
 	shipper.timing.refresh = 5 * time.Millisecond
 	shipper.timing.rotationSlice = 20 * time.Millisecond
 	shipper.timing.forbiddenWait = 20 * time.Millisecond

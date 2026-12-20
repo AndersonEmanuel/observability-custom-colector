@@ -74,7 +74,7 @@ func run(parentContext context.Context, log *slog.Logger) error {
 	var exporter *export.Exporter
 	var selfMetrics *selfmetrics.Registry
 	if settings.SelfMetricsEnabled {
-		selfMetrics = selfmetrics.New(version)
+		selfMetrics = selfmetrics.NewForCluster(version, settings.Cluster)
 	}
 	if settings.Export != nil {
 		// The registry is attached before any worker starts, so that records replayed from a disk
@@ -312,6 +312,7 @@ func newSignals(
 			return nil, err
 		}
 		shipper.SetSelfMetrics(selfMetrics)
+		shipper.SetHealthReporter(healthState.SetLogHealth)
 		if exporter != nil {
 			shipper.SetExporter(exporter)
 		}

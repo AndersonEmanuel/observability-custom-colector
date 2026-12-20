@@ -23,6 +23,7 @@ import (
 
 	"andersonemanuel/log-sentinel-collector/internal/config"
 	"andersonemanuel/log-sentinel-collector/internal/otlp"
+	"andersonemanuel/log-sentinel-collector/internal/selfmetrics"
 )
 
 // logDestination is a memory destination with small, fast settings.
@@ -474,7 +475,11 @@ func TestLokiPushSendsStreamsWithLabelsAndMetadata(t *testing.T) {
 	}
 	defer exporter.Close()
 	request := podLogs("api", `hostile "line" </script>`)
-	request.ResourceLogs[0].ScopeLogs[0].LogRecords[0].SeverityText = "ERROR"
+	record := &request.ResourceLogs[0].ScopeLogs[0].LogRecords[0]
+	record.SeverityText = "ERROR"
+	record.Attributes = []otlp.Attribute{otlp.String("request.id", "42"), otlp.String("host_name", "spoof"), otlp.String("cluster", "spoof")}
+	record.TraceID = "00112233445566778899aabbccddeeff"
+	record.SpanID = "0011223344556677"
 	if err = exporter.SubmitLogs(t.Context(), request); err != nil {
 		t.Fatal(err)
 	}
@@ -500,7 +505,8 @@ func TestLokiPushSendsStreamsWithLabelsAndMetadata(t *testing.T) {
 		t.Fatalf("labels %v", stream.Stream)
 	}
 	metadata, _ := stream.Values[0][2].(map[string]any)
-	if stream.Values[0][0] != "1" || stream.Values[0][1] != `hostile "line" </script>` || metadata["host_name"] != "node-1" || metadata["severity_text"] != "ERROR" {
+	if stream.Values[0][0] != "1" || stream.Values[0][1] != `hostile "line" </script>` || metadata["host_name"] != "node-1" || metadata["severity_text"] != "ERROR" ||
+		metadata["request_id"] != "42" || metadata["cluster"] != nil || metadata["trace_id"] != record.TraceID || metadata["span_id"] != record.SpanID {
 		t.Fatalf("values %v", stream.Values)
 	}
 }
@@ -676,7 +682,7 @@ func TestDiskQueueKeepsRecordsThroughAnOutageLongerThanTheRetries(t *testing.T) 
 	}
 }
 
-func TestSubmitTracesDeliversAndOffersDropAfterClose(t *testing.T) {
+func TestSecuritySubmitTracesRepairsInvalidParentsAndOffersDropAfterClose(t *testing.T) {
 	bodies := make(chan []byte, 2)
 	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		body, _ := io.ReadAll(request.Body)
@@ -684,31 +690,65 @@ func TestSubmitTracesDeliversAndOffersDropAfterClose(t *testing.T) {
 		writer.WriteHeader(http.StatusAccepted)
 	}))
 	defer server.Close()
-	exporter, err := New(config.Export{Destinations: [3][]config.Destination{{}, {logDestination(server.URL)}}}, slog.Default())
+	registry := selfmetrics.New("test")
+	target := logDestination(server.URL)
+	exporter, err := NewWithSelfMetrics(config.Export{Destinations: [3][]config.Destination{{}, {target, target}}}, slog.Default(), registry)
 	if err != nil {
 		t.Fatal(err)
 	}
 	spans := otlp.TracesRequest{ResourceSpans: []otlp.ResourceSpans{{ScopeSpans: []otlp.ScopeSpans{{Spans: []otlp.Span{
-		{TraceID: "00112233445566778899aabbccddeeff", SpanID: "0011223344556677", Name: "checkout"},
+		{TraceID: "00112233445566778899aabbccddeeff", SpanID: "0011223344556677", Name: "root"},
+		{TraceID: "00112233445566778899aabbccddeeff", SpanID: "0011223344556677", ParentSpanID: "0000000000000000", Name: "zero"},
+		{TraceID: "00112233445566778899aabbccddeeff", SpanID: "0011223344556677", ParentSpanID: "NOT-HEX-PARENTID", Name: "nonhex"},
+		{TraceID: "00112233445566778899aabbccddeeff", SpanID: "0011223344556677", ParentSpanID: "1234", Name: "short"},
+		{TraceID: "00112233445566778899aabbccddeeff", SpanID: "0011223344556677", ParentSpanID: "8899aabbccddeeff", Name: "child"},
 		{TraceID: "bad", SpanID: "0011223344556677"},
 	}}}}}}
 	if err = exporter.SubmitTraces(t.Context(), spans); err != nil {
 		t.Fatal(err)
 	}
-	select {
-	case body := <-bodies:
-		if !bytes.Contains(body, []byte("checkout")) {
-			t.Fatal("span missing")
+	for range 2 {
+		select {
+		case body := <-bodies:
+			resources := fieldsWithNumber(t, validateOTLPMessage(t, "ExportTraceServiceRequest", body), 1)
+			scopes := fieldsWithNumber(t, validateOTLPMessage(t, "ResourceSpans", resources[0].value), 2)
+			encoded := fieldsWithNumber(t, validateOTLPMessage(t, "ScopeSpans", scopes[0].value), 2)
+			if len(encoded) != 5 {
+				t.Fatalf("exported %d spans, want 5", len(encoded))
+			}
+			parents := 0
+			for _, entry := range encoded {
+				fields := validateOTLPMessage(t, "Span", entry.value)
+				name := string(fieldsWithNumber(t, fields, 5)[0].value)
+				for _, field := range fields {
+					if field.number == 4 {
+						parents++
+						if name != "child" || !bytes.Equal(field.value, []byte{0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff}) {
+							t.Errorf("unexpected parent on %s: %x", name, field.value)
+						}
+					}
+				}
+			}
+			if parents != 1 {
+				t.Fatalf("exported %d parents, want 1", parents)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("nothing delivered")
 		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("nothing delivered")
+	}
+	var output strings.Builder
+	if err := registry.Render(&output); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(output.String(), "log_sentinel_collector_trace_spans_repaired_total{reason=\"invalid_parent\"} 3\n") {
+		t.Fatal("parent repairs were not counted once per span")
 	}
 	if err = exporter.SubmitLogs(t.Context(), podLogs("api", "no log destination")); err != nil {
 		t.Fatal(err)
 	}
 	exporter.Close()
 	exporter.OfferTraces(spans)
-	if dropped(exporter.destinations[1][0], reasonClosed) != 1 {
+	if dropped(exporter.destinations[1][0], reasonClosed) != 5 {
 		t.Fatal("an offer after Close was not counted")
 	}
 }

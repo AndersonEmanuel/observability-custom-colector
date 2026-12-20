@@ -59,6 +59,7 @@ var descriptors = indexDescriptors([]Descriptor{
 	{"collection_duration_seconds", "Duration of the last sampling cycle.", Gauge, nil},
 	{"cycles_total", "Sampling cycles, by result.", Counter, []string{"result"}},
 	{"trace_spans_received_total", "Trace spans, by result.", Counter, []string{"result"}},
+	{"trace_spans_repaired_total", "Trace spans repaired, by reason.", Counter, []string{"reason"}},
 	{"trace_spans_sampled_out_total", "Trace spans left out by sampling.", Counter, nil},
 	{"trace_requests_refused_total", "Trace requests not accepted, by reason.", Counter, []string{"reason"}},
 	{"trace_batches_sent_total", "Trace batches sent, by what triggered them.", Counter, []string{"trigger"}},
@@ -135,7 +136,7 @@ var labelValues = map[string][]string{
 	"reason": {"forbidden", "not_found", "closed", "queue_full", "request_failed", "canceled", "rejected", "corrupt", "disk_error",
 		"expired", "absent", "invalid_quantity", "source_unavailable", "stale", "capacity", "malformed",
 		// traces: why a request was refused
-		"unknown_sender", "namespace_not_allowed", "busy", "pending_limit", "not_admitted", "memory_limit",
+		"unknown_sender", "namespace_not_allowed", "busy", "pending_limit", "not_admitted", "memory_limit", "invalid_parent",
 		// logs: why processing dropped a record
 		"profile", "level", "drop_rule", "sampling", "limit", "empty"},
 	"result":  {"success", "failure", "received", "invalid", "sent", "filtered", "dropped", "kept", "truncated", "partial"},
@@ -147,7 +148,7 @@ var labelValues = map[string][]string{
 	"operation": {"list", "watch"},
 	"type":      {"added", "modified", "deleted", "bookmark", "error"},
 	"mode":      {"watch", "poll"},
-	"component": {"configuration", "discovery", "usage_collection", "metrics_delivery", "log_streaming",
+	"component": {"configuration", "discovery", "usage_collection", "metrics_delivery", "logs", "log_streaming",
 		"trace_receiver", "central_delivery"},
 }
 
@@ -163,12 +164,23 @@ type Registry struct {
 	counters map[string]*counter
 	series   int
 	version  string
+	cluster  string
 	rejected atomic.Uint64
 }
 
 // New creates an enabled registry. The version is only emitted in build_info.
 func New(version string) *Registry {
-	return &Registry{counters: map[string]*counter{}, version: version}
+	return NewForCluster(version, "")
+}
+
+// NewForCluster attaches the configured cluster name to every sample.
+func NewForCluster(version, cluster string) *Registry {
+	return &Registry{counters: map[string]*counter{}, version: version, cluster: cluster}
+}
+
+// Cluster returns the configured cluster name for supplemental self metrics.
+func (registry *Registry) Cluster() string {
+	return registry.cluster
 }
 
 func key(name string, labels []Label) string {
@@ -248,7 +260,16 @@ func (registry *Registry) Samples() []Sample {
 	result = append(result, runtimeSamples()...)
 	result = append(result, Sample{"build_info", []Label{{"version", registry.version}}, 1})
 	sort.SliceStable(result, func(first, second int) bool { return result[first].Name < result[second].Name })
-	return result
+	return registry.withCluster(result)
+}
+
+func (registry *Registry) withCluster(samples []Sample) []Sample {
+	if registry.cluster != "" {
+		for index := range samples {
+			samples[index].Labels = append(samples[index].Labels, Label{"cluster", registry.cluster})
+		}
+	}
+	return samples
 }
 
 // copySeries copies the registered series, sorted by key, with the rejection count.
@@ -277,10 +298,10 @@ func (registry *Registry) Render(writer io.Writer) error {
 	items := registry.copySeries()
 	items = append(items, Sample{"build_info", []Label{{"version", registry.version}, {"goversion", runtime.Version()}}, 1})
 	sort.SliceStable(items, func(first, second int) bool { return items[first].Name < items[second].Name })
-	if err := renderFamilies(writer, metricPrefix, items); err != nil {
+	if err := renderFamilies(writer, metricPrefix, registry.withCluster(items)); err != nil {
 		return err
 	}
-	return renderFamilies(writer, "", runtimeSamples())
+	return renderFamilies(writer, "", registry.withCluster(runtimeSamples()))
 }
 
 func renderFamilies(writer io.Writer, prefix string, items []Sample) error {

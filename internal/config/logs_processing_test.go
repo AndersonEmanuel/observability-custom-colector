@@ -200,3 +200,21 @@ func merge(first, second map[string]string) map[string]string {
 	maps.Copy(result, second)
 	return result
 }
+
+func TestSecurityLogAttributeSettings(t *testing.T) {
+	settings, err := loadMap(logsEnvironment(map[string]string{"COLLECTOR_LOGS_JSON_FIELDS": "user", "COLLECTOR_LOGS_ATTRIBUTES": "user.id=user", "COLLECTOR_LOGS_STATIC_ATTRIBUTES": "region=west"}))
+	if err != nil || settings.Logs.Processing.Attributes[0].Name != "user.id" || settings.Logs.Processing.StaticAttributes[0].Source != "west" {
+		t.Fatal("valid attribute settings refused")
+	}
+	for variable, values := range map[string][]string{
+		"COLLECTOR_LOGS_STATIC_ATTRIBUTES": {"service.name=spoof", "k8s_pod_name=spoof", "a", "a=bad\nvalue", "a=" + strings.Repeat("a", 513), "a=x,a=y"},
+		"COLLECTOR_LOGS_ATTRIBUTES":        {"bad name=user", "name=missing", "service.name=user", strings.Repeat("a", 65) + "=user"},
+	} {
+		for _, value := range values {
+			_, err := loadMap(logsEnvironment(map[string]string{"COLLECTOR_LOGS_JSON_FIELDS": "user", variable: value}))
+			if err == nil || !strings.Contains(err.Error(), variable) || strings.Contains(err.Error(), "spoof") {
+				t.Fatal("unsafe setting or error")
+			}
+		}
+	}
+}

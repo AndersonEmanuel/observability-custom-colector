@@ -293,12 +293,27 @@ func (target *destination) lokiChunks(builder *fragmentBuilder, shard int, group
 		}
 		entry := []any{strconv.FormatInt(timestamp, 10), record.Body.StringValue}
 		entryMetadata := metadata
-		if record.SeverityText != "" {
-			entryMetadata = make(map[string]string, len(metadata)+1)
+		if record.SeverityText != "" || len(record.Attributes) > 0 || record.TraceID != "" || record.SpanID != "" {
+			entryMetadata = make(map[string]string, len(metadata)+len(record.Attributes)+3)
 			for key, value := range metadata {
 				entryMetadata[key] = value
 			}
-			entryMetadata["severity_text"] = record.SeverityText
+			for _, attribute := range record.Attributes {
+				key := lokiLabelName(attribute.Key)
+				_, indexed := labels[key]
+				if _, present := entryMetadata[key]; !indexed && !present {
+					entryMetadata[key] = attribute.Value.StringValue
+				}
+			}
+			if record.SeverityText != "" {
+				entryMetadata["severity_text"] = record.SeverityText
+			}
+			if record.TraceID != "" {
+				entryMetadata["trace_id"] = record.TraceID
+			}
+			if record.SpanID != "" {
+				entryMetadata["span_id"] = record.SpanID
+			}
 		}
 		if len(entryMetadata) > 0 {
 			entry = append(entry, entryMetadata)
@@ -319,8 +334,9 @@ func (target *destination) lokiChunks(builder *fragmentBuilder, shard int, group
 }
 
 // traceFragments encodes traces for one destination, split by shard and size.
-func (target *destination) traceFragments(value otlp.TracesRequest) ([]planned, int) {
+func (target *destination) traceFragments(value otlp.TracesRequest) ([]planned, int, int) {
 	builder := newFragmentBuilder(target.fragmentLimit, 0, len(target.shards), false)
+	repaired := 0
 	positions := map[string]int{}
 	type traceGroup struct {
 		resource []otlp.Attribute
@@ -337,7 +353,11 @@ func (target *destination) traceFragments(value otlp.TracesRequest) ([]planned, 
 		}
 		for _, scope := range resourceSpans.ScopeSpans {
 			for _, span := range scope.Spans {
-				if encoded, ok := encodeSpan(span); ok {
+				encoded, invalidParent := encodeSpan(span)
+				if invalidParent {
+					repaired++
+				}
+				if encoded != nil {
 					groups[position].spans = append(groups[position].spans, message(2, encoded))
 				}
 			}
@@ -353,7 +373,7 @@ func (target *destination) traceFragments(value otlp.TracesRequest) ([]planned, 
 			builder.add(shard, message(1, resourceField, message(2, items...)), len(items))
 		})
 	}
-	return builder.finish(), builder.tooLarge
+	return builder.finish(), builder.tooLarge, repaired
 }
 
 // requestBody joins the fragments of a batch into one request.

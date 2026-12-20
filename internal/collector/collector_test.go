@@ -407,7 +407,7 @@ func TestInventoryKeepsOnlyAddressesThatIdentifyAPod(t *testing.T) {
 		}
 	}
 	first := pods.Pods()[0]
-	if len(pods.Pods()) != 4 || first.Workload != "web" || first.WorkloadKind != "DeploymentConfig" || len(first.Containers) != 1 {
+	if len(pods.Pods()) != 5 || !pods.Pods()[1].Containers[0].Terminated || first.Workload != "web" || first.WorkloadKind != "DeploymentConfig" || len(first.Containers) != 1 {
 		t.Errorf("got %+v", pods.Pods())
 	}
 }
@@ -429,5 +429,25 @@ func TestInventoryCopiesPodsAndNestedSlices(t *testing.T) {
 	result[0].Containers[0].Name = "changed"
 	if got, ok := pods.ByAddress(address); !ok || got.Name != "before" || got.Containers[0].Name != "app" {
 		t.Fatalf("result mutation changed inventory: %+v, %v", got, ok)
+	}
+}
+
+func TestInventoryPublishesJobAndAllStartedContainerKinds(t *testing.T) {
+	pod := parse[kube.Pod](t, `{"metadata":{"name":"job-1","namespace":"shop","uid":"job-uid","ownerReferences":[{"kind":"Job","name":"job","controller":true}]},
+	"status":{"phase":"Succeeded","podIPs":[{"ip":"10.0.0.7"}],
+	"containerStatuses":[{"name":"job","state":{"terminated":{"exitCode":0}}}],
+	"initContainerStatuses":[{"name":"setup","state":{"terminated":{}}}],
+	"ephemeralContainerStatuses":[{"name":"debug","state":{"running":{}}},{"name":"pending","state":{"waiting":{}}}]}}`)
+	for _, phase := range []string{"Succeeded", "Failed", "Running"} {
+		pod.Status.Phase = phase
+		result := inventoryOf("prod-a", kube.Snapshot{Pods: []kube.Pod{pod}})
+		if len(result) != 1 || len(result[0].Containers) != 3 {
+			t.Fatal("missing container statuses")
+		}
+		item := result[0]
+		if item.WorkloadKind != "Job" || !item.Containers[0].Terminated || item.Containers[1].Name != "setup" || !item.Containers[1].Terminated ||
+			item.Containers[2].Name != "debug" || item.Containers[2].Terminated != (phase != "Running") || (len(item.Addresses) > 0) != (phase == "Running") {
+			t.Fatal("wrong state or trace address for", phase)
+		}
 	}
 }

@@ -133,7 +133,8 @@ func one(t *testing.T, fields []wireField, number, wire uint64) wireField {
 }
 
 func TestProtobufUsesOTLPFieldNumbersAndWireTypes(t *testing.T) {
-	logs := encodeLogs(otlp.LogsRequest{ResourceLogs: []otlp.ResourceLogs{{Resource: otlp.Resource{Attributes: []otlp.Attribute{otlp.String("k8s.cluster.name", "c")}}, ScopeLogs: []otlp.ScopeLogs{{LogRecords: []otlp.LogRecord{{TimeUnixNano: 7, SeverityNumber: 17, SeverityText: "ERROR", Body: otlp.Value{StringValue: "x"}}}}}}}})
+	logs := encodeLogs(otlp.LogsRequest{ResourceLogs: []otlp.ResourceLogs{{Resource: otlp.Resource{Attributes: []otlp.Attribute{otlp.String("k8s.cluster.name", "c")}}, ScopeLogs: []otlp.ScopeLogs{{LogRecords: []otlp.LogRecord{{TimeUnixNano: 7, SeverityNumber: 17, SeverityText: "ERROR", Body: otlp.Value{StringValue: "x"},
+		Attributes: []otlp.Attribute{otlp.String("request.id", "42")}, TraceID: "00112233445566778899aabbccddeeff", SpanID: "0011223344556677"}}}}}}})
 	root, _ := readWire(logs)
 	rl := one(t, root, 1, 2)
 	rlf, _ := readWire(rl.value)
@@ -143,6 +144,13 @@ func TestProtobufUsesOTLPFieldNumbersAndWireTypes(t *testing.T) {
 	lr := one(t, slf, 2, 2)
 	lrf, _ := readWire(lr.value)
 	one(t, lrf, 1, 1)
+	attributeFields, _ := readWire(field(t, lrf, 6).value)
+	valueFields, _ := readWire(field(t, attributeFields, 2).value)
+	if text(t, attributeFields, 1) != "request.id" || text(t, valueFields, 1) != "42" ||
+		text(t, lrf, 9) != "\x00\x11\x22\x33\x44\x55\x66\x77\x88\x99\xaa\xbb\xcc\xdd\xee\xff" ||
+		text(t, lrf, 10) != "\x00\x11\x22\x33\x44\x55\x66\x77" {
+		t.Fatal("invalid OTLP log attributes or correlation IDs")
+	}
 	if number, text := one(t, lrf, 2, 0).fixed, string(one(t, lrf, 3, 2).value); number != 17 || text != "ERROR" {
 		t.Errorf("severity %d %q", number, text)
 	}

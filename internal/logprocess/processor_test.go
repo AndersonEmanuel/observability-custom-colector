@@ -1,10 +1,13 @@
 package logprocess
 
 import (
+	"encoding/json"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"andersonemanuel/log-sentinel-collector/internal/config"
 	"andersonemanuel/log-sentinel-collector/internal/otlp"
@@ -513,6 +516,79 @@ func TestSecurityLogfmtAndRegexInputs(t *testing.T) {
 	for _, item := range output {
 		if len(item.Body.StringValue) > 16*1024 || strings.ContainsRune(item.Body.StringValue, 0x1b) {
 			t.Fatal("unbounded or uncleaned body")
+		}
+	}
+}
+
+func TestLogAttributeProjectionAndCorrelation(t *testing.T) {
+	settings := defaults()
+	settings.JSON.Fields = []config.FieldMapping{{Name: "user", Source: "user"}, {Name: "trace_id", Source: "trace"}, {Name: "spanId", Source: "span"}, {Name: "message", Source: "msg"}}
+	settings.OutputSource = "message"
+	settings.StaticAttributes = []config.FieldMapping{{Name: "team", Source: "shop"}}
+	settings.Attributes = []config.FieldMapping{{Name: "user.id", Source: "user"}}
+	output := New(settings).Process([]otlp.LogRecord{record(`{"user":42,"trace":"00112233445566778899AABBCCDDEEFF","span":"ffeeddccbbaa9988","msg":"paid"}`), record("plain")}, shopResource)
+	first := output[0]
+	if len(first.Attributes) != 2 || first.Attributes[0] != otlp.String("team", "shop") || first.Attributes[1] != otlp.String("user.id", "42") || first.Body.StringValue != "paid" {
+		t.Fatal("wrong attribute projection")
+	}
+	encoded, err := json.Marshal(first)
+	if err != nil || !strings.Contains(string(encoded), `"traceId":"00112233445566778899aabbccddeeff"`) || !strings.Contains(string(encoded), `"spanId":"ffeeddccbbaa9988"`) {
+		t.Fatal("wrong JSON correlation")
+	}
+	if len(output[1].Attributes) != 1 || output[1].TraceID != "" || output[1].SpanID != "" {
+		t.Fatal("attributes carried over")
+	}
+}
+
+func TestSecurityLogAttributesAndInvalidCorrelation(t *testing.T) {
+	settings := defaults()
+	for _, name := range []string{"service.name", "service_name", "k8s.pod.name", "log_sentinel.workload", "tenant", "bad\nkey", strings.Repeat("a", 100000), "region"} {
+		settings.JSON.Fields = append(settings.JSON.Fields, config.FieldMapping{Name: name, Source: "fake"})
+	}
+	settings.JSON.Fields = append(settings.JSON.Fields, config.FieldMapping{Name: "message", Source: "msg"}, config.FieldMapping{Name: "note", Source: "note"}, config.FieldMapping{Name: "alias", Source: "password"}, config.FieldMapping{Name: "trace_id", Source: "trace"}, config.FieldMapping{Name: "span_id", Source: "span"})
+	settings.OutputSource = "message"
+	settings.Redactions = []*regexp.Regexp{regexp.MustCompile("secretword")}
+	resource := otlp.Resource{Attributes: []otlp.Attribute{otlp.String("region", "trusted")}}
+	processor := New(settings)
+	for _, trace := range []string{"short", "00000000000000000000000000000000", "g0112233445566778899aabbccddeeff"} {
+		input := record(`{"fake":"spoof","trace":"` + trace + `","span":"0000000000000000","msg":"ok","note":"x\u0001\n\u202e secretword a\u0040b.io","password":"hunter2"}`)
+		output := processor.Process([]otlp.LogRecord{input}, resource)[0]
+		encoded, _ := json.Marshal(output)
+		if len(output.Attributes) != 3 || output.TraceID != "" || output.SpanID != "" || !strings.Contains(string(encoded), "[EMAIL]") {
+			t.Fatal("invalid correlation or missing masking")
+		}
+		for _, word := range []string{"spoof", "secretword", "hunter2", "trace_id", "span_id", "traceId", "spanId", `\n`, `\u0001`, "\u202e"} {
+			if strings.Contains(string(encoded), word) {
+				t.Fatal("untrusted data in metadata")
+			}
+		}
+	}
+}
+
+func TestSecurityLogAttributeBounds(t *testing.T) {
+	settings := defaults()
+	for index := range 20 {
+		name := "field" + strconv.Itoa(index)
+		settings.JSON.Fields = append(settings.JSON.Fields, config.FieldMapping{Name: name, Source: name})
+	}
+	processor := New(settings)
+	for _, value := range []string{"a", strings.Repeat("界", 200)} {
+		fields := map[string]string{}
+		for _, mapping := range settings.JSON.Fields {
+			fields[mapping.Name] = value
+		}
+		body, _ := json.Marshal(fields)
+		output := processor.Process([]otlp.LogRecord{record(string(body))}, shopResource)[0]
+		total := 0
+		for _, attribute := range output.Attributes {
+			text := attribute.Value.StringValue
+			if !utf8.ValidString(text) || len(text) > 512 {
+				t.Fatal("invalid attribute truncation")
+			}
+			total += len(text) + len(attribute.Key)
+		}
+		if total > 2048 || len(output.Attributes) > 16 || len(output.Attributes) == 0 || value == "a" && len(output.Attributes) != 16 {
+			t.Fatal("attribute bounds")
 		}
 	}
 }

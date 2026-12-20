@@ -68,27 +68,33 @@ func observe(
 	return samples, statuses, skipped
 }
 
-// inventoryOf keeps the running pods with valid names. A finished pod is left out because its
-// address may already belong to another one; a pod on the host network has the node's address.
+// inventoryOf keeps finished containers for logs. Finished pods and host network pods
+// cannot identify a trace sender by address.
 func inventoryOf(cluster string, state kube.Snapshot) []inventory.Pod {
 	result := make([]inventory.Pod, 0, len(state.Pods))
 	for _, pod := range state.Pods {
 		kind, workload := state.Owners.Owner(pod.Metadata)
 		finished := pod.Status.Phase == "Succeeded" || pod.Status.Phase == "Failed"
-		if finished || !identityOf(cluster, pod, state.Owners).Valid() {
+		if !identityOf(cluster, pod, state.Owners).Valid() {
 			continue
 		}
 		item := inventory.Pod{
 			Namespace: pod.Metadata.Namespace, Name: pod.Metadata.Name, UID: pod.Metadata.UID,
 			Workload: workload, WorkloadKind: kind,
 		}
-		for _, status := range pod.Status.ContainerStatuses {
-			if telemetry.ValidName(status.Name) {
-				item.Containers = append(item.Containers,
-					inventory.Container{Name: status.Name, Restarts: status.RestartCount})
+		for _, statuses := range [][]kube.ContainerStatus{
+			pod.Status.ContainerStatuses, pod.Status.InitContainerStatuses, pod.Status.EphemeralContainerStatuses,
+		} {
+			for _, status := range statuses {
+				if telemetry.ValidName(status.Name) && status.State.Waiting == nil {
+					item.Containers = append(item.Containers, inventory.Container{
+						Name: status.Name, Restarts: status.RestartCount,
+						Terminated: finished || status.State.Terminated != nil,
+					})
+				}
 			}
 		}
-		if !pod.Spec.HostNetwork {
+		if !finished && !pod.Spec.HostNetwork {
 			for _, entry := range pod.Status.PodIPs {
 				if address, err := netip.ParseAddr(entry.IP); err == nil {
 					item.Addresses = append(item.Addresses, address.Unmap())

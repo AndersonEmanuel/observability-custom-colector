@@ -1,7 +1,7 @@
 // Package logship streams the container logs of the chosen namespaces and sends them as OTLP.
 //
-// Like Grafana Alloy's loki.source.kubernetes, every container has one long-lived follow request
-// (kube.LogRequest.Follow). Its lines go through a bounded queue to one batcher, which sends a
+// Like Grafana Alloy's loki.source.kubernetes, running containers have long-lived follow requests.
+// Terminated runs drain to EOF. Their lines go through a bounded queue to one batcher, which sends a
 // batch at COLLECTOR_LOGS_MAX_SIZE or after 1 second, as loki.write does. A full queue stops the
 // readers instead of dropping lines: the kubelet's log files are the buffer. The position of a
 // container is committed only when the destinations have its lines, and can be kept in a file.
@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"andersonemanuel/log-sentinel-collector/internal/config"
@@ -79,15 +80,16 @@ const (
 
 // timing holds the durations; tests shorten them.
 type timing struct {
-	refresh, rotationSlice, forbiddenWait, goneWait  time.Duration
-	backoffMinimum, backoffMaximum                   time.Duration
-	deliveryBackoffMinimum, deliveryBackoffMaximum   time.Duration
-	batchWait, multilineWait, streamMaxAge, drainMax time.Duration
-	positionsSync, rotationMinimumGap                time.Duration
+	removalGrace, refresh, rotationSlice, forbiddenWait, goneWait time.Duration
+	backoffMinimum, backoffMaximum                                time.Duration
+	deliveryBackoffMinimum, deliveryBackoffMaximum                time.Duration
+	batchWait, multilineWait, streamMaxAge, drainMax              time.Duration
+	positionsSync, rotationMinimumGap                             time.Duration
 }
 
 // pipeline is what the workers, the manager and the batcher share.
 type pipeline struct {
+	opens     atomic.Uint64
 	source    Source
 	queue     chan batchItem
 	budget    *budget
@@ -165,6 +167,7 @@ type Shipper struct {
 	exporter          export.Sink
 	submitter         LogSubmitter
 	processor         Processor
+	reportHealth      func(reason string, unavailable bool)
 	selfMetrics       *selfmetrics.Registry
 	log               *slog.Logger
 	store             *positionStore
@@ -195,7 +198,7 @@ func New(
 		minLevel: settings.MinLevel, maxBatchBytes: maxBatchBytes, settings: normalized, pods: pods, source: source,
 		transport: transport, processor: keepRecords{}, log: log, store: store,
 		timing: timing{
-			refresh: 5 * time.Second, rotationSlice: 30 * time.Second, forbiddenWait: time.Minute, goneWait: 10 * time.Second,
+			removalGrace: 15 * time.Second, refresh: 5 * time.Second, rotationSlice: 30 * time.Second, forbiddenWait: time.Minute, goneWait: 10 * time.Second,
 			backoffMinimum: 10 * time.Millisecond, backoffMaximum: time.Minute,
 			deliveryBackoffMinimum: 500 * time.Millisecond, deliveryBackoffMaximum: 30 * time.Second,
 			batchWait: time.Second, multilineWait: normalized.MultilineMaxWait, streamMaxAge: normalized.StreamMaxAge,
@@ -259,6 +262,11 @@ func (shipper *Shipper) SetProcessor(processor Processor) {
 		processor = keepRecords{}
 	}
 	shipper.processor = processor
+}
+
+// SetHealthReporter connects the log source to component health before Run starts.
+func (shipper *Shipper) SetHealthReporter(report func(reason string, unavailable bool)) {
+	shipper.reportHealth = report
 }
 
 // SetSelfMetrics connects log counters to the local registry.

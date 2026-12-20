@@ -22,7 +22,8 @@ const (
 	maxHeaderBytes    = 16 << 10
 	readHeaderTimeout = 5 * time.Second
 	// maxRequests bounds the requests served at once; /metrics renders the whole registry.
-	maxRequests = 8
+	maxRequests    = 8
+	logOutageLimit = 2 * time.Minute
 )
 
 // reasonPattern is the shape of a component reason: a fixed word written by the collector.
@@ -35,14 +36,15 @@ type component struct {
 
 // State records only local collector progress.
 type State struct {
-	started    time.Time
-	first      atomic.Bool
-	last       atomic.Int64
-	traces     atomic.Bool
-	metrics    *selfmetrics.Registry
-	mutex      sync.Mutex
-	components map[string]component
-	readyCheck func() bool
+	started              time.Time
+	first                atomic.Bool
+	last                 atomic.Int64
+	traces               atomic.Bool
+	logsUnavailableSince atomic.Int64
+	metrics              *selfmetrics.Registry
+	mutex                sync.Mutex
+	components           map[string]component
+	readyCheck           func() bool
 	// writers add their own families to /metrics after the registry, such as the delivery metrics.
 	writers []func(io.Writer) error
 }
@@ -93,6 +95,24 @@ func (state *State) SetComponent(name string, healthy bool, reason string) {
 	}
 }
 
+// SetLogHealth records partial failures separately from a continuous total outage.
+func (state *State) SetLogHealth(reason string, unavailable bool) {
+	if unavailable {
+		state.logsUnavailableSince.CompareAndSwap(0, time.Now().UnixNano())
+		if reason == "ok" && state.logOutage() {
+			reason = "unavailable"
+		}
+	} else {
+		state.logsUnavailableSince.Store(0)
+	}
+	state.SetComponent("logs", reason == "ok", reason)
+}
+
+func (state *State) logOutage() bool {
+	since := state.logsUnavailableSince.Load()
+	return since != 0 && time.Since(time.Unix(0, since)) >= logOutageLimit
+}
+
 // SetTraceServing records whether the trace receiver is accepting requests.
 func (state *State) SetTraceServing(serving bool) { state.traces.Store(serving) }
 
@@ -105,7 +125,7 @@ func (state *State) live(interval time.Duration) bool {
 }
 
 func (state *State) ready(tracesEnabled bool) bool {
-	if tracesEnabled && !state.traces.Load() {
+	if state.logOutage() || tracesEnabled && !state.traces.Load() {
 		return false
 	}
 	if state.readyCheck != nil {
@@ -202,6 +222,12 @@ func (server *Server) ServeHTTP(writer http.ResponseWriter, request *http.Reques
 		healthy = server.state.live(server.interval)
 	case "/readyz", "/-/ready":
 		healthy = server.state.ready(server.tracesEnabled)
+		if _, detail := server.state.healthy(); detail != "ok" {
+			body = "not ready\n" + detail
+			if healthy {
+				body = "ok\n" + detail
+			}
+		}
 	case "/-/healthy":
 		healthy, body = server.state.healthy()
 	case "/metrics":

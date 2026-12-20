@@ -196,7 +196,7 @@ func TestSecurityOfferPointsBoundsHostileLabelsAndValues(t *testing.T) {
 
 func TestOfferMetricsLeavesTheSelfMetricsToTheirWorker(t *testing.T) {
 	exporter, bodies := metricsCapture(t, 1<<20)
-	registry := selfmetrics.New("test")
+	registry := selfmetrics.NewForCluster("test-version", "prod-east")
 	registry.Set("cycle_duration_seconds", 0.3)
 	exporter.SetSelfMetrics(registry)
 	exporter.OfferMetricsAndWorkloads([]telemetry.MetricSample{usage("api", 0, 10, 0)},
@@ -205,7 +205,25 @@ func TestOfferMetricsLeavesTheSelfMetricsToTheirWorker(t *testing.T) {
 		t.Fatal("the metrics cycle carried the self metrics")
 	}
 	exporter.OfferSelfMetrics(registry.Samples())
-	if body := receive(t, bodies); bytes.Count(body, []byte("log_sentinel_collector_cycle_duration_seconds")) != 1 {
+	body := receive(t, bodies)
+	if bytes.Count(body, []byte("log_sentinel_collector_cycle_duration_seconds")) != 1 {
 		t.Fatal("the self metrics were not sent once")
 	}
+	for _, point := range decodePoints(t, body) {
+		if point.labels["cluster"] != "prod-east" {
+			t.Errorf("%s has no configured cluster label", point.family)
+		}
+	}
+	resourceMetrics := readWireMust(t, body)[0]
+	resource := field(t, readWireMust(t, resourceMetrics.value), 1)
+	for _, pair := range readWireMust(t, resource.value) {
+		parts := readWireMust(t, pair.value)
+		if text(t, parts, 1) == "service.version" {
+			if version := text(t, readWireMust(t, field(t, parts, 2).value), 1); version != "test-version" {
+				t.Fatalf("resource service.version = %q", version)
+			}
+			return
+		}
+	}
+	t.Fatal("resource service.version missing")
 }

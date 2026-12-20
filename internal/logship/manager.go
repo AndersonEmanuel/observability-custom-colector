@@ -52,10 +52,11 @@ func validUID(value string) bool {
 
 // running is a worker as the manager sees it.
 type running struct {
-	worker   *worker
-	cancel   context.CancelFunc
-	started  time.Time
-	stopping bool
+	worker    *worker
+	cancel    context.CancelFunc
+	started   time.Time
+	stopping  bool
+	removedAt time.Time
 }
 
 type completion struct {
@@ -79,6 +80,8 @@ type manager struct {
 	served    map[string]time.Time
 	completed chan completion
 	warned    time.Time
+	lastOpens uint64
+	overflow  bool
 }
 
 func newManager(shipper *Shipper, pipeline *pipeline) *manager {
@@ -126,6 +129,7 @@ func (manager *manager) discover() {
 	targets := map[string]*target{}
 	order := make([]string, 0, len(manager.order))
 	ambiguous := map[string]bool{}
+	var completedIDs []string
 	invalid, overflow := 0, 0
 	for _, pod := range shipper.pods.Pods() {
 		if !slices.Contains(shipper.namespaces, pod.Namespace) || excluded(pod.Name, shipper.excludePods) {
@@ -152,6 +156,16 @@ func (manager *manager) discover() {
 				invalid++
 				continue
 			}
+			// Committed runs need only a position. They must not crowd live streams
+			// out of the target limit while old Job pods remain in discovery.
+			if container.Terminated && manager.active[id] == nil {
+				if saved, known := shipper.store.get(id); known && saved.finished && saved.restarts == container.Restarts {
+					if len(completedIDs) < maxPositions {
+						completedIDs = append(completedIDs, id)
+					}
+					continue
+				}
+			}
 			if len(order) >= maxTargets {
 				overflow++
 				continue
@@ -162,9 +176,11 @@ func (manager *manager) discover() {
 	}
 	order = slices.DeleteFunc(order, func(id string) bool { return ambiguous[id] })
 	manager.targets, manager.order = targets, order
+	shipper.store.touch(completedIDs)
 	if invalid > 0 {
 		manager.pipeline.count("log_targets_invalid_total", uint64(invalid)) // #nosec G115 -- positive
 	}
+	manager.overflow = overflow > 0
 	if overflow > 0 {
 		manager.pipeline.count("log_targets_skipped_total", uint64(overflow)) // #nosec G115 -- positive
 	}
@@ -176,7 +192,7 @@ func (manager *manager) newTarget(id string, pod inventory.Pod, container invent
 	resource := otlp.Resource{Attributes: attributes}
 	return &target{
 		id: id, pod: pod, container: container, resource: resource, encodedSize: resourceSize(resource),
-		revision: pod.Name + "\x00" + pod.Workload + "\x00" + pod.WorkloadKind + "\x00" + strconv.FormatInt(container.Restarts, 10),
+		revision: pod.Name + "\x00" + pod.Workload + "\x00" + pod.WorkloadKind + "\x00" + strconv.FormatInt(container.Restarts, 10) + "\x00" + strconv.FormatBool(container.Terminated),
 	}
 }
 
@@ -202,8 +218,22 @@ func (manager *manager) reconcile(runContext context.Context) {
 	// A container that disappeared or changed (a restart, another workload) gets a new worker
 	// once the old one has handed over its last record.
 	for id, current := range manager.active {
-		if found := manager.targets[id]; found == nil || found.revision != current.worker.target.revision {
+		found := manager.targets[id]
+		if found == nil && current.worker.open.Load() {
+			// Drain only the existing response. Reopening by name could read a replacement pod.
+			if current.removedAt.IsZero() {
+				current.removedAt = now
+				current.worker.removed.Store(true)
+			}
+			if now.Sub(current.removedAt) < manager.pipeline.timing.removalGrace {
+				continue
+			}
+		}
+		if found == nil || found.revision != current.worker.target.revision {
 			manager.stop(current)
+		} else {
+			current.removedAt = time.Time{}
+			current.worker.removed.Store(false)
 		}
 	}
 	manager.rotate(now)
@@ -219,11 +249,18 @@ func (manager *manager) stop(current *running) {
 	}
 }
 
+// finished also covers the interval between the worker handing off EOF and the
+// batcher committing it. The next discovery omits committed runs.
+func (manager *manager) finished(identifier string) bool {
+	saved := manager.live[identifier]
+	return saved.finished && saved.restarts == manager.targets[identifier].container.Restarts
+}
+
 // waiting lists the containers without a worker, never read or least recently read first.
 func (manager *manager) waiting(now time.Time) []string {
 	var result []string
 	for _, id := range manager.order {
-		if manager.active[id] == nil && !now.Before(manager.cooldown[id]) {
+		if manager.active[id] == nil && !manager.finished(id) && !now.Before(manager.cooldown[id]) {
 			result = append(result, id)
 		}
 	}
@@ -243,7 +280,7 @@ func (manager *manager) rotate(now time.Time) {
 	}
 	var candidates []*running
 	for _, current := range manager.active {
-		if !current.stopping && now.Sub(current.started) >= manager.pipeline.timing.rotationSlice {
+		if !current.stopping && current.removedAt.IsZero() && now.Sub(current.started) >= manager.pipeline.timing.rotationSlice {
 			candidates = append(candidates, current)
 		}
 	}
@@ -314,15 +351,35 @@ func (manager *manager) retire(done completion) {
 
 func (manager *manager) report() {
 	open, lag := 0, int64(0)
+	reconnecting := false
 	for _, current := range manager.active {
+		if current.worker.failures.Load() >= 3 && !current.worker.open.Load() {
+			reconnecting = true
+		}
 		if current.worker.open.Load() {
 			open++
 			lag = max(lag, current.worker.lagSeconds.Load())
 		}
 	}
 	pipeline := manager.pipeline
+	waiting := len(manager.waiting(time.Now()))
+	if report := manager.shipper.reportHealth; report != nil {
+		reason := "ok"
+		switch {
+		case len(manager.forbidden) > 0:
+			reason = "forbidden"
+		case reconnecting || len(manager.cooldown) > 0:
+			reason = "reconnecting"
+		case manager.overflow || waiting > 0 && len(manager.active) >= manager.shipper.settings.MaxStreams:
+			reason = "stream_limit"
+		}
+		opens := pipeline.opens.Load()
+		demand := waiting > 0 || len(manager.cooldown) > 0 || len(manager.active) > 0
+		report(reason, demand && open == 0 && opens == manager.lastOpens)
+		manager.lastOpens = opens
+	}
 	pipeline.gauge("log_targets_discovered", len(manager.order))
-	pipeline.gauge("log_targets_waiting", len(manager.waiting(time.Now())))
+	pipeline.gauge("log_targets_waiting", waiting)
 	pipeline.gauge("log_streams_open", open)
 	pipeline.gauge("log_streams_forbidden", len(manager.forbidden))
 	pipeline.gauge("log_source_lag_seconds", int(lag))

@@ -7,6 +7,9 @@ resources:
   - deployment.yaml
   - service.yaml
   - networkpolicy.yaml
+  # Optional on clusters with the Prometheus Operator and user workload monitoring:
+  # - servicemonitor.yaml
+  # - alerts.yaml
 images:
   - name: log-sentinel-collector
     newName: ghcr.io/REPLACE_OWNER/REPLACE_REPOSITORY

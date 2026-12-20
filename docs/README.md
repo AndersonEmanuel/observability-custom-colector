@@ -81,8 +81,8 @@ different from the workload name.
 ## Operations on OpenShift
 
 The overlay `deploy/k8s/overlays/collector-example-grafana` is in the Log Sentinel repository.
-It installs in `log-sentinel-collector`, has no Secret, and needs one `view` RoleBinding per
-monitored namespace. Replace the three destination URLs, then apply it:
+It installs in `log-sentinel-collector` and has no Secret. Replace the three destination URLs,
+then apply it:
 
 ```bash
 oc apply -k deploy/k8s/overlays/collector-example-grafana
@@ -90,8 +90,9 @@ oc -n log-sentinel-collector rollout status deployment/log-sentinel-collector
 oc -n log-sentinel-collector logs deployment/log-sentinel-collector
 ```
 
-Apply one `view` RoleBinding for each monitored namespace. The trace Service accepts traffic only
-from namespaces labelled for traces. Adjust the NetworkPolicy egress address to the Loki, Tempo
+Apply a [collector Role and RoleBinding](../deploy/openshift/README.md#namespace-permissions)
+for each monitored namespace. The trace Service accepts traffic only from namespaces labelled
+for traces. Adjust the NetworkPolicy egress address to the Loki, Tempo
 and Mimir gateway address before applying. Loki, Tempo and Mimir themselves were not tested.
 
 ## Running
@@ -254,7 +255,10 @@ so each arrives once.
 `/readyz` and its Alloy alias `/-/ready` succeed once every namespace was listed and its pods are
 fresh (and, with traces on, while the receiver serves); they fail again when every namespace is
 stale. `/-/healthy` answers `ok`, or 503 with one `component: reason` line per unhealthy
-component, in fixed words; `component_healthy{component}` has the same. `/livez` is unchanged. At
+component, in fixed words. `component_healthy{component}` has the same state. Readiness includes
+the same detail. `logs` degrades on a forbidden request, a missing target in cooldown, three
+short-lived failed connections, or excess demand for slots. Only a continuous two-minute outage
+with pending demand fails readiness for logs. An idle source stays healthy. `/livez` is unchanged. At
 most 8 requests are served at once. `COLLECTOR_HEALTH_BIND_ADDRESS` binds the listener to one
 address, such as `127.0.0.1` (Alloy's default is `127.0.0.1:12345`; the collector keeps every
 address so the kubelet can probe it).
@@ -355,10 +359,17 @@ Set `COLLECTOR_LOGS_ENABLED=true` and `COLLECTOR_CENTRAL_OTLP_URL` (or a logs ex
 The log source works like Grafana Alloy's `loki.source.kubernetes`, with the defaults of Alloy where
 Alloy has the setting:
 
-- **One stream per container.** Every container of a pod in `COLLECTOR_LOGS_NAMESPACES` (and not
-  excluded) has one `follow=true&timestamps=true` request. The containers come from the pods of the
-  last cycle, looked at every 5 seconds. A pod with an invalid UID, or two pods with the same UID, is
-  skipped and counted in `log_targets_invalid_total`.
+- **One stream per container.** Discovery publishes regular, init and ephemeral container statuses.
+  Running containers use `follow=true&timestamps=true`. Waiting containers are skipped.
+  `COLLECTOR_LOGS_NAMESPACES`, `COLLECTOR_LOGS_EXCLUDE_PODS` and `COLLECTOR_LOGS_EXCLUDE_CONTAINERS`
+  apply to all three kinds. Invalid or ambiguous identities count toward `log_targets_invalid_total`.
+- **Finished runs.** A terminated container or a Succeeded or Failed pod gets a finite read from its
+  position, even when a Job or CronJob finished before discovery. Only clean EOF marks the run
+  complete, including an empty log. This marker follows the records through delivery and uses the
+  same storage, expiry and sync interval as other positions. A new restart count starts a new run.
+  Up to 10,000 targets are tracked. When a pod disappears, an open response has 15 seconds to
+  drain, checked every five seconds. The collector does not reopen a removed pod by name.
+  A pod deleted before discovery cannot be read. Finished pods never supply trace addresses.
 - **Where reading starts.** Without a saved position, the whole log the kubelet still has is read
   (Alloy's default); `COLLECTOR_LOGS_TAIL_FROM_END=true` starts at the end instead. Afterwards a
   stream resumes from its position: the timestamp of the last line and how many lines had exactly
@@ -428,10 +439,6 @@ filtered, sent, dropped), `log_stream_reconnects_total`, `log_stream_stalls_tota
 `log_missed_restarts_total`, `log_private_keys_unterminated_total`, `log_targets_invalid_total`,
 `log_targets_skipped_total` and `log_positions_write_failures_total`.
 
-Not collected yet: init and ephemeral containers and pods that finished, because the inventory
-lists only running pods' containers. For an application that writes more than a few MiB per
-second, mount its log volume in Log Sentinel instead.
-
 ## Log processing
 
 The records of each container go through a fixed processing, the built-in counterpart of Alloy's
@@ -453,7 +460,7 @@ each step is switched on by its settings. With no setting, only the steps marked
    counted, and kept unless `JSON_DROP_MALFORMED=true`. Logfmt reads at most 256 pairs; the
    fields decoded before a malformed pair are kept. A field whose name or key names a credential
    (`password`, `token`, `secret`, `api_key`...) holds `[REDACTED]`, never its value.
-   Fields stay inside the collector: they feed the level, the time, the drop rules and the body.
+   Fields feed severity, time, drop rules, the body and record attributes.
 4. **Severity** (mandatory): the first of `LEVEL_FIELDS` that a parser found, else the level that the
    reader detected. Known words (`trace`, `debug`, `info`, `notice`, `warn`, `error`, `fatal`,
    `critical`, `panic`...) become the OTLP number and a fixed text (`TRACE`...`FATAL`). Numeric levels
@@ -486,6 +493,21 @@ each step is switched on by its settings. With no setting, only the steps marked
     or a list after a credential key is redacted to the end of the text. A record left empty is
     dropped.
 
+11. **Record attributes and correlation**. The collector masks each field independently and removes
+    control characters. By default it exports safe extracted fields in parser declaration order.
+    For example, set `COLLECTOR_LOGS_JSON_FIELDS=message=msg,request=request.id,trace_id=traceId`
+    and `COLLECTOR_LOGS_ATTRIBUTES=request.id=request` to export just the request attribute.
+    `COLLECTOR_LOGS_STATIC_ATTRIBUTES=region=west,team=payments` adds constants first. Static names
+    take precedence over implicit fields. Explicit duplicate names fail startup.
+    Keys match `[A-Za-z_][A-Za-z0-9_.-]{0,63}`. Resource keys, `service.*`, `k8s.*`, `log_sentinel.*`,
+    tenant, severity and correlation keys and reserved Loki names are protected, including underscore
+    spellings. Empty values are omitted. Values are cut at 512 UTF-8 bytes after masking. At most
+    16 strings fit, skipping entries that exceed 2 KiB total for keys and values. They are OTLP
+    LogRecord attributes, sent as structured metadata with Loki push. They never create stream labels.
+    Extracted `trace_id` or `traceId` and `span_id` or `spanId` (case insensitive) populate native OTLP
+    IDs independently of attribute selection. Each must be nonzero hexadecimal with exactly 32 or 16
+    digits respectively. Invalid IDs are omitted from metadata. Body selection is independent.
+
 Patterns are RE2 (linear time) and bounded: 512 bytes and 32 groups per expression, 32 items per
 list, 16 KiB of text per record. An unsupported or contradictory setting stops the collector with
 an error that names the variable.
@@ -497,6 +519,8 @@ waiting for the rate limit.
 
 | Variable | Property | Default | Allowed values | Meaning |
 | --- | --- | --- | --- | --- |
+| `COLLECTOR_LOGS_STATIC_ATTRIBUTES` | `logs.static-attributes` | none | Comma-separated `name=value` pairs, up to 512 bytes per value | Add masked constants to each record before extracted fields. |
+| `COLLECTOR_LOGS_ATTRIBUTES` | `logs.attributes` | all eligible extracted fields | Comma-separated `name=field` or `field` entries, up to 16 including static attributes | Select and rename record attributes. Correlation is independent. |
 | `COLLECTOR_LOGS_JSON_FIELDS` | `logs.json-fields` | none | At most 32 `name=path` or `name`; paths such as `request.id` | Fields read from a JSON object (Alloy `stage.json`). |
 | `COLLECTOR_LOGS_JSON_SOURCE` | `logs.json-source` | the body | A field of another parser | Field that holds the JSON instead of the body. |
 | `COLLECTOR_LOGS_JSON_DROP_MALFORMED` | `logs.json-drop-malformed` | `false` | `true`, `false` | Drop records that are not a JSON object within the bounds. |
@@ -626,6 +650,29 @@ Log filters are applied before forwarding. Excluded container names are never re
 container entries ending in `*` match prefixes. `COLLECTOR_LOGS_MIN_LEVEL` drops only lines with a
 detected level below the setting; lines without a detected level remain.
 
+A span with a nonempty parent span ID that does not contain exactly 16 hex characters, or that
+contains only zeros, is forwarded as a root span. The receiver counts the repair before sampling.
+The optional OTLP exporter also repairs and counts malformed parents if given such spans directly.
+The counter is `log_sentinel_collector_trace_spans_repaired_total{reason="invalid_parent"}`.
+
+### Turning traces off
+
+Set `COLLECTOR_TRACES_ENABLED=false` and unset the other `COLLECTOR_TRACES_*` settings, including
+receiver ports, namespaces and destination overrides. Keep `COLLECTOR_CENTRAL_OTLP_URL` and its
+token file if logs still use them. Keep a destination for any signals that remain enabled.
+
+Remove the trace Service or its OTLP ports (4317 and 4318), and remove the NetworkPolicy ingress
+rule for those ports. Keep the health port and its monitoring ingress. Remove the trace-only
+Tempo egress rule if it is no longer used. Clean up collector-owned namespace labels with
+`sh scripts/namespaces.sh unlabels log-sentinel-collector <namespace> | sh`. Coordinate removal of
+manually managed labels with their owners.
+
+In applications, set `OTEL_TRACES_EXPORTER=none` where the SDK supports it, or disable the trace
+exporter in code or in the instrumentation configuration. Remove collector-specific
+`OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` and `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL` settings. If the
+application uses the shared `OTEL_EXPORTER_OTLP_ENDPOINT` for other signals, keep or repoint it
+for those signals. Redeploy the applications to apply the changes.
+
 ### Trace receiver: limits, admission, batching, memory, TLS
 
 The receiver follows Grafana Alloy's `otelcol.receiver.otlp`, `otelcol.processor.batch` and
@@ -738,8 +785,10 @@ leave out both the Secret and `COLLECTOR_EXPORT_AUTHORIZATION_FILE` when the des
 The public repository includes `deploy/openshift/`, a starting-point Grafana-compatible example
 with probes, the health port, OTLP/HTTP on 4318, OTLP/gRPC on 4317, and a NetworkPolicy that only
 accepts traces from labelled namespaces. Replace its `REPLACE_*` values and adjust the egress
-addresses before applying it. Use `scripts/namespaces.sh add` to print the per-namespace RoleBinding
-and trace label command; the script never invokes `oc`.
+addresses before applying it. Use `sh scripts/namespaces.sh add` to print a read-only Role and
+RoleBinding per monitored namespace, and `sh scripts/namespaces.sh labels` to print ownership-aware
+trace label commands. See the [OpenShift example](../deploy/openshift/README.md) for monitoring
+and namespace permissions.
 
 Limits: the three signals share 8 MiB of memory, and the oldest request is dropped when it is full. A
 request is tried 3 times. What was sent and dropped is logged once a minute, with the last reason. A
@@ -1088,15 +1137,17 @@ Retry settings use destination to signal to shared fallback. Durations use units
 
 
 `/metrics` on the health port serves Prometheus text format 0.0.4 when
-`COLLECTOR_SELF_METRICS_ENABLED=true`. Its labels are fixed words only. The metrics signal also
+`COLLECTOR_SELF_METRICS_ENABLED=true`. Every scraped sample, including build, Go runtime,
+process, and detailed exporter delivery metrics, has a `cluster` label from `COLLECTOR_CLUSTER_NAME`.
+Self-metric data points exported over OTLP carry the same attribute for Mimir. The metrics signal also
 exports resource requests, pod phases, last termination reasons, and Deployment and StatefulSet
 replica families.
 
 The endpoint is GET-only for metrics and returns fixed Prometheus names under the
 `log_sentinel_collector_` prefix: delivery counters, queue size, cycle duration, cycle results,
-trace and log counts, and `build_info{version}`. Labels use only the documented signal,
-destination, reason and result values; cluster names, request text and destination URLs are never
-labels. Each metric family has a Prometheus `# TYPE` line; gauges, including
+trace and log counts, and `build_info`. Go and process families keep their usual names on
+`/metrics`. Operation labels use the documented signal, destination, reason and result values.
+Each metric family has a Prometheus `# TYPE` line. Gauges, including
 `cycle_duration_seconds`, preserve fractional values. `/livez` and `/readyz` remain the health
 endpoints.
 
@@ -1115,6 +1166,7 @@ The self-metric names are:
 | `cycle_duration_seconds` | Last cycle duration |
 | `cycles_total` | `result` |
 | `trace_spans_received_total` | `result` |
+| `trace_spans_repaired_total` | `reason="invalid_parent"` counts spans forwarded as roots after parent ID repair |
 | `trace_spans_sampled_out_total` | Sampled-out spans |
 | `log_lines_total` | `result` is `sent`, `filtered` or `dropped` |
 | `build_info` | `version` is the release tag or `dev` |
@@ -1253,9 +1305,10 @@ Boot. The property is how the same setting is written there. There is no configu
 | `COLLECTOR_HEALTH_PORT` | `health.port` | `8081` | `1024` to `65535`, different from trace port | Private `/livez` and `/readyz` endpoints. |
 | `COLLECTOR_HEALTH_BIND_ADDRESS` | `health.bind-address` | every address | IP address | Address of the health listener, such as `127.0.0.1`. |
 
-The health port is not exposed by a Service. Both paths accept GET and HEAD and return only the
-fixed words `ok` (200) or `not ready` (503); any other path answers 404. `/readyz` succeeds after
-the first successful cycle and, with traces on, while the trace receiver serves. `/livez` fails when
+The health port is not exposed by a Service. Probes accept GET and HEAD. `/readyz` and `/-/ready`
+return `ok` (200) or `not ready` (503), followed by fixed component details when degraded.
+Discovery and the enabled trace receiver must be ready. Log source failures affect readiness only
+after two continuous minutes of demand with no open stream or successful open. `/livez` fails when
 no cycle, successful or not, finished in three metrics intervals: a failed cycle, such as an
 unreachable Kubernetes API, does not restart the pod, because a restart would not fix it.
 
@@ -1612,7 +1665,8 @@ Waiting batches are compressed in memory. The oldest are dropped when they have 
 - Container logs get the same masking, plus private keys and common cloud and Git tokens, before
   they leave the cluster.
 - The image is one static binary on an empty base, running as user 10001 or, on OpenShift, as the
-  user the namespace assigns. It opens a port only when traces are on.
+  user the namespace assigns. It serves health checks on its health port and opens trace ports when
+  traces are on.
 
 ## Memory
 
@@ -1650,7 +1704,7 @@ The buffer was empty in this test. After a long outage it can add up to 16 MiB.
 | `kubernetes pods: certificate_refused` | `COLLECTOR_KUBERNETES_CA_FILE` is not the CA of `COLLECTOR_KUBERNETES_URL`. |
 | `kubernetes pods: timeout` or `unreachable` | The NetworkPolicy or the API address. |
 | `namespaces skipped` | The service account has no role in those namespaces. Bind one, or remove them from `COLLECTOR_KUBERNETES_NAMESPACES`. |
-| `container logs` with `forbidden` above 0 | `pods/log` is not allowed: apply the `collector-logs` component or bind `view`. |
+| `container logs` with `forbidden` above 0 | `pods/log` is not allowed: apply the generated collector Role and RoleBinding or the `collector-logs` component. |
 | `log delivery postponed` with `http_401` | `INGEST__OTLP__CLUSTER_TOKENS` is off in the central instance, or the cluster is revoked. |
 | `traces` with `unknown_sender` above 0 | A pod newer than the last cycle, on the host network, or behind a proxy that hides its address. |
 | `traces rejected` with `http_404` | `TRACES__ENABLED` is off in the central instance. |
@@ -1663,5 +1717,7 @@ The buffer was empty in this test. After a long outage it can add up to 16 MiB.
 
 ## Testing
 
-`bash scripts/ci/go.sh` runs every gate. The tests use local HTTP servers and an in-process Kafka
-(`kfake`, a test-only dependency), so they need no Docker.
+The public repository runs format, vet, module verification, tidy, race tests with at least 85%
+statement coverage, and a pinned `govulncheck` scan on pushes and pull requests to `main`.
+The tests use local HTTP servers and an in-process Kafka (`kfake`, a test-only dependency), so
+they need no Docker.

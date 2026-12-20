@@ -121,7 +121,8 @@ func (sender *batcher) add(drainContext context.Context, item batchItem) (first 
 func (sender *batcher) flush(drainContext context.Context) {
 	pending := sender.pending
 	sender.pending = newBatch()
-	if len(pending.positions) == 0 {
+	// A position-only EOF marker must never pass a failed batch during shutdown.
+	if len(pending.positions) == 0 || drainContext.Err() != nil {
 		return
 	}
 	if pending.records > 0 && !sender.deliver(drainContext, pending.request) {
@@ -257,7 +258,17 @@ func split(request otlp.LogsRequest) (first, second otlp.LogsRequest) {
 
 // recordSize is an upper bound of the JSON of a record.
 func recordSize(value otlp.LogRecord) int {
-	return recordJSONOverhead + jsonStringSize(value.SeverityText) + jsonStringSize(value.Body.StringValue)
+	size := recordJSONOverhead + jsonStringSize(value.SeverityText) + jsonStringSize(value.Body.StringValue)
+	if value.TraceID != "" || value.SpanID != "" {
+		size += 32 + jsonStringSize(value.TraceID) + jsonStringSize(value.SpanID)
+	}
+	if len(value.Attributes) > 0 {
+		size += 16
+		for _, attribute := range value.Attributes {
+			size += 40 + jsonStringSize(attribute.Key) + jsonStringSize(attribute.Value.StringValue)
+		}
+	}
+	return size
 }
 
 // jsonStringSize is an upper bound of a string in JSON, where Go writes <, > and & as <.

@@ -23,7 +23,7 @@ var otlpFieldTables = map[string]map[uint64]uint64{
 	"ExportLogsServiceRequest":    {1: 2},
 	"ResourceLogs":                {1: 2, 2: 2, 3: 2},
 	"ScopeLogs":                   {1: 2, 2: 2, 3: 2},
-	"LogRecord":                   {1: 1, 2: 0, 3: 2, 5: 2},
+	"LogRecord":                   {1: 1, 2: 0, 3: 2, 5: 2, 6: 2, 9: 2, 10: 2},
 	"ExportTraceServiceRequest":   {1: 2},
 	"ResourceSpans":               {1: 2, 2: 2, 3: 2},
 	"ScopeSpans":                  {1: 2, 2: 2, 3: 2},
@@ -140,7 +140,14 @@ func validateLogsExport(t *testing.T, data []byte) {
 		}
 		for _, scopeLog := range fieldsWithNumber(t, resourceFields, 2) {
 			for _, record := range fieldsWithNumber(t, validateOTLPMessage(t, "ScopeLogs", scopeLog.value), 2) {
-				for _, body := range validateOTLPMessage(t, "LogRecord", record.value) {
+				fields := validateOTLPMessage(t, "LogRecord", record.value)
+				for _, item := range fieldsWithNumber(t, fields, 6) {
+					validateAttribute(t, item.value)
+				}
+				if len(field(t, fields, 9).value) != 16 || len(field(t, fields, 10).value) != 8 {
+					t.Fatal("wrong binary log ID lengths")
+				}
+				for _, body := range fields {
 					if body.number == 5 {
 						validateOTLPMessage(t, "AnyValue", body.value)
 					}
@@ -186,6 +193,8 @@ func TestOTLPEncodersUseStrictMessageStructures(t *testing.T) {
 		Resource: otlp.Resource{Attributes: []otlp.Attribute{otlp.String("service.name", "service")}},
 		ScopeLogs: []otlp.ScopeLogs{{LogRecords: []otlp.LogRecord{{
 			TimeUnixNano: 10, SeverityNumber: 17, SeverityText: "ERROR", Body: otlp.Value{StringValue: "message"},
+			Attributes: []otlp.Attribute{otlp.String("request.id", "42")},
+			TraceID:    "00112233445566778899aabbccddeeff", SpanID: "0011223344556677",
 		}}}},
 	}}}
 	validateLogsExport(t, encodeLogs(logs))
@@ -198,4 +207,19 @@ func TestOTLPEncodersUseStrictMessageStructures(t *testing.T) {
 		}}}},
 	}}}
 	validateTracesExport(t, encodeTraces(traces))
+}
+
+func TestSecurityInvalidLogIDsDoNotReachProtobuf(t *testing.T) {
+	for _, record := range []otlp.LogRecord{
+		{TraceID: "00000000000000000000000000000000", SpanID: "0000000000000000"},
+		{TraceID: "g0112233445566778899aabbccddeeff", SpanID: "001122334455667z"},
+		{TraceID: "abcd", SpanID: "1234"},
+	} {
+		fields := validateOTLPMessage(t, "LogRecord", encodeLogRecord(record))
+		for _, item := range fields {
+			if item.number == 9 || item.number == 10 {
+				t.Fatal("invalid correlation reached the wire")
+			}
+		}
+	}
 }

@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  go:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Format
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            printf '%s\n' "$unformatted"
+            exit 1
+          fi
+      - name: Vet
+        run: go vet ./...
+      - name: Verify modules
+        run: go mod verify
+      - name: Tidy check
+        run: go mod tidy -diff
+      - name: Race detector and coverage
+        shell: bash
+        run: |
+          go test -race -count=1 -covermode=atomic -coverprofile="$RUNNER_TEMP/collector-cover.out" ./...
+          go tool cover -func="$RUNNER_TEMP/collector-cover.out" |
+            awk '/^total:/ { print; sub(/%$/, "", $3); passed = ($3 + 0 >= 85) } END { exit !passed }'
+      - name: Scan for known Go vulnerabilities
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...

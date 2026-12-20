@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -16,6 +17,31 @@ import (
 
 // The real exporter confirms admission, so SetExporter uses it for standalone requests.
 var _ TraceSubmitter = (*export.Exporter)(nil)
+
+func TestSecurityReceiverCountsMalformedParentAsARepair(t *testing.T) {
+	server, submitter := standaloneServer(t, config.DefaultTracesReceiver())
+	registry := selfmetrics.New("test")
+	server.SetSelfMetrics(registry)
+	body := strings.Replace(jsonRequest, "00f067aa0ba902b7", "0000000000000000", 1)
+	if answer := send(server, call{body: []byte(body)}); answer.Code != http.StatusOK {
+		t.Fatalf("receiver answered %d", answer.Code)
+	}
+	requests := submitter.received()
+	if len(requests) != 1 {
+		t.Fatalf("forwarded %d requests", len(requests))
+	}
+	spans := requests[0].ResourceSpans[0].ScopeSpans[0].Spans
+	if len(spans) != 1 || spans[0].ParentSpanID != "" {
+		t.Fatal("receiver did not forward a root span")
+	}
+	var output strings.Builder
+	if err := registry.Render(&output); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(output.String(), "log_sentinel_collector_trace_spans_repaired_total{reason=\"invalid_parent\"} 1\n") {
+		t.Fatal("parent repair was not counted")
+	}
+}
 
 func traceExporter(t *testing.T) *export.Exporter {
 	t.Helper()
