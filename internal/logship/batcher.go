@@ -164,6 +164,9 @@ func (sender *batcher) deliver(drainContext context.Context, request otlp.LogsRe
 // sendCentral retries a postponed batch until it is accepted or refused for good. Waiting here is
 // the backpressure that stops the readers.
 func (sender *batcher) sendCentral(drainContext context.Context, part otlp.LogsRequest) (delivery.Result, bool) {
+	if delivery.IsStandalone(sender.transport) {
+		return delivery.Delivered, true // no central instance: nothing to encode
+	}
 	body, err := json.Marshal(part)
 	if err != nil {
 		return delivery.Rejected, true

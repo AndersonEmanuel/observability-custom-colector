@@ -2,7 +2,6 @@ package telemetry
 
 import (
 	"regexp"
-	"slices"
 	"strings"
 )
 
@@ -76,8 +75,8 @@ var secretPatterns = []detector{
 // left unscanned.
 func MaskSecrets(text string, count func(category string)) string {
 	text = cut(text, maxMaskInput)
-	for _, rule := range secretPatterns {
-		if !rule.mayMatch(text) {
+	for index, rule := range secretPatterns {
+		if !mayMatch(index, text) {
 			continue
 		}
 		text = rule.pattern.ReplaceAllStringFunc(text, func(string) string {
@@ -122,27 +121,30 @@ var sensitiveParts = []string{"bearer", "token", "secret", "passw", "pwd", "auth
 	"access key", "accountkey", "account_key", "account-key", "account key", "privatekey", "private_key",
 	"private-key", "private key"}
 
-// mayMatch is a cheap check that skips a pattern which cannot match the text. It never skips a
-// text the pattern can match: the expression still decides.
-func (rule detector) mayMatch(text string) bool {
+// detectorSets index the literals and words of each detector of secretPatterns, at its position,
+// for one pass over the text.
+var detectorSets = make([]struct{ literals, words *LiteralSet }, len(secretPatterns))
+
+func init() {
+	for index, rule := range secretPatterns {
+		if len(rule.literals) > 0 {
+			detectorSets[index].literals = NewLiteralSet(false, rule.literals...)
+		}
+		if len(rule.words) > 0 {
+			detectorSets[index].words = NewLiteralSet(true, rule.words...)
+		}
+	}
+}
+
+// mayMatch is a cheap check that skips the pattern at index when it cannot match the text. It never
+// skips a text the pattern can match: the expression still decides.
+func mayMatch(index int, text string) bool {
+	rule, sets := secretPatterns[index], detectorSets[index]
 	if rule.prefix != "" && !strings.Contains(text, rule.prefix) {
 		return false
 	}
-	if len(rule.literals) > 0 && !slices.ContainsFunc(rule.literals, func(literal string) bool { return strings.Contains(text, literal) }) {
+	if sets.literals != nil && !ContainsAny(sets.literals, text) {
 		return false
 	}
-	if len(rule.words) > 0 && isASCII(text) {
-		lower := strings.ToLower(text)
-		return slices.ContainsFunc(rule.words, func(word string) bool { return strings.Contains(lower, word) })
-	}
-	return true
-}
-
-func isASCII(text string) bool {
-	for index := 0; index < len(text); index++ {
-		if text[index] >= 0x80 {
-			return false
-		}
-	}
-	return true
+	return sets.words == nil || ContainsAny(sets.words, text)
 }

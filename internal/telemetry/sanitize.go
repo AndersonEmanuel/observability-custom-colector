@@ -45,12 +45,21 @@ func SanitizeText(message string, limit int) string {
 	return cut(MaskLog(CleanLog(message), nil), limit)
 }
 
+// CleanText is SanitizeText without the masking, for a text that a later step masks: it is cut to
+// the masking bound and to limit bytes.
+func CleanText(message string, limit int) string {
+	return cut(cut(CleanLog(message), maxMaskInput), limit)
+}
+
 // SanitizeLabel cleans a short single-line value, such as a termination reason.
 func SanitizeLabel(value string, limit int) string {
 	return cut(clean(cut(value, maxMaskInput), false), limit)
 }
 
 func clean(text string, multiline bool) string {
+	if printableASCII(text, multiline) {
+		return text // nothing to remove or repair: the usual line
+	}
 	return strings.Map(func(character rune) rune {
 		if multiline && (character == '\t' || character == '\n' || character == '\r') {
 			return character
@@ -71,4 +80,20 @@ func cut(text string, limit int) string {
 		limit--
 	}
 	return text[:limit]
+}
+
+// printableASCII reports whether text has only printable ASCII, and tabs and line breaks when
+// multiline: clean would return it unchanged.
+func printableASCII(text string, multiline bool) bool {
+	for index := 0; index < len(text); index++ {
+		character := text[index]
+		if character >= 0x20 && character < 0x7f {
+			continue
+		}
+		if multiline && (character == '\t' || character == '\n' || character == '\r') {
+			continue
+		}
+		return false
+	}
+	return true
 }

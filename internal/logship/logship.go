@@ -44,9 +44,16 @@ type versionSource interface {
 
 // Processor transforms the records of one container before they are batched; it may drop some.
 // It is called from the stream goroutines, so it must be safe for concurrent use. The records are
-// already masked, and the resource must not be changed.
+// already masked, unless the processor is a MaskingProcessor, and the resource must not be changed.
 type Processor interface {
 	Process(records []otlp.LogRecord, resource otlp.Resource) []otlp.LogRecord
+}
+
+// MaskingProcessor is a Processor that masks every record it returns with telemetry.MaskLog as its
+// last step. Its records are cleaned and cut but not masked before, so that a line is masked once.
+type MaskingProcessor interface {
+	Processor
+	MasksRecords() bool
 }
 
 type keepRecords struct{}
@@ -87,14 +94,16 @@ type pipeline struct {
 	limiter   *limiter
 	drain     context.Context
 	processor Processor
-	minLevel  int32
-	multiline multilineMode
-	firstLine *regexp.Regexp
-	maxLines  int
-	rotation  *rotationCheck
-	metrics   *selfmetrics.Registry
-	log       *slog.Logger
-	timing    timing
+	// processorMasks is whether the processor masks the records itself.
+	processorMasks bool
+	minLevel       int32
+	multiline      multilineMode
+	firstLine      *regexp.Regexp
+	maxLines       int
+	rotation       *rotationCheck
+	metrics        *selfmetrics.Registry
+	log            *slog.Logger
+	timing         timing
 }
 
 func (pipeline *pipeline) count(name string, amount uint64, labels ...selfmetrics.Label) {
@@ -264,7 +273,7 @@ func (shipper *Shipper) newPipeline(drainContext context.Context) (*pipeline, er
 	result := &pipeline{
 		source: shipper.source, queue: make(chan batchItem, queueRecords), budget: newBudget(settings.BufferMaxBytes),
 		limiter: newLimiter(settings.RequestsPerSecond, settings.RequestBurst), drain: drainContext,
-		processor: shipper.processor, minLevel: severityNumber(shipper.minLevel),
+		processor: shipper.processor, minLevel: severityNumber(shipper.minLevel), processorMasks: masks(shipper.processor),
 		firstLine: settings.MultilineFirstLine, maxLines: settings.MultilineMaxLines,
 		rotation: &rotationCheck{mode: settings.RotationDetection}, metrics: shipper.selfMetrics, log: shipper.log,
 		timing: shipper.timing,
@@ -363,4 +372,9 @@ func reasonOf(err error) string {
 		return failure.Reason
 	}
 	return ""
+}
+
+func masks(processor Processor) bool {
+	masking, ok := processor.(MaskingProcessor)
+	return ok && masking.MasksRecords()
 }

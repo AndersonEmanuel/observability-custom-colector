@@ -37,8 +37,10 @@ type Processor struct {
 	dropRules   []dropRule
 	limiter     *limiter
 	sampling    *config.Sampling
-	samplingMin int32
-	counters    *counters
+	// needsIdentity is whether profiles, timestamps, sampling or limits read the resource.
+	needsIdentity bool
+	samplingMin   int32
+	counters      *counters
 
 	now   func() time.Time
 	sleep func(time.Duration, <-chan struct{}) bool
@@ -80,6 +82,8 @@ func New(settings config.LogsProcessing) *Processor {
 		processor.sampling = settings.Sampling
 		processor.samplingMin = severityNumber(settings.Sampling.KeepMinimumLevel)
 	}
+	processor.needsIdentity = len(settings.Profiles) > 0 || processor.timestamp != nil ||
+		processor.limiter != nil || processor.sampling != nil
 	return processor
 }
 
@@ -91,13 +95,19 @@ func (processor *Processor) Close() {
 // Counts returns the totals of the processing so far.
 func (processor *Processor) Counts() Counts { return processor.counters.snapshot() }
 
+// MasksRecords reports that Process masks every record it returns with telemetry.MaskLog, last.
+func (processor *Processor) MasksRecords() bool { return true }
+
 // Process filters and transforms the records of one container in place and returns the records
 // to send. resource is the trusted identity of the container.
 func (processor *Processor) Process(records []otlp.LogRecord, resource otlp.Resource) []otlp.LogRecord {
 	if len(records) == 0 {
 		return records
 	}
-	identity := newIdentity(resource)
+	var identity identity // only built when a setting reads it: it costs a map per call
+	if processor.needsIdentity {
+		identity = newIdentity(resource)
+	}
 	profile := processor.profile(identity)
 	processor.counters.received.Add(uint64(len(records)))
 	if profile != nil && profile.Action == "drop" {

@@ -372,7 +372,13 @@ func (worker *worker) flush() { worker.flushPending() }
 func (worker *worker) flushAt(at position) {
 	pending := worker.pending
 	worker.pending = record{text: pending.text[:0]}
-	body := strings.TrimRight(telemetry.SanitizeText(string(pending.text), maxRecordBytes), " \t\r\n")
+	var body string
+	if worker.pipeline.processorMasks {
+		body = telemetry.CleanText(string(pending.text), maxRecordBytes) // the processor masks it, last
+	} else {
+		body = telemetry.SanitizeText(string(pending.text), maxRecordBytes)
+	}
+	body = strings.TrimRight(body, " \t\r\n")
 	var records []otlp.LogRecord
 	if body != "" {
 		severity := severityNumber(pending.level)

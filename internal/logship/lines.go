@@ -64,6 +64,9 @@ var continuationPrefixes = [][]byte{
 var (
 	levelWord  = regexp.MustCompile(`\b(TRACE|DEBUG|INFO|WARN|WARNING|ERROR|FATAL|CRITICAL|PANIC)\b`)
 	levelField = regexp.MustCompile(`(?i)\b(?:level|lvl|severity)=["']?([a-z]{4,8})`)
+	// The literals without which the expressions above cannot match: most lines skip both.
+	levelWordLiterals  = telemetry.NewLiteralSet(false, "TRACE", "DEBUG", "INFO", "WARN", "ERROR", "FATAL", "CRITICAL", "PANIC")
+	levelFieldLiterals = telemetry.NewLiteralSet(true, "level=", "lvl=", "severity=")
 )
 
 // levelOf finds the level of a JSON, key=value or plain line. Empty means unknown.
@@ -84,8 +87,13 @@ func levelOf(content []byte) string {
 		}
 	}
 	head := content[:min(len(content), levelWindow)]
-	if match := levelField.FindSubmatch(head); match != nil {
-		return string(match[1])
+	if telemetry.ContainsAny(levelFieldLiterals, head) {
+		if match := levelField.FindSubmatch(head); match != nil {
+			return string(match[1])
+		}
+	}
+	if !telemetry.ContainsAny(levelWordLiterals, head) {
+		return ""
 	}
 	return string(levelWord.Find(head))
 }
