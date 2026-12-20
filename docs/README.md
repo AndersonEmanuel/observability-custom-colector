@@ -793,9 +793,10 @@ when its retries are exhausted: it is retried after `min(RETRY_MAX_INTERVAL, 1m)
 delivered or older than `WAL_MAX_SEGMENT_AGE`. A damaged record is removed and counted as `corrupt`;
 a read error that may pass keeps it.
 
-**Memory.** `COLLECTOR_EXPORT_MEMORY_MAX_SIZE` bounds what every destination together can hold: the
-memory queues, plus for each sender one request and its compressed copy. Startup fails when the
-configured queues need more.
+**Memory.** Each queue keeps its own bound, as in Alloy. The optional
+`COLLECTOR_EXPORT_MEMORY_MAX_SIZE` also bounds what every destination together can hold: the memory
+queues, plus for each sender one request and its compressed copy; when it is set, startup fails
+when the configured queues need more.
 
 **Shutdown.** `Close` stops admission (waiting Submit calls return `ErrClosed`), lets every shard send
 what is queued without waiting for `BATCH_WAIT`, for up to the longest `QUEUE_DRAIN_TIMEOUT`, then
@@ -820,7 +821,7 @@ histograms `_batch_size_bytes`, `_request_size_bytes` (Alloy's 1KiB to 64MiB buc
 indexed `ALLOW_EXTERNAL=true` without it fails at startup.
 | Variable | Property | Default | Allowed values | Meaning |
 | --- | --- | --- | --- | --- |
-| `COLLECTOR_EXPORT_MEMORY_MAX_SIZE` | `export.memory-max-size` | 64MB | 4MB to 256MB | Memory that all export queues, in-flight and compressed requests may use; startup fails when the configured queues need more. |
+| `COLLECTOR_EXPORT_MEMORY_MAX_SIZE` | `export.memory-max-size` | none | 4MB to 4GB | Optional memory envelope for all export queues, in-flight and compressed requests; when set, startup fails if the configured queues need more. Without it, as in Alloy, each queue keeps its own bound. |
 | `COLLECTOR_EXPORT_NAME` | `export.name` | none | 1 to 128 printable ASCII characters, no spaces | Shared value. Stable queue identity; without it the URL and tenant identify the disk queue. |
 | `COLLECTOR_EXPORT_QUEUE_MAX_ITEMS` | `export.queue-max-items` | 4096 logs, 1000 traces, 4096 metrics | integer 1 to 16384 | Shared value. Queued batches per destination, split evenly between its senders. |
 | `COLLECTOR_EXPORT_QUEUE_DRAIN_TIMEOUT` | `export.queue-drain-timeout` | 15s | duration from 0s to 5m | Shared value. How long Close keeps sending queued data before it cancels. |

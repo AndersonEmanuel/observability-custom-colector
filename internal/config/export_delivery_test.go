@@ -31,7 +31,7 @@ func TestExportDeliveryDefaultsPerSignal(t *testing.T) {
 	if metrics.Senders != 4 || metrics.QueueMaxSize != 4<<20 || metrics.Timeout != 30*time.Second {
 		t.Fatalf("metrics %+v", metrics)
 	}
-	if settings.Export.MemoryMaxSize != 64<<20 {
+	if settings.Export.MemoryMaxSize != 0 {
 		t.Fatalf("memory %d", settings.Export.MemoryMaxSize)
 	}
 }

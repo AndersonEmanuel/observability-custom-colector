@@ -494,7 +494,7 @@ Behavior, defaults per signal and metrics: see docs/README.md, section Delivery 
 
 | Variable | Property | Default | Allowed values | Meaning |
 | --- | --- | --- | --- | --- |
-| `COLLECTOR_EXPORT_MEMORY_MAX_SIZE` | `export.memory-max-size` | 64MB | 4MB to 256MB | Memory that all export queues, in-flight and compressed requests may use; startup fails when the configured queues need more. |
+| `COLLECTOR_EXPORT_MEMORY_MAX_SIZE` | `export.memory-max-size` | none | 4MB to 4GB | Optional memory envelope for all export queues, in-flight and compressed requests; when set, startup fails if the configured queues need more. Without it, as in Alloy, each queue keeps its own bound. |
 | `COLLECTOR_EXPORT_NAME` | `export.name` | none | 1 to 128 printable ASCII characters, no spaces | Shared value. Stable queue identity; without it the URL and tenant identify the disk queue. |
 | `COLLECTOR_EXPORT_QUEUE_MAX_ITEMS` | `export.queue-max-items` | 4096 logs, 1000 traces, 4096 metrics | integer 1 to 16384 | Shared value. Queued batches per destination, split evenly between its senders. |
 | `COLLECTOR_EXPORT_QUEUE_DRAIN_TIMEOUT` | `export.queue-drain-timeout` | 15s | duration from 0s to 5m | Shared value. How long Close keeps sending queued data before it cancels. |

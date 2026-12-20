@@ -186,11 +186,13 @@ func (environment lookup) deliveryLimits(result *Export, configured bool) error 
 	if _, present := environment(memory); present && !configured {
 		return errors.New(memory + " has no effect without an export URL")
 	}
-	size, err := parseSize(environment.text(memory, "64MB"))
-	if err != nil || size < 4<<20 || size > 256<<20 {
-		return errors.New(memory + " must be a size from 4MB to 256MB")
+	if raw := environment.text(memory, ""); raw != "" {
+		size, err := parseSize(raw)
+		if err != nil || size < 4<<20 || size > 4<<30 {
+			return errors.New(memory + " must be a size from 4MB to 4GB")
+		}
+		result.MemoryMaxSize = size
 	}
-	result.MemoryMaxSize = size
 	for _, property := range append(append([]string(nil), commonDeliveryProperties...), logDeliveryProperties...) {
 		name := "COLLECTOR_EXPORT_" + property
 		if _, present := environment(name); !present {

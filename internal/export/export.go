@@ -29,7 +29,6 @@ const (
 )
 
 const (
-	defaultMemoryMaxSize   = 64 << 20
 	defaultQueueMaxItems   = 4096
 	defaultDrainTimeout    = 15 * time.Second
 	maxBatchFragments      = 1024
@@ -141,10 +140,9 @@ func NewWithSelfMetrics(settings config.Export, log *slog.Logger, registry *self
 
 // build is the first phase of New: everything that can fail, before any goroutine starts.
 func (exporter *Exporter) build(settings config.Export) error {
+	// Without COLLECTOR_EXPORT_MEMORY_MAX_SIZE there is no envelope, as in Alloy: each queue keeps
+	// its own bound.
 	memoryLimit := settings.MemoryMaxSize
-	if memoryLimit <= 0 {
-		memoryLimit = defaultMemoryMaxSize
-	}
 	envelope := 0
 	roots := map[string]bool{}
 	usedQueues := map[string]map[string]bool{}
@@ -212,7 +210,7 @@ func (exporter *Exporter) build(settings config.Export) error {
 			exporter.destinations[signal] = append(exporter.destinations[signal], target)
 		}
 	}
-	if envelope > memoryLimit {
+	if memoryLimit > 0 && envelope > memoryLimit {
 		return fmt.Errorf("COLLECTOR_EXPORT_MEMORY_MAX_SIZE must be at least %dMB for these export queues, senders and batch sizes", (envelope+(1<<20)-1)>>20)
 	}
 	for root, used := range usedQueues {

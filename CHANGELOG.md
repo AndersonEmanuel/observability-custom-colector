@@ -36,7 +36,7 @@
 - Added OTLP `partial_success` handling, `QUEUE_MAX_ITEMS`, `QUEUE_DRAIN_TIMEOUT`,
   `QUEUE_BLOCK_ON_OVERFLOW` (a full queue blocks `Submit*`; `false` drops and counts),
   `WAL_ENABLED`, `WAL_MAX_SEGMENT_AGE`, `ENABLE_HTTP2`, `NAME` and
-  `COLLECTOR_EXPORT_MEMORY_MAX_SIZE` (64MB, checked at startup).
+  `COLLECTOR_EXPORT_MEMORY_MAX_SIZE` (optional envelope checked at startup; no envelope by default, as in Alloy).
 - Added optional per-destination disk queues: one atomically written, CRC-32C checked file per
   batch, bound to the destination by `NAME` or URL and tenant, replayed after a restart, with
   corruption accounting, secure permissions and an exclusive queue-root lock. A backlog with other
