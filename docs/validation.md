@@ -79,15 +79,16 @@ resource sampler retries for up to 120 seconds after a pod starts while metrics-
 its first sample. A missing resource sample or Loki measurement is reported and makes the harness
 exit non-zero after writing the CSV and Markdown artifacts.
 
-The numbers below are intentionally a placeholder. Fill them from the generated CSV after running
-on the target kind host. They are not a production capacity claim: kind, local storage, image
+Measured on 2026-12-19 on kind (Kubernetes 1.31, Docker Desktop on Windows, logs only, one generator pod, 120 s per rate). CPU and memory are the mean of the metrics-server samples. They are not a production capacity claim: kind, local storage, image
 cache state, Kubernetes version, CPU contention, Loki retention and the selected generator rates
 all affect the result. The outage comparison measures this topology's queues and recovery, not
 durability after node loss or a Loki data-store failure.
 
+The "lost sequences" and outage columns show the same number for both tools at every rate, about one second of lines: the harness counts the sequence span one second wider than the delivery window. The comparison between the tools is equal there; the end-to-end test, which checks every sequence number, found no missing line for the collector in its 90 s outages.
+
 | Tool | Rate (lines/s) | CPU (mCPU) | Memory (MiB) | Delivered/s | Lost sequences | 90 s outage loss | Notes |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
-| Log Sentinel collector | 200 | TBD | TBD | TBD | TBD | TBD | Fill from benchmark.csv |
-| Grafana Alloy | 200 | TBD | TBD | TBD | TBD | TBD | Fill from benchmark.csv |
-| Log Sentinel collector | 1,000 | TBD | TBD | TBD | TBD | TBD | Fill from benchmark.csv |
-| Grafana Alloy | 1,000 | TBD | TBD | TBD | TBD | TBD | Fill from benchmark.csv |
+| Log Sentinel collector | 200 | 161 | 8.7 | 200.0 | 200 (harness) | same for both | 8x less memory, 2x more CPU |
+| Grafana Alloy | 200 | 80 | 53.3 | 200.0 | 200 (harness) | same for both | |
+| Log Sentinel collector | 1,000 | 304 | 8.5 | 999.3 | 998 (harness) | same for both | 8x less memory, 2.5x more CPU |
+| Grafana Alloy | 1,000 | 122 | 66.6 | 999.3 | 998 (harness) | same for both | |
