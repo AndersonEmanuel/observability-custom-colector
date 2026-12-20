@@ -22,7 +22,13 @@ var escapeSequence = regexp.MustCompile(`(?:\x1b\]|\x{9d})[^\x07\x1b\x{9c}]{0,25
 // bidirectional characters (tabs and line breaks stay) and repairs invalid UTF-8. It runs before any
 // field is extracted, so that colors cannot hide a level or a key.
 func CleanLog(message string) string {
-	return clean(escapeSequence.ReplaceAllLiteralString(cut(message, maxMaskInput), ""), true)
+	message = cut(message, maxMaskInput)
+	// Every escape sequence starts with ESC or a C1 introducer (U+009B, U+009D, encoded with the
+	// byte 0xC2): a text without them has none, and the expression is skipped.
+	if strings.IndexByte(message, 0x1b) >= 0 || strings.IndexByte(message, 0xc2) >= 0 {
+		message = escapeSequence.ReplaceAllLiteralString(message, "")
+	}
+	return clean(message, true)
 }
 
 // MaskLog normalizes a cleaned log text to NFC and masks it with MaskSecrets.

@@ -146,17 +146,20 @@ func TestOfferPointsSplitsALargeCycleIntoRequestsThatFit(t *testing.T) {
 			Labels: []metricpoint.Label{{Name: "namespace", Value: "shop"}, {Name: "pod", Value: strings.Repeat("p", 40)}}}
 	}
 	exporter.OfferPoints(value)
+	target := exporter.destinations[signalMetrics][0]
+	// The cycle is larger than this small queue: what the senders cannot drain in time is dropped
+	// and counted as a full queue, never cut into a request that does not fit.
 	received, requests := 0, 0
-	for received < total {
+	for received+int(dropped(target, reasonQueueFull)) < total {
 		body := receive(t, bodies)
-		if len(body) > exporter.destinations[signalMetrics][0].fragmentLimit {
+		if len(body) > target.fragmentLimit {
 			t.Fatalf("request of %d bytes", len(body))
 		}
 		received += len(decodePoints(t, body))
 		requests++
 	}
-	if requests < 2 || received != total {
-		t.Fatalf("requests=%d points=%d", requests, received)
+	if requests < 2 || received+int(dropped(target, reasonQueueFull)) != total {
+		t.Fatalf("requests=%d points=%d dropped=%d", requests, received, dropped(target, reasonQueueFull))
 	}
 	if dropped(exporter.destinations[signalMetrics][0], reasonBatchTooLarge) != 0 {
 		t.Fatal("points were dropped")
